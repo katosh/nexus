@@ -65,9 +65,17 @@
 # --- pinned standalone uv ----------------------------------------------
 # Bump together: version + the SHA256 of every target's release tarball
 # (from https://github.com/astral-sh/uv/releases/download/<ver>/<t>.tar.gz.sha256).
-_BV_UV_VERSION_DEFAULT=0.9.25
+# 0.13.7 (2026-11-12, your-org/your-nexus#541): uv <= 0.10.4 truncates the shared cache when a copy-mode
+# install runs over hard-linked files (O_TRUNC through the link); fixed from 0.10.5 (astral-sh/uv#17772),
+# bisected on both `uv pip install` and `uv sync`. Each sha below equals both the release's .sha256 file and
+# the GitHub API asset digest. The 0.9.25 rows stay so `BV_UV_VERSION=0.9.25` remains a verified rollback.
+_BV_UV_VERSION_DEFAULT=0.13.7
 _bv_uv_sha() {  # $1=target -> echo sha256, or empty if unknown for this pin
     case "${BV_UV_VERSION:-$_BV_UV_VERSION_DEFAULT}:$1" in
+        0.13.7:x86_64-unknown-linux-musl)  echo 287491da03f2a785c70fa75b13e1f849918c2f2b5415fe84876b8214eeb792f9 ;;
+        0.13.7:x86_64-unknown-linux-gnu)   echo c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83 ;;
+        0.13.7:aarch64-unknown-linux-musl) echo 2d3ec076a0c4c0e8250bb6418c44080828b544f1a3be0b6e46adf9fb6923de45 ;;
+        0.13.7:aarch64-unknown-linux-gnu)  echo 71279f8d3c67241e807b9d8db872d1bf541579fb9f08b7d1eb1682196d1e57dc ;;
         0.9.25:x86_64-unknown-linux-musl)  echo 700776c376ce36ed5b731fcd699e141d897551f5111907987b63897e0c1ad797 ;;
         0.9.25:x86_64-unknown-linux-gnu)   echo fa1f4abfe101d43e820342210c3c6854028703770f81e95b119ed1e65ec81b35 ;;
         0.9.25:aarch64-unknown-linux-musl) echo 11cddffc61826e3b7af02db37bc3ed8e9e6747dad328d45c8b02f89408afbf75 ;;

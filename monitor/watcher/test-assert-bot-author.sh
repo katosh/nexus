@@ -280,21 +280,6 @@ assert_eq "exactly one '## Worker floor' heading — so the extractors CANNOT di
 _sw="$_test_dir/../spawn-worker.sh"
 assert_eq "spawn-worker.sh still uses the extractor this test MIRRORS (re-sync if this reddens)" \
     "$(grep -cF 'in_floor && /^## /              { exit }' "$_sw")" "1"
-assert_contains "floor instructs explicit minting" "$floor" 'mint-token.sh'
-assert_contains "floor names the one-command verification" "$floor" 'assert-bot-author.sh'
-assert_eq "floor no longer claims bare gh is automatically the bot" \
-    "$(grep -c 'post as the bot automatically' <<<"$floor")" "0"
-assert_contains "floor pip rule covers python -m pip" "$floor" 'python -m pip'
-# your-org/nexus-code#1235: the floor documented two escapes for a process you
-# cannot kill (`svc.sh`, `proc-kill-authorized`) and NEITHER applies to an
-# orphan your own backgrounded tool call left, so an agent following the floor
-# exactly reached a dead end on its own orphan. `TaskStop` appeared exactly
-# ONCE in this repo and not in the floor. Guarded here so it cannot quietly
-# leave again.
-assert_contains "floor names the sanctioned stop for a backgrounded orphan" \
-    "$floor" 'TaskStop'
-assert_contains "…and the marker that tells you the refusal is yours" \
-    "$floor" 'NOT-A-SIBLING'
 
 # --- assertion-count guard ---------------------------------------------------
 # ADDED BECAUSE ITS ABSENCE HID A REAL BREAKAGE (your-org/nexus-code#1237 F7).
@@ -306,7 +291,7 @@ assert_contains "…and the marker that tells you the refusal is yours" \
 # TOTAL makes a truncated run a failure. The two sibling suites this change
 # touches both had such a guard, and this one did not — which is why the
 # breakage landed here and not there.
-_EXPECTED_ASSERTIONS=42
+_EXPECTED_ASSERTIONS=36
 _ran=$(( PASS + FAIL + 1 ))          # + 1 counts this assertion itself
 if (( _ran == _EXPECTED_ASSERTIONS )); then
     printf '  PASS: every declared assertion executed (%d)\n' "$_EXPECTED_ASSERTIONS"

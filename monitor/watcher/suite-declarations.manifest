@@ -30,7 +30,7 @@
 # and `gp_population()`), so this file and guards-for-diff cannot disagree
 # about who declares.
 #
-# unreviewed-ceiling: 370
+# unreviewed-ceiling: 368
 #
 # ── ROWS  suite|status|reason ─────────────────────────────────────────────────
 monitor/cc-harness/test-cc-harness-gate-coverage-trackedness.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -156,11 +156,13 @@ monitor/watcher/test-gh-write-guard.sh|unreviewed|census at dev 2a299572 (2026-0
 monitor/watcher/test-graphql-backoff-bound.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-graphql-gate.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-graphql-search-paged.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-hb-rmw.sh|declares-none|reviewed 2026-10-23 (your-org/nexus-code#1935): drives the four heartbeat writers and monitor/_hb_rmw.sh against SYNTHETIC state dirs and its own lock dir under a temp dir; no repo-wide population
 monitor/watcher/test-hook-matcher-body-coherence.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-hosting-migration.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-idle-classification.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-idle-probe-interrupted.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-idle-probe.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-idle-section-timing.sh|declares-none|reviewed 2026-10-24 (your-org/nexus-code#1953 item 2): sources monitor/watcher/_idle_probe.sh and drives its sweep timing record (_idle_timing_begin/_end and the probe-site append) against a stub pane-state.sh under a fixture NEXUS_ROOT and state dir it builds in a temp dir; no repo-wide population
 monitor/watcher/test-idle-wrapup-scan-scope.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-infra-review-recursion.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-inherited-root-guard.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -277,6 +279,7 @@ monitor/watcher/test-pane-cache.sh|unreviewed|census at dev 2a299572 (2026-09-06
 monitor/watcher/test-pane-state-asyncrun-liveness.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-pane-state-boot-absent.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-pane-state-claude-identity.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-pane-state-combined-read.sh|declares-none|reviewed 2026-10-24 (your-org/nexus-code#1953 item 2): runs monitor/pane-state.sh (and through it monitor/_tmux-window.sh) against a PRIVATE real tmux server it starts, comparing the combined command lists with the separate calls; no repo-wide population
 monitor/watcher/test-pane-state-resolver-precondition.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-pane-state-wrapped-idle.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-paste-content-marker.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -298,10 +301,12 @@ monitor/watcher/test-prune-rotation.sh|unreviewed|census at dev 2a299572 (2026-0
 monitor/watcher/test-public-guard-refusal.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-public-mirror-form-rows.sh|declares-none|reviewed 2026-10-07 (your-org/nexus-code#1761): runs monitor/public-mirror/leak-gate.sh with the dictionary (mapping.tsv) against throwaway fixture repos it builds under its own $WORK; the only repo files it reads are those two, never a population
 monitor/watcher/test-public-mirror-leak-gate-commit.sh|declares-none|reviewed 2026-09-25 (your-org/nexus-code#1006): a unit suite over one throwaway fixture repository it builds under its own $WORK — it runs monitor/public-mirror/leak-gate.sh --commit against commits made there with a synthetic map; every git command it issues is aimed at that fixture, never at this tree, so enrolling it would declare no repo-wide population
+monitor/watcher/test-public-mirror-leak-gate-messages.sh|declares-none|reviewed 2026-10-19 (your-org/nexus-code#1889 item 9): a unit suite over one throwaway fixture repository it builds under its own $WORK — it runs monitor/public-mirror/leak-gate.sh --messages against commits made there with a synthetic map; every git command it issues is aimed at that fixture, never at this tree, so enrolling it would declare no repo-wide population
 monitor/watcher/test-public-mirror-leak-gate-fail-closed.sh|declares-none|reviewed 2026-10-07 (your-org/nexus-code#1760): runs monitor/public-mirror/leak-gate.sh with a SYNTHETIC map against throwaway fixture repos under its own $WORK; reads no repo-wide population
 monitor/watcher/test-public-mirror-overlay-drift.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-public-mirror-symlink-target.sh|declares-none|reviewed 2026-09-25 (your-org/nexus-code#1301): a unit suite over throwaway fixture repositories it builds under its own $WORK — it runs monitor/public-mirror/leak-gate.sh and a copy of build.sh against them with a synthetic map; every `git ls-files`/`git grep` it performs is aimed at those fixtures, never at this tree, so enrolling it would declare no repo-wide population
 monitor/watcher/test-public-mirror-sync-base.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-read-allowlist-guard.sh|declares-none|read allow-list fence (your-org/your-nexus#557): drives read-allowlist-guard.sh with synthetic payloads under a mktemp tree plus a copied fake nexus for spawn-worker.sh; reads no repo-wide population
 monitor/watcher/test-recover-pidfile-sync.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-recovery-verb-mutation.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-reemit-backoff.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -341,6 +346,7 @@ monitor/watcher/test-requests-inbox.sh|unreviewed|census at dev 2a299572 (2026-0
 monitor/watcher/test-respawn-async.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-respawn-loop-guard.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-respawn-loop-integration.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-respawn-spawn-lock.sh|declares-none|reviewed 2026-10-23 (your-org/nexus-code#1937): sources monitor/watcher/_respawn.sh and drives _respawn_spawn_window against a stateful tmux STUB on PATH in a temp dir; no repo-wide population, no tmux server
 monitor/watcher/test-respawn.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-resume-env-strip.sh|declares-none|reviewed 2026-09-22 (your-org/nexus-code#1613): no repo-wide population — it sources monitor/watcher/_test_helpers.sh and runs monitor/shellenv/bash_env.sh and monitor/shellenv/.zshenv as preludes under stand-in parents; hermetic (env -i, empty HOME)
 monitor/watcher/test-agent-tmpdir.sh|declares-none|reviewed 2026-09-23 (your-org/nexus-code#1628): no repo-wide population — it sources monitor/watcher/_test_helpers.sh and runs monitor/shellenv/bash_env.sh, monitor/shellenv/.zshenv and monitor/locals-env.sh (each sourcing monitor/shellenv/tmpdir.sh) under stand-in parents; hermetic (env -i, fixture NEXUS_TMPDIR_BASE, never the filesystem root)
@@ -348,6 +354,7 @@ monitor/watcher/test-retire-preflight-audit-scope.sh|unreviewed|census at dev 2a
 monitor/watcher/test-root-pinning-residuals.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-run-tests-bounded.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-run-tests-false-pass.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-scan-print.sh|declares-none|#2143: drives scan-print.sh on temp files with invented tokens; reads no repo-wide population
 monitor/watcher/test-scheduler-priority-queue.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-secondary-clone-state.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-self-fix-tracker-search.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -383,6 +390,7 @@ monitor/watcher/test-spawn-worker.sh|unreviewed|census at dev 2a299572 (2026-09-
 monitor/watcher/test-spawn-worker-state-dir.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-spawn-worker-trust-seed.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-spawn-worker-trust-verify.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-startup-target-guard.sh|declares-none|reviewed 2026-10-23 (your-org/nexus-code#1931): extracts the startup target guard block from monitor/watcher/main.sh and drives it with a stubbed probe and decision tree; reads only main.sh, no repo-wide population
 monitor/watcher/test-startup-window-signal.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-stub-claude-classifier-sigpipe.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-supervisor-liveness.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -397,6 +405,7 @@ monitor/watcher/test-target-config.sh|unreviewed|census at dev 2a299572 (2026-09
 monitor/watcher/test-target-window-live.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-task-registration-table.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-tmpfs-guard.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-tmux-alias-cache.sh|declares-none|reviewed 2026-10-24 (your-org/nexus-code#1953 item 1): drives monitor/tmuxwrap/tmux against a PRIVATE real tmux server and a fixture cache dir it builds in a temp dir; no repo-wide population
 monitor/watcher/test-tmux-fixture-shell-parity.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-tmux-lookup-sigpipe.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-tmux-shim.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -408,6 +417,8 @@ monitor/watcher/test-upload-asset-bootstrap.sh|unreviewed|census at dev 2a299572
 monitor/watcher/test-upload-asset-concurrency.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-upload-asset-fd-leak.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-upload-asset-gitignore.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
+monitor/watcher/test-upload-asset-layout.sh|declares-none|#551: drives upload-asset.sh refusals (exit 8) on temp files with a bogus asset repo; reads no repo-wide population
+monitor/watcher/test-upload-asset-readonly-source.sh|declares-none|#2011/#2042/#2050: drives upload-asset.sh against a fake nexus and local bare remote; reads no repo-wide population
 monitor/watcher/test-upload-asset-positional.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-upload-asset-root-pinning.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-v2-staging-tasks.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -421,7 +432,6 @@ monitor/watcher/test-watcher-robustness.sh|unreviewed|census at dev 2a299572 (20
 monitor/watcher/test-watcher-singleton-groups.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-watcher-supervise.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-window-session-id.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
-monitor/watcher/test-worker-floor-content.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-worker-floor-synthetic-fixtures.sh|declares-none|reviewed 2026-10-07 (your-org/nexus-code#1762): reads four named files (spawn-worker.sh's floor-extraction awk, the worker-defaults and self-fix skills, mapping.tsv's shape rows); no repo-wide population
 monitor/watcher/test-worker-health.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
 monitor/watcher/test-worker-heartbeat.sh|unreviewed|census at dev 2a299572 (2026-09-06); not yet asked what it reads
@@ -436,7 +446,10 @@ monitor/watcher/test-pane-state-longjob-discount.sh|declares-none|fixture-driven
 monitor/watcher/test-integration/test-realmodel-longjob-wake.sh|declares-none|cc-harness scenario (EXEMPT in gate-coverage.tsv, self-skips under the mock backend); drives the real binary, reads no population (#1535)
 monitor/watcher/test-watcher-supervise-probe.sh|declares-none|reviewed 2026-09-25 by its author (your-org/nexus-code#1532): a unit and end-to-end suite over stub tick/revive scripts and a hermetic NEXUS_STATE_DIR with its own dispatcher child; it walks no repo-wide population, so enrolling it would declare none
 monitor/watcher/test-prelude-render-deadline.sh|declares-none|reviewed 2026-10-01 by bundle-1001c (your-org/nexus-code#1698, reopened): a unit suite over monitor/watcher/_idle_probe.sh (render_idle_prelude's render deadline, the time-sliced pane-state.sh fork, the unprobed count) against a fixture state dir, a stubbed tmux and a stubbed pane-state.sh; it walks no repo-wide population, so enrolling it would declare none
+monitor/watcher/test-probe-prefetch.sh|declares-none|reviewed 2026-11-03 by nexus-probe-budget (your-org/nexus-code#1986, #1698): a unit suite over monitor/watcher/_idle_probe.sh (the asynchronous probe prefetch, its cap and deadline), _pane_cache.sh and main.sh:_compose_report_body (render once) against a fixture state dir, a stubbed tmux and a stubbed pane-state.sh, the same shape as test-prelude-render-deadline.sh; it walks no repo-wide population, so enrolling it would declare none
 monitor/watcher/test-prelude-sweep-reuse.sh|declares-none|reviewed 2026-09-30 by the bundle-0930 integration pass (your-org/nexus-code#1698): a unit suite over monitor/watcher/_idle_probe.sh and _pane_cache.sh (render_idle_prelude, the recorder sweep marker, the per-sweep knob memo) against a fixture state dir and a stubbed pane-state.sh it counts forks of; it walks no repo-wide population, so enrolling it would declare none
 monitor/watcher/test-artifact-link-check.sh|declares-none|bundle 32 (#1856): unit test of artifact-link-check.sh, gh-shim's gh() and two ng verbs against planted bodies in a mktemp fixture; reads no repo-wide population
 monitor/watcher/test-cc-auto-update-stale-checkout.sh|declares-none|bundle 32 (#1855): drives cc-auto-update-apply.sh stale-check/block against per-case bare+clone fixture repos under mktemp; reads no repo-wide population
 monitor/watcher/test-skeptic-second-reviewer.sh|declares-none|bundle 32 (#1858): drives spawn-worker.sh --skeptic-role against a copied fake nexus with its own obligation ledger; reads no repo-wide population
+monitor/watcher/test-slurm-env-assert.sh|declares-none|bundle 49 (#1977): drives slurm-env-assert.sh under env -i with planted credential-shaped names and a mutant copy; reads no repo-wide population
+monitor/watcher/test-slurm-mem-guard.sh|declares-none|bundle 49: drives slurm-mem-guard.sh against real python3 and fake interpreters in a mktemp dir; reads no repo-wide population

@@ -966,7 +966,12 @@ echo '=== E: the UNKNOWN path at EVERY caller (your-org/nexus-code#1017 F1) ==='
 # discriminates is whether `paste-buffer` was ever ATTEMPTED, so every
 # case below asserts the RECORDER, and rc only where it discriminates.
 new_server e1; SE1="$SOCK"
-tx "$SE1" new-window -d -n victim 'sleep 120' 2>/dev/null
+# The victim is an AGENT stand-in (a copy of sleep named `claude`, judged by
+# /proc/<pid>/exe): paste-followup.sh refuses a non-agent pane BEFORE the #745
+# guard (your-org/nexus-code#2016), so a plain `sleep` would make E3 measure
+# that refusal instead of the unknown-liveness one it exists for.
+mkdir -p "$WORK/agentbin"; cp "$(command -v sleep)" "$WORK/agentbin/claude"
+tx "$SE1" new-window -d -n victim "$WORK/agentbin/claude 120" 2>/dev/null
 sleep 0.3
 UDIR="$WORK/ubin"; mkdir -p "$UDIR"
 PASTE_LOG="$WORK/paste-attempts.log"

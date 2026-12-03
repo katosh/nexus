@@ -21,9 +21,7 @@
 #
 # Asset tree layout (under the asset repo root):
 #   assets/<issue-N>/<basename>            issue-tied (use --issue N)
-#   assets/reports/<basename>              reports/ source path
-#   assets/general/<basename>              everything else
-#   <free-form>                            override via --repo-path
+#   (no other placement: no assets/general, no assets/reports; --repo-path must stay under assets/<N>/)
 #
 # Storage:
 #   - Asset repo is maintained as a local clone at `assets/` under
@@ -91,6 +89,9 @@
 #      or the destination is not an `owner/name` (#1694: no clone to key).
 #      Like 4, a 7 is decided BEFORE anything is staged or any git verb runs
 #      (your-org/nexus-code#1173).
+#   9  REFUSED: file larger than 100 MiB = 104,857,600 bytes (GitHub blocks it at push; symlinks are measured at their target); decided before anything is staged or committed.
+#   8  REFUSED: layout rule (your-org/your-nexus#551): no --issue N / destination not under
+#      assets/<issue-N>/. Decided before anything is staged. The message says what to do.
 #   4  REFUSED: the nexus primary root could not be established, or
 #      `<root>/assets` is not a git repository rooted at itself
 #      (your-org/nexus-code#1077). Distinct from 3 on purpose — 3 means the
@@ -294,6 +295,7 @@ usage: upload-asset.sh <local-path> [--issue N] [--repo-path <path>]
                        [--replace]
 Run with --help for the full reference.
 Exit 1 is BAD USAGE — it is not an asset-repo failure (that is exit 3).
+Exit 8 is a LAYOUT REFUSAL (no --issue N / not under assets/<N>/).
 Exit 5 is a DESTINATION COLLISION — pass --repo-path <unique path> or --replace.
 EOU
     fi
@@ -364,16 +366,79 @@ case "$SHAPE" in
     *) echo "--shape must be pin|latest, got: $SHAPE" >&2; usage 1 ;;
 esac
 
+# OPT-IN SCAN GATE (your-org/nexus-code#1992). Unset (the default) changes
+# nothing. When github.upload_scan_patterns names a pattern file, the source is
+# classified by CONTENT, never by extension (an .svg, .py or .html carries text
+# too), before any git work:
+#   archive (zip, gzip, bzip2, xz, 7z, tar magic)  -> refused: members unscanned
+#   text (no NUL byte anywhere)                    -> scan-print --check --normalised
+#   binary image (PNG, JPEG, GIF, WebP magic)      -> the same scan on its raw
+#                                                     bytes (tEXt/EXIF carry text);
+#                                                     rendered pixels stay unseen
+#   any other binary (PDF, ...)                    -> refused: compressed text
+#                                                     cannot be scanned
+# A hit refuses; an unusable pattern file refuses (fail closed). `ng wrap-up`
+# uploads through this script, so it is covered too.
+_scan_kind() {   # $1 = file -> archive|text|image|binary
+    local h
+    h=$(head -c 264 -- "$1" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    case "$h" in
+        504b0304*|504b0506*|504b0708*|1f8b*|425a68*|fd377a585a00*|377abcaf271c*) echo archive; return ;;
+    esac
+    [[ "${h:514:10}" == 7573746172 ]] && { echo archive; return; }   # "ustar" at offset 257
+    local nul; nul=$(tr -dc '\000' < "$1" | wc -c)     # NUL bytes; reads to the end
+    [[ "${nul// /}" == 0 ]] && { echo text; return; }
+    case "$h" in
+        89504e470d0a1a0a*|ffd8ff*|47494638*) echo image; return ;;
+        52494646????????57454250*) echo image; return ;;              # RIFF....WEBP
+    esac
+    echo binary
+}
+_scan_patterns="$(_cfg github.upload_scan_patterns "")"
+# A relative pattern path is relative to the nexus root, never the caller's cwd.
+[[ -n "$_scan_patterns" && "$_scan_patterns" != /* ]] && _scan_patterns="$_nexus_root/$_scan_patterns"
+if [[ -n "$_scan_patterns" ]]; then
+    case "$(_scan_kind "$LOCAL")" in
+        text|image)
+            _scan_rc=0
+            _scan_err="$("$_script_dir/scan-print.sh" --check --normalised "$_scan_patterns" "$LOCAL" 2>&1 >/dev/null)" || _scan_rc=$?
+            if (( _scan_rc == 3 )); then
+                _scan_n="${_scan_err#scan-print: }"; _scan_n="${_scan_n%% *}"
+                echo "upload refused: scan positive ($_scan_n line(s)); nothing uploaded" >&2
+                exit 1
+            elif (( _scan_rc != 0 )); then
+                echo "upload refused: scan could not run; check github.upload_scan_patterns ($_scan_patterns)" >&2
+                exit 1
+            fi ;;
+        archive)
+            echo "upload refused: an archive's members cannot be scanned (github.upload_scan_patterns is set); upload the files themselves" >&2
+            exit 1 ;;
+        *)
+            echo "upload refused: a non-image binary cannot be scanned (github.upload_scan_patterns is set); upload a text or image form" >&2
+            exit 1 ;;
+    esac
+fi
+
 BASENAME="$(basename "$LOCAL")"
+# LAYOUT RULE (your-org/your-nexus#551): the asset repo holds artefacts of ONE
+# GitHub issue each, under assets/<issue-N>/. The old silent fallbacks
+# (assets/general/, assets/reports/) turned the repo into a dumping ground and
+# are REFUSED (exit 8). Project code, run records, datasets and docs belong in
+# the project's own repo; large media is served and linked by URL.
+_layout_refuse() {
+    {
+        echo "upload-asset.sh: REFUSED: $1"
+        echo "  This repo holds artefacts of one GitHub issue each: assets/<issue-N>/."
+        echo "  Do instead:"
+        echo "    upload-asset.sh $LOCAL --issue <N>        # N = the issue this belongs to"
+        echo "    (placement override must stay under assets/<N>/, e.g. --repo-path <N>/sub/$BASENAME)"
+        echo "  Project code, run records, datasets, docs: commit to the project's own repo."
+    } >&2
+    exit 8
+}
 if [[ -z "$REPO_PATH" ]]; then
-    if [[ -n "$ISSUE" ]]; then
-        REPO_PATH="assets/$ISSUE/$BASENAME"
-    else
-        case "$LOCAL" in
-            reports/*|*/reports/*) REPO_PATH="assets/reports/$BASENAME" ;;
-            *)                     REPO_PATH="assets/general/$BASENAME" ;;
-        esac
-    fi
+    [[ -n "$ISSUE" ]] || _layout_refuse "no --issue N given (the old assets/general and assets/reports fallbacks are gone)"
+    REPO_PATH="assets/$ISSUE/$BASENAME"
 fi
 
 # Normalise REPO_PATH: a leading `assets/` is optional. Callers may
@@ -383,6 +448,9 @@ case "$REPO_PATH" in
     assets/*) ;;
     *)        REPO_PATH="assets/$REPO_PATH" ;;
 esac
+[[ "/$REPO_PATH/" != *"/../"* && "/$REPO_PATH/" != *"/./"* && "$REPO_PATH" != *"//"* ]] || _layout_refuse "destination '$REPO_PATH' has a . or .. or empty path segment"
+[[ "$REPO_PATH" =~ ^assets/[0-9]+/[^/].* ]] || _layout_refuse "destination '$REPO_PATH' is not under assets/<issue-N>/"
+[[ -z "$ISSUE" || "$ISSUE" =~ ^[0-9]+$ ]] || _layout_refuse "--issue must be a number, got '$ISSUE'"
 
 [[ -n "$MESSAGE" ]] || MESSAGE="Add asset $BASENAME via upload-asset.sh"
 
@@ -489,7 +557,14 @@ _LOCK_FD=9
 _git_hardened() {
     # Defined inside the function so a suite that lifts it verbatim
     # (test-upload-asset-fd-leak.sh) gets the helper with it.
-    local helper='!f() { test "$1" = get || exit 0; printf "username=x-access-token\npassword=%s\n" "$NEXUS_ASSET_TOKEN"; }; f'
+    # The helper DRAINS its stdin first (your-org/nexus-code#1895). git writes
+    # the request to the helper's stdin; a helper that exits before that write
+    # kills git with SIGPIPE (rc 141, empty stdout, empty stderr). Measured
+    # with git 2.17.1 (the system git) at load ~99: 40 of 300 fills died with
+    # the old shape, 0 of 300 with `cat >/dev/null` first. git 2.56 showed 0 of
+    # 300 for both, so the race is the older git's, and the system git is what
+    # a scrubbed PATH (Slurm, env -i) reaches.
+    local helper='!f() { cat >/dev/null; test "$1" = get || exit 0; printf "username=x-access-token\npassword=%s\n" "$NEXUS_ASSET_TOKEN"; }; f'
     GIT_TERMINAL_PROMPT=0 NEXUS_ASSET_TOKEN="${TOKEN:-}" \
     git -c credential.helper= -c "credential.helper=$helper" "$@" {_LOCK_FD}>&-
 }
@@ -885,10 +960,30 @@ elif [[ "$_origin_repo" == "$REPO" && "${NEXUS_ALLOW_ORIGIN_ASSET_REPO:-0}" != 1
 fi
 
 # --- 1. STAGE: publish this request (lock-free, atomic) --------------------
+# GitHub blocks any file larger than 100 MiB (104,857,600 bytes) at push (GH001;
+# docs.github.com "About large files on GitHub"). Without this check the
+# request is staged, committed locally, the push fails after every retry and the
+# local commit plus the queued request jam every later upload (nexus 2026-11-18,
+# a 177 MB zip). Refuse BEFORE anything is staged or committed.
+_sz=$(stat -L -c %s -- "$LOCAL")   # -L: cp follows a symlink, so the TARGET's size is what gets pushed
+if (( _sz > 104857600 )); then
+    {
+        echo "upload-asset.sh: REFUSED (exit 9): $LOCAL is $(( _sz / 1048576 )) MiB ($_sz bytes); GitHub blocks any file larger than 100 MiB (104,857,600 bytes) at push."
+        echo "  Nothing was staged or committed. Do instead: publish it as a release asset and link that URL:"
+        echo "    gh release create <tag> $LOCAL --repo $REPO --latest=false"
+        echo "  (with the bot token: GH_TOKEN=\$(monitor/mint-token.sh)), or split the file."
+    } >&2
+    exit 9
+fi
 mkdir -p "$STAGING_DIR"
 REQ_BASE="$(mktemp -u "$STAGING_DIR/req.XXXXXXXXXX")"
 REQID="$(basename "$REQ_BASE")"
-cp "$LOCAL" "$REQ_BASE.blob"
+# MODE-NEUTRAL (your-org/nexus-code#2011, #2042, #2050): a read-only (0444) source
+# used to give a read-only staged blob, and the drain's cp onto a read-only
+# destination then failed and wedged every caller's upload. The blob and the
+# destination never inherit the source's mode.
+cp --no-preserve=mode -- "$LOCAL" "$REQ_BASE.blob"
+chmod 0660 -- "$REQ_BASE.blob"
 # Marker carries everything the manager needs; published via atomic rename so
 # a half-written marker is never visible to a draining manager.
 {
@@ -1025,7 +1120,19 @@ while :; do
             echo "upload-asset.sh: request $reqid refused: $rp holds a different asset (no --replace)" >&2
             continue
         fi
-        cp "$blob" "$dest"
+        # PER-REQUEST FAILURE (your-org/nexus-code#2050): one request that cannot
+        # be placed (read-only leftover, vanished blob) is refused on its own and
+        # the rest of the batch continues. -f replaces an unwritable leftover.
+        if ! cp -f --no-preserve=mode -- "$blob" "$dest" 2>/dev/null; then
+            _refused["$reqid"]="$(
+                printf 'upload-asset.sh: FAILED (exit 5 channel) — could not place %s in the asset clone.\n' "$rp"
+                printf '  Nothing of this request was uploaded; other requests in the batch were not affected.\n'
+                printf '  Re-run the upload (check the destination path is writable in the asset clone).\n'
+            )"
+            echo "upload-asset.sh: request $reqid failed to place $rp; refused, batch continues" >&2
+            continue
+        fi
+        chmod u+rw -- "$dest" 2>/dev/null || true
         if _git_assets check-ignore -q -- "$rp"; then
             echo "upload-asset.sh: $rp matches a .gitignore rule in the asset" \
                  "repo; force-adding past it. The asset repo exists to host" \

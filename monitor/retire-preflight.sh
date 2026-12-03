@@ -23,9 +23,14 @@
 #   poll has not attributed it yet.
 #
 # Design contract:
-#   - Cheap and SIDE-EFFECT-FREE: only reads (pane capture via
-#     pane-state.sh + a handful of small state-file reads). Writes
-#     nothing, mutates no state.
+#   - DECIDES FROM READS ONLY (pane capture via pane-state.sh + a handful
+#     of small state-file reads), and changes no state any gate reads. It is
+#     NOT write-free: each run appends AUDIT rows to the action log via
+#     `ng log-action` (events preflight-start, skeptic-marker-gate,
+#     skeptic-obligation-gate, skeptic-disposition-gate; #964, #975, #1953),
+#     on the permit path too, and
+#     `ng skeptic-disposition` may refresh its reports index cache. Running
+#     it "just to look" leaves those rows (your-org/nexus-code#1924).
 #   - CONSERVATIVE: any doubt → no-go. A deferred retire costs one wake
 #     cycle and is fully recoverable; a wrong-go destroys live operator
 #     context (the incident). When the safety check itself cannot run
@@ -97,6 +102,9 @@
 #      check) closed the edge at the exact instant the hazard began, and the
 #      recorded `sk911` timeline replayed through it returns `safe=1`.
 #      See monitor/_obligations.sh and the replay in monitor/test-obligations.sh.
+#   1e. An UNCLEARED DECLARED EXCEPTION (`$STATE_DIR/declared-exceptions/<window>.tsv`,
+#      written by `ng wrap-up --declare-exception "<kind>: <why>"`). Each row
+#      refuses until `ng exception clear <window> <kind> --reason "…"` (#2098).
 #   3. A VALID operator-engaged mark (`_openg_marked`, the watcher's own
 #      self-expiring validity predicate). Catches the case where the
 #      poll DID already attribute the engagement.
@@ -221,10 +229,56 @@ export STATE_DIR
 # `action-log.jsonl` — 10,275 of 30,530 rows (33.7%) measured on #1369, ~121
 # suite runs at 24 rows each on #1335. In production this is a no-op: with no
 # override, STATE_DIR already equals what the child would have resolved. It
-# diverges exactly when a caller overrode it, which is the intent. The three
+# diverges exactly when a caller overrode it, which is the intent. The four
 # `log-action` sites below ALSO carry the prefix explicitly, so a reader of
 # any one of them sees the scoping without having to find this line.
 export NEXUS_STATE_DIR="$STATE_DIR"
+
+# ---- START RECORD (your-org/nexus-code#1953 item 6) ------------------------
+#
+# The three gate rows below are all written at or after the marker gate, so the
+# time a run spent BEFORE it (tmux name resolution, the pane-state probe with
+# its re-samples, the submit check) left no trace: the orchestrator's 120 s
+# tool timeouts on retire could not be located from the record. This row opens
+# the run. `run=` is on every row this script writes, so a start pairs with its
+# own gate rows even when two retires of one window overlap; `started=` is this
+# script's own entry epoch, read before `ng` is even spawned, because the row's
+# `ts` is when the write LANDED.
+#
+# `target=` is the key as given, NOT `window=`: it is logged before the name is
+# resolved (that resolution is part of what is being timed), so for an index or
+# `session:window` key it is not the name the gate rows carry. Pair on `run=`.
+#
+# Concurrent and best-effort. A synchronous `ng log-action` is 1.5-3.0 s at
+# load ~105 (measured 2026-10-24), which would add to the very wall this row
+# exists to measure, so it runs in the background beside the probe and is
+# reaped at exit — the EXIT trap `wait`s, so the row is on disk when this
+# script returns and a caller reading the log right after sees it. The trap
+# runs `wait` and nothing else: a trap that does not call `exit` leaves the
+# script's own status untouched, so a failed, hung (bounded by the same
+# `timeout` the gate rows use) or absent `ng` cannot change the verdict or
+# the exit code. There is no other `trap` in this file; adding one must keep
+# this `wait`.
+printf -v _rp_started '%(%s)T' -1
+_rp_run="$$-$_rp_started"
+_rp_start_pid=""
+_rp_start_ng=""
+if [[ -x "$self_dir/ng" ]]; then
+    _rp_start_ng="$self_dir/ng"
+elif [[ -n "${NEXUS_ROOT:-}" && -x "$NEXUS_ROOT/monitor/ng" ]]; then
+    _rp_start_ng="$NEXUS_ROOT/monitor/ng"
+fi
+if [[ -n "$_rp_start_ng" ]]; then
+    ( NEXUS_STATE_DIR="$STATE_DIR" timeout "${RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT:-60}" \
+        "$_rp_start_ng" log-action retire-preflight \
+        --event preflight-start \
+        --extra "target=$target" \
+        --extra "run=$_rp_run" \
+        --extra "started=$_rp_started" \
+        >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
+    _rp_start_pid=$!
+    trap '[[ -n "$_rp_start_pid" ]] && wait "$_rp_start_pid" 2>/dev/null' EXIT
+fi
 
 # ---- resolve the window NAME and a pane-state target ----------------------
 # State files are keyed on the window NAME. pane-state.sh takes an
@@ -998,6 +1052,7 @@ if [[ -n "${_sk_ng_bin:-}" ]]; then
         "$_sk_ng_bin" log-action retire-preflight \
         --event skeptic-marker-gate \
         --extra "window=$win_name" \
+        --extra "run=$_rp_run" \
         --extra "marker=$( [[ -f "$sk_pending" ]] && printf 'present' || printf 'absent' )" \
         --extra "marker-path=$sk_pending" \
         --extra "pane-state=$pane_state" \
@@ -1105,6 +1160,7 @@ if [[ -n "$_sk_ng_bin" ]]; then
         "$_sk_ng_bin" log-action retire-preflight \
         --event skeptic-obligation-gate \
         --extra "window=$win_name" \
+        --extra "run=$_rp_run" \
         --extra "probe-rc=$_sk_owed_rc" \
         --extra "outstanding=$(sed -n 's/.*outstanding=\([0-9]*\).*/\1/p' <<<"$_sk_owed_out" | head -1)" \
         --extra "decision=$( (( _sk_owed_rc == 0 )) && printf 'pass' || printf 'refuse' )" \
@@ -1113,7 +1169,7 @@ if [[ -n "$_sk_ng_bin" ]]; then
 fi
 if [[ -n "$_sk_ng_bin" ]] && (( _sk_owed_rc != 0 )); then
     if (( _sk_owed_rc == 124 )); then
-        emit 0 "$pane_state" "the per-task skeptic-obligation probe TIMED OUT — 'could not look' is not 'nothing to find', refusing kill (your-org/nexus-code#961)"
+        emit 0 "$pane_state" "the per-task skeptic-obligation probe TIMED OUT after ${RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT:-60}s (bound: RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT) — 'could not look' is not 'nothing to find', refusing kill (your-org/nexus-code#961)"
         exit 1
     fi
     # rc 3 is REFUSED-CANNOT-DETERMINE, not "owes N". Saying "owes 1" here
@@ -1315,6 +1371,7 @@ if [[ -n "$ng_bin" ]]; then
         "$ng_bin" log-action retire-preflight \
         --event skeptic-disposition-gate \
         --extra "window=$win_name" \
+        --extra "run=$_rp_run" \
         --extra "state=${disp_state:-<empty>}" \
         --extra "probe-rc=$disp_rc" \
         --extra "report=${disp_report:--}" \
@@ -1327,7 +1384,10 @@ if [[ -z "$ng_bin" ]] || (( disp_rc != 0 )) || [[ -z "$disp_state" ]] \
    || [[ "$disp_state" == "unknown" ]]; then
     _why="disposition probe could not run"
     [[ -z "$ng_bin" ]] && _why="monitor/ng not found (disposition probe unavailable)"
-    (( disp_rc == 124 )) && _why="disposition probe TIMED OUT"
+    # Name the bound AND its knob (your-org/nexus-code#1917): the operator
+    # raised three SKEPTIC_* timeouts against this refusal on 2026-10-22, and
+    # none of them reaches this probe.
+    (( disp_rc == 124 )) && _why="disposition probe TIMED OUT after ${RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT:-60}s; the bound is RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT"
     [[ "$disp_state" == "unknown" ]] && _why="reports corpus not enumerable"
     emit 0 "$pane_state" "cannot determine whether this window's report asks for another skeptic pass ($_why) — 'could not look' is not 'nothing to find' (your-org/nexus-code#813), refusing kill"
     exit 1
@@ -1422,6 +1482,8 @@ case "$disp_state" in
             printf 'retire-preflight: %q filed a report ASKING for another skeptic pass:\n' "$win_name" >&2
             printf '  report: %s\n' "$disp_report" >&2
             printf '  disposition: second-pass\n' >&2
+            # why: #2104 — a filed verdict that predates the report's last edit is not "no verdict".
+            [[ -n "${_v_ts:-}" ]] && printf '  A skeptic verdict on this window IS on the ledger (%s) but the report was edited after it, so it does not cover these bytes; if the edit only answered that verdict, `ng skeptic resolve` below settles it.\n' "$_v_ts" >&2
             printf '  Retiring it now strands the reviewer its target is waiting for — the target\n' >&2
             printf '  then loops on `skeptic-channel.sh await` exit 4 forever, indistinguishable\n' >&2
             printf '  from "the skeptic has not started yet" (your-org/nexus-code#813).\n' >&2
@@ -1458,7 +1520,7 @@ esac
 _delta_owed_rec="$STATE_DIR/skeptic/pending/.$(wk_encode "$win_name").delta-owed"
 if [[ -e "$_delta_owed_rec" ]]; then
     _delta_what=$(sed -n 's/^what=//p' "$_delta_owed_rec" 2>/dev/null | sed -n 1p)
-    printf 'retire-preflight: %q is OWED A DELTA REVIEW that the orchestrator recorded and that has not been requested:\n' "$win_name" >&2
+    printf 'retire-preflight: %q is OWED A DELTA REVIEW that the orchestrator or a skeptic verdict recorded and that has not been requested:\n' "$win_name" >&2
     printf '  what: %s\n' "${_delta_what:-<unreadable: $_delta_owed_rec>}" >&2
     printf '  The worker'"'"'s next `ng wrap-up` arms it and files the spawn-skeptic request. To WITHDRAW the\n' >&2
     printf '  promise on the record:  monitor/ng skeptic resolve %q --reason "<why no delta review after all>" --withdraw-delta\n' "$win_name" >&2
@@ -1595,6 +1657,30 @@ else
     printf 'safe=0 window=%s pane=%s reason=%s\n' "$win_name" "$pane_state" \
         "cannot source monitor/_obligations.sh (the obligation ledger) — cannot establish whether this window owes another one a verdict; doubt about an IRREVERSIBLE kill refuses (your-org/nexus-code#845)"
     exit 1
+fi
+
+# ---- check 1e: an uncleared DECLARED EXCEPTION ----------------------------
+# `ng wrap-up --declare-exception "<fanout|async|disposition>: <why>"` lets a
+# worker wrap up past one of those refusals and records a row here (#2098 Q6):
+# the exception is allowed, the unfinished item is not forgotten. The window
+# stays until each row is cleared. No re-evaluation: a row is cleared only by
+# `ng exception clear` (the condition is not cheaply re-checkable from here).
+# Fail-closed: a row file this cannot read refuses.
+de_file="$STATE_DIR/declared-exceptions/$(wk_encode "$win_name").tsv"
+if [[ -e "$de_file" ]]; then
+    if [[ ! -r "$de_file" ]]; then
+        emit 0 "$pane_state" "declared-exceptions file $de_file is unreadable — cannot establish whether this window has uncleared declared exceptions; doubt about an IRREVERSIBLE kill refuses"
+        exit 1
+    fi
+    de_items=""
+    while IFS=$'\t' read -r de_kind de_ts de_why de_detail; do
+        [[ -n "$de_kind" ]] || continue
+        de_items+=" | $de_kind (declared $de_ts: $de_why; left uncleared: ${de_detail:0:160}) -> clear: ng exception clear $win_name $de_kind --reason \"<what settled it>\""
+    done < "$de_file"
+    if [[ -n "$de_items" ]]; then
+        emit 0 "$pane_state" "this window has UNCLEARED declared wrap-up exception(s) (ng wrap-up --declare-exception)${de_items}"
+        exit 1
+    fi
 fi
 
 # ---- check 2: FRESH, operator-attributed user-prompt submit ---------------

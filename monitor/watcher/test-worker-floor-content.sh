@@ -21,25 +21,42 @@
 set -u
 _test_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 _repo_root=$(cd "$_test_dir/../.." && pwd)
+
+# The files this suite reads, repo-relative. The body resolves every path
+# from these, and `gp_population` prints them, so the declaration cannot
+# drift from what is read (guard-populations.manifest row; #1219 enrolment).
+_fc_skill=skills/nexus.worker-defaults/SKILL.md
+_fc_page=skills/nexus.worker-defaults/reference/on-demand.md
+_fc_claude=CLAUDE.md
+_fc_spawn=monitor/spawn-worker.sh
+# shellcheck disable=SC1091
+. "$_test_dir/../_guard_population.sh"
+gp_population() { printf '%s\n' "$_fc_skill" "$_fc_page" "$_fc_claude" "$_fc_spawn"; }
+gp_handle "$@"
+
 PASS=0; FAIL=0; SKIP=0
 ok()   { printf '  PASS: %s\n' "$1"; PASS=$(( PASS + 1 )); }
 bad()  { printf '  FAIL: %s\n' "$1" >&2; FAIL=$(( FAIL + 1 )); }
 skip() { printf '  SKIP: %s\n' "$1"; SKIP=$(( SKIP + 1 )); }
 
-SKILL="$_repo_root/skills/nexus.worker-defaults/SKILL.md"
+SKILL="$_repo_root/$_fc_skill"
 floor=$(awk '/^## Worker floor[[:space:]]*$/{f=1;next} f && /^## /{exit} f' "$SKILL")
 [[ -n "$floor" ]] || { echo "could not extract ## Worker floor from $SKILL" >&2; exit 1; }
 
-echo "=== the floor carries the #1446 and #1422 rules ==="
+# your-org/nexus-code (operator request 2026-11-11): the floor keeps only the
+# always-applies rules; tool mechanics moved VERBATIM to an on-demand page the
+# floor points at, keyed by trigger. So the #1446 search rule and the
+# async-run / bg_wedged detail are pinned in the PAGE, and the floor is pinned
+# to point there and to name only sections that exist.
+PAGE="$_repo_root/$_fc_page"
+[[ -r "$PAGE" ]] || { echo "missing on-demand page $PAGE" >&2; exit 1; }
+page=$(cat "$PAGE")
+
+echo "=== the floor carries the always-applies rules (#1422, #1523, #1540, #1685, #1533) ==="
 must=(
-  'Never `| head` an existence query'
-  'monitor/ng report-grep'
-  'async-run.sh'
   '/tmp/c$(id -u)` holds SOCKETS ONLY'
-  'bg_wedged=1'
   # your-org/nexus-code#1523: a retained rc is not an armed wake. The floor
-  # must NAME what re-invokes a parked agent (run_in_background / Monitor) and
-  # say that async-run.sh does not — measured: rc 4 retained, 809 s idle.
+  # must NAME what re-invokes a parked agent (run_in_background / Monitor).
   'A retained exit status is not an armed wake'
   'run_in_background'
   # your-org/nexus-code#1540 / #1549: a Monitor until-loop is bounded (2.1.271)
@@ -51,10 +68,79 @@ must=(
   'background time limit'
   # your-org/nexus-code#1533: sandbox-notify delivers one bit.
   'ATTENTION, not content'
+  # Operator request 2026-11-11: decide-then-tell, and what still escalates.
+  'Decide, then tell.'
+  'Never ask "is this OK?"'
+  'Still escalate to the orchestrator'
+  'served'
+  'or frozen store;'
+  # Skeptic M2 on #2019: deciding never bypasses a workspace gate.
+  'Deciding changes who chooses, not'
+  'a rerun of your own job included'
+  # Skeptic L1 on #2019: hooks bind.
+  'act on the hook when it fires'
+  'for facts only, never re-tasked'
+  'secrets and credentials'
+  'Before you ask, look'
+  'reference/on-demand.md'
+  # Operator request 2026-11-11: hourly-to-daily serving cadence, safety kept.
+  'Ship small, ship often.'
+  'served the'
+  'Cadence changes, safety does'
+  'no in-place write to a served store'
+  # Orchestrator ruling 2026-11-11: interpreters capped, text tools free on own files.
+  'In-session interpreter calls'
+  '`python -c` included'
+  'unless the file is served data or a path the'
+  # Orchestrator ruling 2026-11-11 (a job ran a script an agent edited mid-run).
+  'archived or pinned copies of its code'
+  'never working-tree files of a tree an agent may edit while it runs'
+  # Operator ruling 2026-11-11: condensed memory layout, scoped to a dir that has it.
+  'Where your memory dir has a `topics.md`'
+  'never a new memory file'
 )
 for m in "${must[@]}"; do
     if grep -qF -- "$m" <<<"$floor"; then ok "floor states: $m"; else bad "floor is missing: $m"; fi
 done
+
+echo "=== the generic floor, page and CLAUDE.md paragraph carry no workspace vocabulary (skeptic M1 on #2019) ==="
+# nexus-code ships to every operator's nexus; one workspace's gate names
+# (desk, PRECHECK, PIN class, lanes, its hosted sites) belong in that
+# workspace's own layer, never here.
+cm=$(awk '/^## Ship small, ship often/{f=1;print;next} f&&/^## /{exit} f' "$_repo_root/$_fc_claude")
+[[ -n "$cm" ]] || bad "CLAUDE.md has no '## Ship small, ship often' section"
+vocab_re='\b(desk|PRECHECK|PIN class|lanes?|evidence site|showcase|gallery)\b'
+for pair in "floor:$floor" "page:$page" "CLAUDE.md:$cm"; do
+    name=${pair%%:*}; body=${pair#*:}
+    hits=$(grep -oiE "$vocab_re" <<<"$body" | sort -u | paste -sd, -)
+    if [[ -z "$hits" ]]; then ok "$name carries no workspace vocabulary"; else bad "$name carries workspace vocabulary: $hits"; fi
+done
+if grep -qiE "$vocab_re" <<<"a desk PRECHECK PASS for the lane"; then ok "POTENCY: the vocabulary check fires on planted workspace words"; else bad "POTENCY: the vocabulary check cannot fire"; fi
+
+echo "=== the on-demand page carries the moved rules (#1446, #1523) ==="
+page_must=(
+  'Never `| head` an existence query'
+  'monitor/ng report-grep'
+  'async-run.sh'
+  'bg_wedged=1'
+  'NOT ARMED'
+  'for-lead'
+)
+for m in "${page_must[@]}"; do
+    if grep -qF -- "$m" <<<"$page"; then ok "page states: $m"; else bad "page is missing: $m"; fi
+done
+
+echo "=== every section the floor's On demand line names exists in the page ==="
+# The bullet runs from '**On demand**' to the next top-level bullet.
+od=$(awk '/^- \*\*On demand\*\*/{f=1; print; next} f && /^- /{exit} f' <<<"$floor")
+[[ -n "$od" ]] || bad "floor has no '- **On demand**' bullet"
+names=$(tr '\n' ' ' <<<"$od" | tr -s ' ' | grep -oE '\*\*[^*]+\*\*' | sed 's/\*\*//g' | grep -vx 'On demand')
+n=0
+while IFS= read -r nm; do
+    [[ -n "$nm" ]] || continue; n=$(( n + 1 ))
+    if grep -qxF "## $nm" "$PAGE"; then ok "page has section: $nm"; else bad "floor names section '$nm' that the page lacks"; fi
+done <<<"$names"
+(( n >= 9 )) && ok "the On demand line names $n sections (non-vacuous)" || bad "the On demand line names only $n sections"
 
 echo "=== the injected prompt carries them (real skill file through spawn-worker.sh --print-prompt) ==="
 # NEXUS_ALLOW_SECONDARY_ROOT=1: a clone under <primary>/work/ is re-rooted to
@@ -76,7 +162,7 @@ printf 'task body for the floor test\n' > "$T/prompt.md"
 # "could not run" — the silence-as-absence class, inside a suite written to
 # catch it.
 prompt=$(cd "$_repo_root" && NEXUS_ROOT="$_repo_root" NEXUS_ALLOW_SECONDARY_ROOT=1 CLAUDE_BIN="$T/bin/claude" \
-         bash monitor/spawn-worker.sh -n floorct -c "$T" -p "$T/prompt.md" --print-prompt 2>"$T/injector.err"); prompt_rc=$?
+         bash "$_fc_spawn" -n floorct -c "$T" -p "$T/prompt.md" --print-prompt 2>"$T/injector.err"); prompt_rc=$?
 # THE SKIP HAS EXACTLY ONE LEGITIMATE TRIGGER (w221sk, round 3): the injector
 # had no `claude` binary to resolve. Every OTHER non-zero rc or empty output —
 # a missing floor file (spawn-worker's own exit 2, the exact wiring this suite
@@ -99,7 +185,7 @@ if [[ "$(_injector_verdict "$prompt_rc" "$prompt" "$T/injector.err")" != ok ]]; 
     :
 elif grep -qF 'task body for the floor test' <<<"$prompt"; then
     ok "spawn-worker.sh --print-prompt composed a prompt (positive control: the task body is in it)"
-    for m in 'Never `| head` an existence query' 'SOCKETS ONLY' 'A retained exit status is not an armed wake'; do
+    for m in 'reference/on-demand.md' 'SOCKETS ONLY' 'A retained exit status is not an armed wake' 'Decide, then tell.'; do
         if grep -qF -- "$m" <<<"$prompt"; then ok "injected prompt carries: $m"; else bad "injected prompt lacks: $m"; fi
     done
 else
@@ -116,11 +202,16 @@ printf 'spawn-worker: floor file missing: /x/skills/nexus.worker-defaults/SKILL.
 [[ "$(_injector_verdict 0 "some prompt" "$T/e3")" == ok ]] && ok "rc 0 with output → ok (control)" || bad "healthy case misclassified"
 
 echo "=== potency: a floor with the rule removed is caught ==="
-stripped=$(grep -vF 'Never `| head` an existence query' <<<"$floor")
+stripped=$(grep -vF 'Never `| head` an existence query' <<<"$page")
 if grep -qF 'Never `| head` an existence query' <<<"$stripped"; then
-    bad "POTENCY: the stripped floor still matches — the assertion cannot fail"
+    bad "POTENCY: the stripped page still matches — the assertion cannot fail"
 else
-    ok "POTENCY: with the #1446 line removed the floor assertion would go red"
+    ok "POTENCY: with the #1446 line removed from the page the assertion would go red"
+fi
+if grep -qxF '## Slurm' <<<"$(sed 's/^## Slurm$/## Slurm jobs/' "$PAGE")"; then
+    bad "POTENCY: a renamed page section still matches — the section check cannot fail"
+else
+    ok "POTENCY: renaming a page section the floor names would go red"
 fi
 stripped=$(grep -vF 'A retained exit status is not an armed wake' <<<"$floor")
 if grep -qF 'A retained exit status is not an armed wake' <<<"$stripped"; then

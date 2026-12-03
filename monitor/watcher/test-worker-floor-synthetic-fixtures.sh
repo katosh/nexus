@@ -31,9 +31,20 @@
 #       and prescribes mktemp names (bundle 21)
 #   W9  the floor says a success-only wait never wakes on an abort and
 #       names the failure arm (bundle 21)
+#   W7b the floor prescribes a BARE `--export=NONE` and the in-job
+#       names-only assert (slurm-env-assert.sh), and W7 exempts only that
+#       exact token (#1977)
 #   W10 the floor says to do read-only aggregation in Python or a script
 #       FILE, never a `bash -c '<script>'`, and to hand that rule to
 #       in-process sub-agents (bundle 22)
+#
+# Operator request 2026-11-11: the floor keeps only the always-applies rules.
+# The Slurm job-script traps (W5 argument, W6, W7, W7b), the success-only wait
+# (W9) and the `bash -c` rule (W10) moved VERBATIM to the on-demand page
+# reference/on-demand.md, which the floor names by section. Those assertions
+# now read the PAGE; W5 still requires the floor to keep #1778 and the
+# shared-chaperon `sbatch --wait` rule; W11 requires the floor to point at the
+# page's Slurm section.
 #
 # Run: bash monitor/watcher/test-worker-floor-synthetic-fixtures.sh
 # Expected: ALL TESTS PASSED on stdout, exit 0.
@@ -48,12 +59,13 @@ SPAWN="$SRC_ROOT/monitor/spawn-worker.sh"
 FLOOR_FILE="$SRC_ROOT/skills/nexus.worker-defaults/SKILL.md"
 SELFFIX="$SRC_ROOT/skills/nexus.self-fix/SKILL.md"
 MAP="$SRC_ROOT/monitor/public-mirror/mapping.tsv"
+PAGE_FILE="$SRC_ROOT/skills/nexus.worker-defaults/reference/on-demand.md"
 
 PASS=0; FAIL=0
 pass(){ printf '  PASS: %s\n' "$1"; _th_pass; }
 fail(){ printf '  FAIL: %s\n' "$1" >&2; _th_fail; }
 
-for f in "$SPAWN" "$FLOOR_FILE" "$SELFFIX"; do
+for f in "$SPAWN" "$FLOOR_FILE" "$SELFFIX" "$PAGE_FILE"; do
     [ -r "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
 
@@ -70,6 +82,7 @@ else
 fi
 
 floor=$(awk "$prog" "$FLOOR_FILE")
+page=$(cat "$PAGE_FILE")
 if grep -qF '#1762' <<<"$floor" && grep -qF 'SAMPLE_A' <<<"$floor" \
    && grep -qF 'SYNTHETIC stand-ins' <<<"$floor"; then
     pass "W2: the injected floor carries the synthetic-fixture rule"
@@ -110,33 +123,44 @@ else
 fi
 
 # W5: the same extraction, for the Slurm launch rule (your-org/nexus-code#1778).
-if grep -qF '#1778' <<<"$floor" && grep -qF 'sbatch` ARGUMENT' <<<"$floor" \
-   && grep -qF 'sbatch --wait' <<<"$floor"; then
-    pass "W5: the injected floor carries the sbatch-argument / no --wait rule"
+if grep -qF '#1778' <<<"$floor" && grep -qF 'sbatch` ARGUMENT' <<<"$page" \
+   && grep -qF 'sbatch --wait' <<<"$floor" && grep -qF 'timeout -k 60' <<<"$floor"; then
+    pass "W5: the floor keeps #1778, no --wait and the timeout bound; the page carries the sbatch-argument rule"
 else
     fail "W5: the sbatch-argument rule is not in the floor spawn-worker.sh injects"
 fi
 
 # W6: the job-I/O / honest-exit rule, same extraction (your-org/nexus-code#1778).
-if grep -qF 'must not read or write the session scratchpad' <<<"$floor" \
-   && grep -qF 'COMPLETED 0:0' <<<"$floor" && grep -qF '/loc/scratch' <<<"$floor"; then
-    pass "W6: the injected floor carries the Slurm job-I/O / real-rc rule"
+if grep -qF 'must not read or write the session scratchpad' <<<"$page" \
+   && grep -qF 'COMPLETED 0:0' <<<"$page" && grep -qF '/loc/scratch' <<<"$page"; then
+    pass "W6: the on-demand page carries the Slurm job-I/O / real-rc rule"
 else
-    fail "W6: the Slurm job-I/O rule is not in the floor spawn-worker.sh injects"
+    fail "W6: the Slurm job-I/O rule is not in the on-demand page"
 fi
 
 # W7: the mechanism and the remedies, not the first (wrong) account. The
 # source report's own workaround was `--export=NAME=path`, and a separate
 # measurement found the wrapper drops exported env, so the floor must not
 # hand it out as the fix.
-if grep -qF 'bash -s -- <args>' <<<"$floor" && grep -qF 'Falcon' <<<"$floor" \
-   && grep -qF 'FIRST POSITIONAL' <<<"$floor" && grep -qF 'python-shebang' <<<"$floor" \
-   && grep -qF 'DROPS the submitting shell' <<<"$floor" && grep -qF 'UNVERIFIED' <<<"$floor" \
-   && grep -qF 'BY INFERENCE' <<<"$floor" && ! grep -qF 'pass the DIRECTORY' <<<"$floor" \
-   && ! grep -qF -e '--export=' <<<"$floor"; then
-    pass "W7: the sbatch rule names the measured mechanism and remedies, and never prescribes --export="
+both="$floor
+$page"
+if grep -qF 'bash -s -- <args>' <<<"$page" && grep -qF 'Falcon' <<<"$page" \
+   && grep -qF 'FIRST POSITIONAL' <<<"$page" && grep -qF 'python-shebang' <<<"$page" \
+   && grep -qF 'DROPS the submitting shell' <<<"$page" && grep -qF 'UNVERIFIED' <<<"$page" \
+   && grep -qF 'BY INFERENCE' <<<"$page" && ! grep -qF 'pass the DIRECTORY' <<<"$both" \
+   && ! grep -qF -e '--export=' <<<"${both//'`--export=NONE`'/}"; then
+    pass "W7: the sbatch rule names the measured mechanism and remedies, and prescribes no --export= but bare NONE"
 else
-    fail "W7: the sbatch rule lacks the mechanism/remedy wording, or prescribes --export="
+    fail "W7: the sbatch rule lacks the mechanism/remedy wording, or prescribes an --export= other than bare NONE"
+fi
+# W7b (#1977): a BARE `--export=NONE` is the one measured-working form through
+# the sandbox wrapper (`NONE,VAR` and any PATH export are refused), so it is the
+# only one W7 exempts; the floor must carry it with the in-job names-only assert.
+if grep -qF '`--export=NONE`' <<<"$page" && grep -qF 'slurm-env-assert.sh --self-test' <<<"$page" \
+   && grep -qF 'never values' <<<"$page"; then
+    pass "W7b: the page prescribes bare --export=NONE plus the in-job names-only assert"
+else
+    fail "W7b: the page lacks the bare --export=NONE rule or the slurm-env-assert step"
 fi
 
 # W8: per-agent TMPDIR, and the mktemp rule for what it cannot cover.
@@ -148,25 +172,34 @@ else
 fi
 
 # W9: the success-only wait.
-if grep -qF 'matches only the SUCCESS line never wakes on an abort' <<<"$floor" \
-   && grep -qF -e '--fail-pattern' <<<"$floor"; then
-    pass "W9: the floor carries the success-only-wait rule and names --fail-pattern"
+if grep -qF 'matches only the SUCCESS line never wakes on an abort' <<<"$page" \
+   && grep -qF -e '--fail-pattern' <<<"$page"; then
+    pass "W9: the page carries the success-only-wait rule and names --fail-pattern"
 else
-    fail "W9: the success-only-wait rule is not in the injected floor"
+    fail "W9: the success-only-wait rule is not in the on-demand page"
 fi
 
 # W10: the `bash -c` permission-dialog rule (bundle 22).
-if grep -qF 'never in a' <<<"$floor" && grep -qF "\`bash -c '<script>'\`" <<<"$floor" \
-   && grep -qF 'PERMISSION DIALOG' <<<"$floor" && grep -qF 'in-process' <<<"$floor" \
-   && grep -qF 'sub-agent' <<<"$floor" && grep -qF 'bash "$f"' <<<"$floor"; then
-    pass "W10: the floor carries the bash -c / Python-aggregation rule and the sub-agent hand-off"
+if grep -qF 'never in a' <<<"$page" && grep -qF "\`bash -c '<script>'\`" <<<"$page" \
+   && grep -qF 'PERMISSION DIALOG' <<<"$page" && grep -qF 'in-process' <<<"$page" \
+   && grep -qF 'sub-agent' <<<"$page" && grep -qF 'bash "$f"' <<<"$page"; then
+    pass "W10: the page carries the bash -c / Python-aggregation rule and the sub-agent hand-off"
 else
-    fail "W10: the bash -c / Python-aggregation rule is not in the injected floor"
+    fail "W10: the bash -c / Python-aggregation rule is not in the on-demand page"
 fi
 
 # THE ASSERTION TOTAL IS EXACT: an assertion that silently stops running (a
 # section that aborted, a loop over an empty set) is a red, not a smaller green.
-EXPECTED=10
+# W11: the floor sends a job-script author to the page's Slurm section, and
+# the section exists (a pointer to nothing is the moved rule deleted).
+if grep -qF 'reference/on-demand.md' <<<"$floor" && grep -qF 'Read **Slurm** on demand' <<<"$floor" \
+   && grep -qxF '## Slurm' "$PAGE_FILE"; then
+    pass "W11: the floor points job-script authors at the on-demand Slurm section, which exists"
+else
+    fail "W11: the floor's Slurm pointer or the page's ## Slurm section is missing"
+fi
+
+EXPECTED=12   # +1: W7b (#1977); +1: W11 (on-demand page)
 if (( PASS + FAIL != EXPECTED )); then
     printf '  FAIL: assertion census %d != EXPECTED %d — an assertion did not run, or one was added without updating EXPECTED\n' \
         "$(( PASS + FAIL ))" "$EXPECTED" >&2

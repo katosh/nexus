@@ -1209,6 +1209,53 @@ _GH_JQ_COLLAPSE_WS='def _collapse_ws:
     end;
 '
 
+# ---- comment created_at sidecars (your-org/nexus-code#1953 item 6) --------
+#
+# `emit-history/comment-<id>.meta` records when a comment was EMITTED; nothing
+# recorded when it was POSTED, so comment-to-emit latency could not be read
+# from the record. The emit-cooldown filter that writes the meta sees only the
+# header and body lines, so the timestamp is carried beside the stream, not in
+# it: the snapshot that already holds it writes `$STATE_DIR/comment-created/<id>`
+# (one ISO line), and `_emit_cooldown_flush_decide` (_emit_filters.sh) copies it
+# into the meta as `created_at=`. A header token was the alternative and was
+# rejected: every filter in `_gh_filter_dedup_pipeline` and the orchestrator
+# parse that line.
+#
+# Sources, none of them an extra API call: `createdAt` on the comment nodes of
+# the two existing GraphQL snapshots below, and the webhook payload already in
+# hand in `_deliveries.sh`. Only comments authored by USER_LOGIN get a sidecar,
+# the same equality `_filter_to_user_author` applies, so no sidecar is written
+# for a comment that can never reach the meta. A sidecar that is missing or
+# malformed only means the meta omits the line, never a wrong value.
+#
+# Written once (skipped while a non-empty one exists, so a steady cycle is a
+# stat per comment and no write), with the builtin `printf`, no fork. Bounded
+# by age: at most once a day, sidecars older than 7 days are deleted. That is
+# safe because the snapshot rewrites a deleted sidecar from the source of truth
+# on its next cycle for as long as the comment is still eligible.
+_GH_CREATED_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+
+# _gh_record_comment_created — stdin: `<id>\t<iso>` lines.
+_gh_record_comment_created() {
+    [[ -n "${STATE_DIR:-}" ]] || return 0
+    local dir="${STATE_DIR}/comment-created" id iso
+    [[ -d "$dir" ]] || mkdir -p "$dir" 2>/dev/null || return 0
+    while IFS=$'\t' read -r id iso; do
+        [[ "$id" =~ ^[0-9]+$ && "$iso" =~ $_GH_CREATED_ISO_RE ]] || continue
+        [[ -s "$dir/$id" ]] && continue
+        { printf '%s\n' "$iso" > "$dir/$id"; } 2>/dev/null || true
+    done
+    local now last=0
+    printf -v now '%(%s)T' -1
+    { read -r last < "$dir/.gc-stamp"; } 2>/dev/null || last=0
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    if (( now - last >= 86400 )); then
+        find "$dir" -maxdepth 1 -type f -name '[0-9]*' -mmin +10080 -delete 2>/dev/null || true
+        { printf '%s\n' "$now" > "$dir/.gc-stamp"; } 2>/dev/null || true
+    fi
+    return 0
+}
+
 _snapshot_issue_comments() {
     local processed_content="$1"
     _graphql_backoff_active issue_comments && return 0
@@ -1224,6 +1271,7 @@ _snapshot_issue_comments() {
                   comments(last: 50) {
                     nodes {
                       databaseId
+                      createdAt
                       author { login }
                       body
                       reactions(first: 50) {
@@ -1273,7 +1321,10 @@ _snapshot_issue_comments() {
     # jq consumes the page file as a STREAM of JSON documents (one per
     # line), so the per-comment filter below is unchanged from the
     # single-query shape — each page is just another document.
-    jq -r --arg login "${USER_LOGIN}" --arg processed "$processed_content" "$_GH_JQ_COLLAPSE_WS"'
+    # ONE program, two outputs: the emit lines, and (`$mode == "created"`) the
+    # `<id>\t<createdAt>` pairs for the sidecars (#1953 item 6). Sharing the
+    # selection keeps the sidecar population a subset of what is emitted.
+    local _prog="$_GH_JQ_COLLAPSE_WS"'
         ($processed | split("\n") | map(select(. != ""))) as $ids
         | .data.search.nodes[]?
         | .number as $n
@@ -1284,10 +1335,18 @@ _snapshot_issue_comments() {
                   | length) == 0)
         | (.databaseId | tostring) as $cid
         | select(($ids | index("comment:" + $cid)) | not)
-        | (.body // "" | _collapse_ws) as $b
-        | "issue=\($n) id=\(.databaseId) author=\(.author.login)\n  body: "
-          + (if ($b | length) > 400 then ($b[0:400] + "…") else $b end)
-      ' < "$_pages" 2>/dev/null
+        | if $mode == "created" then
+            select((.author.login // "") == $login) | "\($cid)\t\(.createdAt // "")"
+          else
+            (.body // "" | _collapse_ws) as $b
+            | "issue=\($n) id=\(.databaseId) author=\(.author.login)\n  body: "
+              + (if ($b | length) > 400 then ($b[0:400] + "…") else $b end)
+          end
+      '
+    jq -r --arg login "${USER_LOGIN}" --arg processed "$processed_content" --arg mode emit \
+        "$_prog" < "$_pages" 2>/dev/null
+    _gh_record_comment_created <<<"$(jq -r --arg login "${USER_LOGIN}" \
+        --arg processed "$processed_content" --arg mode created "$_prog" < "$_pages" 2>/dev/null)"
     rm -f "$_pages"
 }
 
@@ -1325,6 +1384,7 @@ _snapshot_pr_comments() {
                   comments(last: 50) {
                     nodes {
                       databaseId
+                      createdAt
                       author { login }
                       body
                       reactions(first: 10) {
@@ -1337,6 +1397,7 @@ _snapshot_pr_comments() {
                       comments(last: 20) {
                         nodes {
                           databaseId
+                          createdAt
                           author { login }
                           body
                           path
@@ -1359,8 +1420,8 @@ _snapshot_pr_comments() {
     rm -f "$_err"
     # Author filter is NOT applied here — `_filter_to_user_author`
     # downstream is the single chokepoint (issue #86).
-    printf '%s' "$_stdout" \
-    | jq -r --arg login "${USER_LOGIN}" --arg processed "$processed_content" "$_GH_JQ_COLLAPSE_WS"'
+    # Same one-program, two-output shape as `_snapshot_issue_comments`.
+    local _prog="$_GH_JQ_COLLAPSE_WS"'
         ($processed | split("\n") | map(select(. != ""))) as $ids
         | .data.search.nodes[]? as $node
         | $node.number as $n
@@ -1375,14 +1436,23 @@ _snapshot_pr_comments() {
                   | length) == 0)
         | (.c.databaseId | tostring) as $cid
         | select(($ids | index("comment:" + $cid)) | not)
-        | (.c.body // "" | _collapse_ws) as $b
-        | (if .kind == "pr_review"
-           then "pr_review=\($n) id=\(.c.databaseId) author=\(.c.author.login) path=\(.path // "?")"
-           else "pr=\($n) id=\(.c.databaseId) author=\(.c.author.login)"
-           end)
-          + "\n  body: "
-          + (if ($b | length) > 400 then ($b[0:400] + "…") else $b end)
-      ' 2>/dev/null
+        | if $mode == "created" then
+            select((.c.author.login // "") == $login) | "\($cid)\t\(.c.createdAt // "")"
+          else
+            (.c.body // "" | _collapse_ws) as $b
+            | (if .kind == "pr_review"
+               then "pr_review=\($n) id=\(.c.databaseId) author=\(.c.author.login) path=\(.path // "?")"
+               else "pr=\($n) id=\(.c.databaseId) author=\(.c.author.login)"
+               end)
+              + "\n  body: "
+              + (if ($b | length) > 400 then ($b[0:400] + "…") else $b end)
+          end
+      '
+    printf '%s' "$_stdout" \
+    | jq -r --arg login "${USER_LOGIN}" --arg processed "$processed_content" --arg mode emit \
+        "$_prog" 2>/dev/null
+    _gh_record_comment_created <<<"$(printf '%s' "$_stdout" | jq -r --arg login "${USER_LOGIN}" \
+        --arg processed "$processed_content" --arg mode created "$_prog" 2>/dev/null)"
 }
 
 # NEW open issues authored by USER_LOGIN — surfaces an issue the user

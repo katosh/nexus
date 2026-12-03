@@ -409,6 +409,27 @@ out=$(run_retire "$SVC" notapid --yes); rc=$?
 assert_rc       "a non-numeric pid → rc 2" "$rc" 2
 assert_eq       "…and the recorder was never called" "$(wc -l < "$RECORD" | tr -d ' ')" "0"
 
+# --- a leftover labsh replace mark naming the orphan (your-org/nexus-code#1889 F4) ---
+# The mark a labsh supervisor reads is relative to ITS cwd, which this verb
+# reads through the procfs seam. One naming the orphan is removed before the
+# TERM; one naming another pid is left alone (on_term ignores it, and it may
+# belong to a replace in flight elsewhere).
+build_retire_case r_mark
+mkdir -p "$WORK/r_mark-scratch/.jupyter"
+printf 'pid=5002\nat=%s\n' "$(date +%s)" > "$WORK/r_mark-scratch/.jupyter/labsh-supervisor.replace"
+out=$(REC_REAP=1 run_retire "$SVC" 5002 --yes); rc=$?
+assert_rc       "retire-orphan with a mark naming the orphan → rc 0" "$rc" 0
+assert_eq       "…the mark naming the orphan is GONE before anything could read it" \
+                "$([[ -e "$WORK/r_mark-scratch/.jupyter/labsh-supervisor.replace" ]] && echo present || echo absent)" "absent"
+assert_contains "…and the removal is said, naming the pid" "$out" "removed a leftover replace mark naming pid 5002"
+build_retire_case r_mark_foreign
+mkdir -p "$WORK/r_mark_foreign-scratch/.jupyter"
+printf 'pid=4242\nat=%s\n' "$(date +%s)" > "$WORK/r_mark_foreign-scratch/.jupyter/labsh-supervisor.replace"
+out=$(REC_REAP=1 run_retire "$SVC" 5002 --yes); rc=$?
+assert_eq       "CONTROL: a mark naming ANOTHER pid is kept" \
+                "$([[ -e "$WORK/r_mark_foreign-scratch/.jupyter/labsh-supervisor.replace" ]] && echo present || echo absent)" "present"
+assert_not_contains "…and nothing claims a removal" "$out" "removed a leftover replace mark"
+
 # --- PLAN ONLY: no --yes ---
 build_retire_case r_plan
 out=$(run_retire "$SVC" 5002); rc=$?
@@ -498,7 +519,7 @@ assert_not_contains "…while the default report carries no ORPHAN row" "$out" $
 # arms stop running still prints a green summary of whatever did run, so the
 # count is declared here and compared EXACTLY. Bump it deliberately when adding
 # an arm; a mismatch is a red, not a warning.
-EXPECTED_ASSERTIONS=77
+EXPECTED_ASSERTIONS=82
 _run_total=$(( ${PASS:-0} + ${FAIL:-0} + ${SKIP:-0} ))
 assert_eq "assertion count is exactly what this suite declares" "$_run_total" "$EXPECTED_ASSERTIONS"
 

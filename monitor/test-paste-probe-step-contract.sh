@@ -74,7 +74,7 @@ trap 'rm -rf "$TMP"' EXIT
 "$PY" - "$WF" "$TMP" <<'PY' || { echo "FAIL: could not extract the step bodies" >&2; exit 1; }
 import sys, yaml, os
 wf, out = sys.argv[1], sys.argv[2]
-doc = yaml.safe_load(open(wf))
+doc = yaml.safe_load(open(wf, "rb"))
 WANT = {
     "probe": "probe RUNS iff tmux supports paste-buffer -p (self-discovering)",
     "skip":  "SKIP branch — deterministic proof via a -p-stripping tmux shim",

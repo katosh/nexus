@@ -387,9 +387,9 @@ cd "$NEXUS_ROOT"
 # A `bot installed: NO` means the App is not installed on your
 # asset+issue repo — re-do step M4's install step.
 
-./monitor/ng upload README.md --message "preflight"
+./monitor/ng upload README.md --repo-path 0/preflight-README.md --message "preflight"
 # expected: a URL of the form
-# https://github.com/<your-org>/<you>-nexus-assets/blob/<sha>/assets/general/README.md
+# https://github.com/<your-org>/<you>-nexus-assets/blob/<sha>/assets/0/preflight-README.md
 # This commits one file to your asset repo's main branch; safe to
 # delete via the GitHub UI afterwards if you want a clean history.
 ```

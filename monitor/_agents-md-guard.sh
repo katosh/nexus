@@ -202,10 +202,21 @@ amg_scan() {
 # the warning above is wrong for that one file. When the workdir IS a repository
 # root, or a linked worktree of one, and `<workdir>/AGENTS.md` exists, the spawn
 # prompt tells the worker to read it FIRST as the project's conventions. The
-# mechanism is an explicit read instruction, never harness auto-load, so the
-# precedence stays ours: the worker floor and the nexus contract win on any
-# conflict. A repo the worker only USES (an AGENTS.md above the workdir, or a
-# workdir below a repo's root) keeps the untrusted-DATA warning.
+# mechanism is an explicit read instruction, and the prompt states the
+# precedence: the worker floor and the nexus contract win on any conflict. A
+# repo the worker only USES (an AGENTS.md above the workdir, or a workdir below
+# a repo's root) keeps the untrusted-DATA warning.
+#
+# WHERE THE HARNESS ALSO AUTO-LOADS THE FILE, OUR READ INSTRUCTION IS NOT THE
+# ONLY CHANNEL (your-org/nexus-code#1671, bundle 37 skeptic). A Codex worker in
+# a repository, and Claude Code with no CLAUDE.md on the workdir's ancestor walk
+# (a workdir outside the nexus root), load this same file natively as
+# INSTRUCTIONS, before the prompt is read. The conventions block cannot stop
+# that, so spawn-worker.sh says it: when `amg_scan` reports the conventions file
+# `loaded`, the prompt carries a NATIVE-LOAD line (the harness has it as
+# instructions; the framing above still governs; an EXTERNAL file stays
+# untrusted DATA beyond its build and test conventions) and stderr says so.
+# It never silently drops the warning for that file.
 #
 # The tier decides how much authority the file gets, after CLAUDE.md's
 # "WHETHER — by repo tier": INTERNAL is the lab org (`github.repo`'s owner) and
@@ -214,6 +225,14 @@ amg_scan() {
 # non-github.com remote, a placeholder or unreadable config, a visibility probe
 # that failed or timed out. External still reads the conventions, with the
 # stricter framing, so the fail direction costs only authority, never the read.
+#
+# A FORK IS EXTERNAL WHOEVER OWNS IT (bundle 37 skeptic on #1671). A lab-org or
+# operator fork of somebody else's project carries an AGENTS.md written
+# upstream, outside the trust boundary, and CLAUDE.md's tiers say the same: "any
+# fork of somebody else's project even under the operator's account" is
+# external. So an owner match is not enough. One READ, `gh api repos/O/R` (the
+# same probe the operator rule already makes), must answer `.fork == false`;
+# `true`, a failure, a timeout or anything else reads EXTERNAL.
 #
 # API
 #   amg_workin_agents_md <workdir> <nexus_root>
@@ -224,9 +243,11 @@ amg_scan() {
 #   amg_repo_tier <repo_root> <nexus_root>
 #     stdout: `internal<TAB><owner/name><TAB><reason>` or
 #             `external<TAB><owner/name or -><TAB><reason>`. Always rc 0.
-#     Test seam: AMG_VISIBILITY_OVERRIDE=private|public|<anything> replaces the
-#     `gh api repos/O/R --jq .private` probe (bounded by AMG_GH_TIMEOUT
-#     seconds, default 10); any value but `private` reads as not-private.
+#     Test seams: AMG_VISIBILITY_OVERRIDE=private|public|<anything> replaces
+#     the `.private` half of the `gh api repos/O/R` probe, and
+#     AMG_FORK_OVERRIDE=false|true|<anything> the `.fork` half (one call,
+#     bounded by AMG_GH_TIMEOUT seconds, default 10). Any value but `private`
+#     reads as not-private; any value but `false` reads as a fork.
 
 amg_workin_agents_md() {
     local wd root="${2:-}" kind
@@ -271,6 +292,30 @@ _amg_cfg() {
     printf '%s\n' "$v"
 }
 
+# _amg_repo_probe <owner/name> — ONE bounded READ of the repository object.
+# Sets _AMG_VIS (private | public | unknown) and _AMG_FORK (notfork | fork |
+# unknown). Every failure is `unknown`, which both callers read as EXTERNAL.
+_AMG_VIS=unknown
+_AMG_FORK=unknown
+_amg_repo_probe() {
+    local slug="$1" out="" v f
+    _AMG_VIS=unknown; _AMG_FORK=unknown
+    if [ -z "${AMG_VISIBILITY_OVERRIDE+x}" ] || [ -z "${AMG_FORK_OVERRIDE+x}" ]; then
+        out=$(timeout "${AMG_GH_TIMEOUT:-10}" gh api "repos/$slug" --jq '"\(.private) \(.fork)"' 2>/dev/null) || out=""
+    fi
+    v=${out%% *}; f=${out#* }
+    [ "$out" = "$v" ] && f=""
+    case "$v" in true) _AMG_VIS=private ;; false) _AMG_VIS=public ;; esac
+    case "$f" in false) _AMG_FORK=notfork ;; true) _AMG_FORK=fork ;; esac
+    if [ -n "${AMG_VISIBILITY_OVERRIDE+x}" ]; then
+        case "$AMG_VISIBILITY_OVERRIDE" in private) _AMG_VIS=private ;; public) _AMG_VIS=public ;; *) _AMG_VIS=unknown ;; esac
+    fi
+    if [ -n "${AMG_FORK_OVERRIDE+x}" ]; then
+        case "$AMG_FORK_OVERRIDE" in false) _AMG_FORK=notfork ;; true) _AMG_FORK=fork ;; *) _AMG_FORK=unknown ;; esac
+    fi
+    return 0
+}
+
 amg_repo_tier() {
     local repo="${1:-}" root="${2:-}" url slug owner lab op lc_owner vis
     url=$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$repo" remote get-url origin 2>/dev/null) || url=""
@@ -295,16 +340,22 @@ amg_repo_tier() {
     op=$(printf '%s' "$op" | tr '[:upper:]' '[:lower:]')
     # A github.repo under the operator's OWN account names no lab org: that
     # owner is then judged by the operator rule, which demands privacy.
-    if [ -n "$lab" ] && [ "$lab" != "$op" ] && [ "$lc_owner" = "$lab" ]; then
+    local is_lab=0 is_op=0
+    if [ -n "$lab" ] && [ "$lab" != "$op" ] && [ "$lc_owner" = "$lab" ]; then is_lab=1; fi
+    if [ "$is_lab" -eq 0 ] && [ -n "$op" ] && [ "$lc_owner" = "$op" ]; then is_op=1; fi
+    if [ "$is_lab" -eq 1 ] || [ "$is_op" -eq 1 ]; then
+        _amg_repo_probe "$slug"
+        if [ "$_AMG_FORK" != notfork ]; then
+            printf 'external\t%s\towner %s matches, but the repository is not positively a non-fork (probe: %s); a fork carries files written upstream\n' \
+                "$slug" "$owner" "$_AMG_FORK"
+            return 0
+        fi
+    fi
+    if [ "$is_lab" -eq 1 ]; then
         printf 'internal\t%s\tlab org %s\n' "$slug" "$owner"; return 0
     fi
-    if [ -n "$op" ] && [ "$lc_owner" = "$op" ]; then
-        if [ -n "${AMG_VISIBILITY_OVERRIDE+x}" ]; then
-            vis="$AMG_VISIBILITY_OVERRIDE"
-        else
-            vis=$(timeout "${AMG_GH_TIMEOUT:-10}" gh api "repos/$slug" --jq .private 2>/dev/null) || vis=""
-            case "$vis" in true) vis=private ;; false) vis=public ;; *) vis=unknown ;; esac
-        fi
+    if [ "$is_op" -eq 1 ]; then
+        vis="$_AMG_VIS"
         if [ "$vis" = private ]; then
             printf 'internal\t%s\toperator-owned private repo\n' "$slug"
         else

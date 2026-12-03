@@ -1,0 +1,3 @@
+sandbox: WARNING — network filter fell back from 'filtered' to 'open'.
+  Reason: pasta started but degraded to loopback-only forwarding (kernel SO_BINDTODEVICE unavailable to unprivileged users on this host); filtered mode would silently leave the agent with no outbound. Workarounds: (a) admin runs 'setcap cap_net_raw+ep /home/operator/.linuxbrew/Cellar/agent-sandbox/0.17.1/lib/agent-sandbox/tools/pasta/x86_64/pasta' on a system-wide pasta binary; (b) upgrade to kernel >= 5.7 with the SO_BINDTODEVICE relaxation; (c) pin NETWORK_FILTER_MODE=open or 'isolated' to make the choice explicit.
+sandbox: WARNING — network filter fell back from 'filtered' to 'open'. (planted near-miss: a whole-line count must NOT count this line)

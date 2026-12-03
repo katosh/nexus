@@ -352,6 +352,49 @@ printf 'test-realmodel-idle-busy|busy pane reads state=busy\n' | i_log "$CAND" 2
 out=$(i_run "$CAND" "$WORK/i-mixed.log" 2.1.283)
 check "F1: a control whose version stamps include the CANDIDATE is refused" '[[ "$out" == rc=1* ]]'
 
+# ----- I2. #1910 fix 1: SEVERAL control runs; a red is shared when ANY fails it
+echo "== I2. #1910: several control runs =="
+i_green() {   # <file> <version> — a completed GREEN run on the same tree
+    printf '=== gating candidate ===\n    binary:  /x/claude\n    version: %s (Claude Code)\n=== gated-tree: head=%s ref=dev dirty=0 dirty_tracked=0 untracked=0 dirty_digest=none subject_path=monitor/pane-state.sh subject_blob=%s ===\n=== tally: 4 passed / 0 failed / 0 skipped (of 4) ===\n=== GATE GREEN (4 passed / 0 failed / 0 skipped) ===\n' "$2" "$H1" "$H2" > "$1"
+}
+C1="$WORK/i2-ctl1.log"; C2="$WORK/i2-ctl2.log"; C3="$WORK/i2-ctl3.log"
+printf 'test-realmodel-respawn-late-render|exactly ONE submission was recorded\n' | i_log "$CAND" 2.1.283 ""
+i_green "$C1" 2.1.281                                                         # the control run that happened to PASS
+printf 'test-realmodel-respawn-late-render|exactly ONE submission was recorded\n' | i_log "$C2" 2.1.281 ""   # …and one that failed the same way
+out=$(i_run "$CAND" "$C1" 2.1.283)
+check "#1910 one control that PASSED the intermittent scenario: not shown shared (refused)" '[[ "$out" == rc=1* ]]'
+out=$(i_run "$CAND" "$C1,$C2" 2.1.283)
+check "#1910 FIX: a second control run that FAILS the same assertion makes the red shared" '[[ "$out" == "rc=0 pre=test-realmodel-respawn-late-render" ]]'
+out=$(bash -c ". '$I_FNS'; _gate_red_preexisting '$CAND' '$C1' 2.1.283" 2>&1)
+check "#1910 the refusal names the control count and prescribes repeating --control-gate-evidence" \
+    'grep -q "none of the 1 control run(s)" <<<"$out" && grep -q "control-gate-evidence (repeatable)" <<<"$out"'
+# The predicate is unchanged: a candidate assertion NO control fails still refuses.
+printf 'test-realmodel-respawn-late-render|exactly ONE submission was recorded\ntest-realmodel-respawn-late-render|the subject pressed exactly one Enter\n' | i_log "$CAND" 2.1.283 ""
+out=$(i_run "$CAND" "$C1,$C2" 2.1.283)
+check "#1910 a candidate assertion that NO control run fails is still refused" '[[ "$out" == rc=1* ]]'
+# Every listed control must be valid: an invalid one refuses the whole comparison.
+printf 'test-realmodel-respawn-late-render|exactly ONE submission was recorded\n' | i_log "$CAND" 2.1.283 ""
+sed "s/head=$H1/head=$H2/" "$C2" > "$C3"
+out=$(i_run "$CAND" "$C2,$C3" 2.1.283)
+check "#1910 a control on a DIFFERENT tree in the list refuses, even beside a valid sharing control" '[[ "$out" == rc=1* ]]'
+cp "$C2" "$C3"
+out=$(i_run "$CAND" "$C2,$C3" 2.1.283)
+check "#1910 the same control listed twice (byte-identical) is refused" '[[ "$out" == rc=1* ]]'
+out=$(i_run "$CAND" "$CAND,$C2" 2.1.283)
+check "#1910 the candidate's own log inside the list is refused" '[[ "$out" == rc=1* ]]'
+# THE LATENT PAD FLAW: the rc-only pad used to be added for a scenario the
+# control PASSED, so a candidate rc-only red matched a control where it was green.
+printf 'test-realmodel-respawn-late-render|-\n' | i_log "$CAND" 2.1.283 ""
+printf 'test-realmodel-idle-busy|busy pane reads state=busy\n' | i_log "$C2" 2.1.281 ""
+out=$(i_run "$CAND" "$C2" 2.1.283)
+check "#1910 a candidate rc-only red on a scenario the control PASSED is NOT shared (was: padded rc-only, accepted)" '[[ "$out" == rc=1* ]]'
+printf 'test-realmodel-respawn-late-render|-\n' | i_log "$C3" 2.1.281 ""
+out=$(i_run "$CAND" "$C2,$C3" 2.1.283)
+check "#1910 …and IS shared when a control reports that scenario rc-only red" '[[ "$out" == "rc=0 pre=test-realmodel-respawn-late-render" ]]'
+# The CLI flag is repeatable and refuses a comma inside a path.
+check "#1910 --control-gate-evidence APPENDS (repeatable)" \
+    'grep -qF '"'"'CONTROL_GATE_EVIDENCE="${CONTROL_GATE_EVIDENCE:+$CONTROL_GATE_EVIDENCE,}$2"'"'"' "$APPLY"'
+
 # ===== J. F2 — the documented COMPAT hold, executed as written ===============
 echo "== J. F2: the prompt's block examples, run literally =="
 PROMPT="$MONITOR_DIR/cc-auto-update-prompt.md"
@@ -650,7 +693,7 @@ printf '  replay tally: non-apply fire-days old=%d new=%d (of which retry=%s) ·
 
 # THE ASSERTION TOTAL IS EXACT: an assertion that silently stops running (a
 # section that aborted, a loop over an empty set) is a red, not a smaller green.
-EXPECTED=124
+EXPECTED=134   # +10: I2 (#1910 several control runs)
 if (( PASS + FAIL != EXPECTED )); then
     printf '  FAIL: assertion census %d != EXPECTED %d — an assertion did not run, or one was added without updating EXPECTED\n' \
         "$(( PASS + FAIL ))" "$EXPECTED" >&2

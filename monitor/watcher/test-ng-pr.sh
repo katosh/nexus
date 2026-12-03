@@ -128,7 +128,7 @@ run_ng() {
     _out_tmp=$(mktemp); _err_tmp=$(mktemp)
     : > "$CAPTURE"; : > "$BODY_CAPTURE"
     ( cd "$NEUTRAL_CWD" && run_hermetic \
-        NEXUS_STATE_DIR="$WORK/state" \
+        NEXUS_STATE_DIR="${RUN_NG_STATE_DIR:-$WORK/state}" \
         PATH="$STUB_DIR:$PATH" \
         MOCK_REVIEWER_FAIL="${MOCK_REVIEWER_FAIL:-0}" \
         MOCK_MERGE_409="${MOCK_MERGE_409:-0}" \
@@ -136,6 +136,7 @@ run_ng() {
         MOCK_BASE_TIP_UNREADABLE="${MOCK_BASE_TIP_UNREADABLE:-0}" \
         MOCK_MRB_RUN="${MOCK_MRB_RUN:-}" \
         MOCK_MRB_LOG="${MOCK_MRB_LOG:-}" \
+        NG_CI_ATTEMPTS_CMD="${NG_CI_ATTEMPTS_CMD-$CIA_STUB_DIR/cleared.sh}" \
         -- "$NG" "$@" ) >"$_out_tmp" 2>"$_err_tmp"
     _rc=$?
     _stdout=$(<"$_out_tmp"); _stderr=$(<"$_err_tmp")
@@ -144,6 +145,28 @@ run_ng() {
     printf -v "$_err_var" '%s' "$_stderr"
     printf -v "$_rc_var"  '%s' "$_rc"
 }
+
+# `ng pr merge` verifies CI by DEFAULT (your-org/nexus-code#1889), so every
+# merge case asks a checker. These stubs stand in for `ng ci-attempts`; run_ng
+# hands every case the CLEARING one unless the case names another, so the
+# cases written before #1889 (method, pins, base checks) keep the meaning they
+# were written with. An explicitly EMPTY NG_CI_ATTEMPTS_CMD means "the real
+# path", which in this fixture is absent: that is the missing-checker case.
+# The real verb against the #1883 shadow fixture is pinned end to end in
+# monitor/test-ci-head-attempts.sh (T52-T54).
+CIA_STUB_DIR="$WORK/cia"; mkdir -p "$CIA_STUB_DIR"
+CIA_STUB_DIR="$WORK/cia"; mkdir -p "$CIA_STUB_DIR"
+cat > "$CIA_STUB_DIR/pending.sh" <<'CIA'
+printf '%s\n' "$*" > "${0%/*}/args"
+printf '  ....             tests.yml                          still in_progress — no verdict yet\n'
+printf 'VERDICT: this head is NOT CLEARED — it has not finished.\n'
+exit 3
+CIA
+cat > "$CIA_STUB_DIR/cleared.sh" <<'CIA'
+printf '%s\n' "$*" > "${0%/*}/args"
+printf 'VERDICT: every completed run at this head is a FIRST-PASS success.\n'
+exit 0
+CIA
 
 PR_BODY="$WORK/pr-body.md"
 echo "pr description here" > "$PR_BODY"
@@ -562,7 +585,7 @@ assert_eq "…and the lint's own regex SEES a planted unguarded arm — it is ch
 # Behavioural spot-check on the stubbed verbs: a valueless flag must refuse and
 # must not spin. Bounded by `timeout` so a regression FAILS rather than hangs
 # the suite.
-for _f in --repo --sha --base-sha; do
+for _f in --repo --sha --base-sha --no-verify-ci; do
     _rc=0
     timeout 15 env NEXUS_STATE_DIR="$WORK/state" PATH="$STUB_DIR:$PATH" \
         "$NG" pr merge 42 "$_f" >/dev/null 2>&1 || _rc=$?
@@ -570,6 +593,112 @@ for _f in --repo --sha --base-sha; do
     assert_eq "ng pr merge 42 $_f refuses a missing value rather than spinning or merging unpinned (rc=$_rc)" \
               "$([[ "$_rc" != 0 && "$_rc" != 124 ]] && echo refused || echo "bad-rc-$_rc")" "refused"
 done
+
+# ---- Test 17d: cmd_pr_merge --verify-ci (your-org/nexus-code#1885) ------
+# `gh pr checks` returned rc 0 on #1883 while `tests` was still in_progress (a
+# body edit's fully-skipped run shadowed it). --verify-ci asks `ng ci-attempts`
+# instead and merges ONLY on its exit 0. The verb itself is pinned by
+# monitor/test-ci-head-attempts.sh (T40-T51); here a stub stands in for it, so
+# what is tested is the merge's use of the exit code and that it is asked about
+# THIS PR in THIS repo.
+
+echo '=== ng pr merge 42 --verify-ci, ci-attempts says NOT CONCLUDED (3) → REFUSED, no PUT ==='
+NG_CI_ATTEMPTS_CMD="$CIA_STUB_DIR/pending.sh" run_ng out err rc pr merge 42 --verify-ci
+calls=$(<"$CAPTURE")
+assert_eq        "exit 1 (refused)"                          "$rc" "1"
+assert_contains  "names the refusal and the rc"              "$err" "REFUSED by --verify-ci (the default): \`ng ci-attempts 42\` exited 3"
+assert_contains  "quotes the verdict line"                   "$err" "it has not finished"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+assert_eq        "ci-attempts was asked about THIS PR, in THIS repo" "$(cat "$CIA_STUB_DIR/args")" "42 --repo default-org/default-repo"
+
+echo '=== ng pr merge 42 --verify-ci, ci-attempts CLEARS (0) → merged ==='
+NG_CI_ATTEMPTS_CMD="$CIA_STUB_DIR/cleared.sh" run_ng out err rc pr merge 42 --verify-ci
+calls=$(<"$CAPTURE")
+assert_eq        "exit 0"                                    "$rc" "0"
+assert_contains  "stderr says CLEARED"                       "$err" "--verify-ci CLEARED"
+assert_contains  "the merge PUT was issued"                  "$calls" "-X PUT /repos/default-org/default-repo/pulls/42/merge"
+
+echo '=== ng pr merge 42 --verify-ci with the checker MISSING → REFUSED, no PUT ==='
+NG_CI_ATTEMPTS_CMD="$CIA_STUB_DIR/absent.sh" run_ng out err rc pr merge 42 --verify-ci
+calls=$(<"$CAPTURE")
+assert_eq        "exit 1 (refused)"                          "$rc" "1"
+assert_contains  "says the checker is missing"               "$err" "is missing, so CI could not be checked"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+
+# ---- Test 17e: verification is the DEFAULT (your-org/nexus-code#1889 F1) ----
+# Shipped opt-in, --verify-ci protected only callers who remembered it: a bare
+# merge still went straight to the PUT on a #1883-shaped head. These cases pin
+# the default, the audited opt-out, and the refusals around it.
+echo '=== ng pr merge 42 (BARE), ci-attempts says NOT CONCLUDED (3) → REFUSED, no PUT ==='
+rm -f "$CIA_STUB_DIR/args"
+NG_CI_ATTEMPTS_CMD="$CIA_STUB_DIR/pending.sh" run_ng out err rc pr merge 42
+calls=$(<"$CAPTURE")
+assert_eq        "exit 1 (refused)"                          "$rc" "1"
+assert_contains  "names the refusal as the DEFAULT's"        "$err" "REFUSED by --verify-ci (the default): \`ng ci-attempts 42\` exited 3"
+assert_contains  "names the audited way out"                 "$err" "pass --no-verify-ci <reason>; it is recorded"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+assert_eq        "the checker WAS asked, about THIS PR in THIS repo" "$(cat "$CIA_STUB_DIR/args" 2>/dev/null)" "42 --repo default-org/default-repo"
+
+echo '=== ng pr merge 42 (BARE) with the checker MISSING → REFUSED, no PUT ==='
+NG_CI_ATTEMPTS_CMD="" run_ng out err rc pr merge 42
+calls=$(<"$CAPTURE")
+assert_eq        "exit 1 (refused)"                          "$rc" "1"
+assert_contains  "says the checker is missing"               "$err" "is missing, so CI could not be checked"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+
+echo '=== ng pr merge 42 --no-verify-ci <reason> → merged, checker NOT run, opt-out recorded BEFORE the PUT ==='
+rm -f "$CIA_STUB_DIR/args"
+_nv_state="$WORK/state-noverify"; mkdir -p "$_nv_state"
+RUN_NG_STATE_DIR="$_nv_state" NG_CI_ATTEMPTS_CMD="$CIA_STUB_DIR/pending.sh" \
+    run_ng out err rc pr merge 42 --sha verifiedhead999 --no-verify-ci "CI blocked by billing; fresh-clone suite green"
+calls=$(<"$CAPTURE")
+assert_eq        "exit 0"                                    "$rc" "0"
+assert_contains  "the merge PUT was issued"                  "$calls" "-X PUT /repos/default-org/default-repo/pulls/42/merge"
+assert_no_file   "the checker was NOT run"                   "$CIA_STUB_DIR/args"
+assert_contains  "stderr says CI was NOT verified"           "$err" "CI was NOT verified for default-org/default-repo#42"
+_nv_row=$(jq -c 'select(.event == "pr-merge-no-verify-ci")' "$_nv_state/action-log.jsonl" 2>/dev/null)
+assert_eq        "exactly one opt-out row in the action log" "$(grep -c . <<<"$_nv_row")" "1"
+assert_eq        "…naming the repo, PR, pinned head and reason" \
+                 "$(jq -r '[.repo,.pr,.head,.reason]|join("|")' <<<"$_nv_row")" \
+                 "default-org/default-repo|42|verifiedhead999|CI blocked by billing; fresh-clone suite green"
+
+echo '=== ng pr merge 42 --no-verify-ci with an UNWRITABLE state dir → REFUSED, no PUT ==='
+: > "$WORK/not-a-dir"
+RUN_NG_STATE_DIR="$WORK/not-a-dir/state" run_ng out err rc pr merge 42 --no-verify-ci "a reason"
+calls=$(<"$CAPTURE")
+assert_eq        "exit 1 (refused)"                          "$rc" "1"
+assert_contains  "says the opt-out could not be recorded"    "$err" "could not be recorded"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+
+echo '=== ng pr merge 42 --no-verify-ci "" → REFUSED: an empty reason is not a reason ==='
+run_ng out err rc pr merge 42 --no-verify-ci ""
+calls=$(<"$CAPTURE")
+assert_eq        "exit 64 (usage)"                           "$rc" "64"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+
+echo '=== #1893 S5: ng pr merge 42 --no-verify-ci --squash → REFUSED: a flag is not a reason ==='
+# Before #1893 `--squash` was recorded as the opt-out's reason and the PR merged
+# unverified. The audit row would then justify skipping CI with a flag name.
+: > "$CAPTURE"
+_s5_state="$WORK/s5-state"; mkdir -p "$_s5_state"
+RUN_NG_STATE_DIR="$_s5_state" run_ng out err rc pr merge 42 --no-verify-ci --squash
+calls=$(<"$CAPTURE")
+assert_eq        "#1893 S5 exit 64 (usage)"                  "$rc" "64"
+assert_contains  "#1893 S5 …saying the value reads as a flag" "$err" "reads as a flag"
+assert_not_contains "#1893 S5 NO merge PUT was issued"       "$calls" "-X PUT"
+assert_eq        "#1893 S5 …and NO opt-out row was recorded" \
+    "$(jq -c 'select(.event == "pr-merge-no-verify-ci")' "$_s5_state/action-log.jsonl" 2>/dev/null | grep -c .)" "0"
+RUN_NG_STATE_DIR="$_s5_state" run_ng out err rc pr merge 42 --no-verify-ci "   "
+assert_eq        "#1893 S5 a whitespace-only reason is refused too (64)" "$rc" "64"
+
+echo '=== ng pr merge 42 --verify-ci --no-verify-ci r → REFUSED as contradictory, nothing asked or merged ==='
+rm -f "$CIA_STUB_DIR/args"
+run_ng out err rc pr merge 42 --verify-ci --no-verify-ci "r"
+calls=$(<"$CAPTURE")
+assert_eq        "exit 64 (usage)"                           "$rc" "64"
+assert_contains  "names the contradiction"                   "$err" "contradict each other"
+assert_not_contains "NO merge PUT was issued"                "$calls" "-X PUT"
+assert_no_file   "the checker was not run"                   "$CIA_STUB_DIR/args"
 
 # ---- Test 18: cmd_pr_view — one-liner from canned meta -----------------
 

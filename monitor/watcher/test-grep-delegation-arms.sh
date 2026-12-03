@@ -37,7 +37,7 @@ SUT="$REPO_ROOT/monitor/grep-delegation-arms.sh"
 REAL_MANIFEST="$REPO_ROOT/monitor/grep-delegation-arms.manifest"
 
 . "$_test_dir/../_guard_population.sh"
-gp_population() { printf '%s\n' "$SUT" "$REAL_MANIFEST" "$REPO_ROOT/CLAUDE.md"; }
+gp_population() { printf '%s\n' "$SUT" "$REAL_MANIFEST" "$REPO_ROOT/docs/reference/agent-traps.md"; }
 gp_handle "$@"
 
 WORK=$(mktemp -d -t nexus-grepdel-XXXXXX)
@@ -186,7 +186,7 @@ while IFS=$'\t' read -r kind a b c; do
     case "${kind:-}" in
         DELEGATES|REACHES)
             dep_rows=$(( dep_rows + 1 ))
-            grep -qF -e "<!-- BEGIN $b -->" -- "$REPO_ROOT/CLAUDE.md" || bad_block+="$b "
+            grep -qF -e "<!-- BEGIN $b -->" -- "$REPO_ROOT/docs/reference/agent-traps.md" || bad_block+="$b "
             [[ -n "${c:-}" ]] || bad_block+="$b(no-consequence) "
             ;;
     esac

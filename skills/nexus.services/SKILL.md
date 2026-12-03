@@ -1,5 +1,5 @@
 ---
-description: "The one how-to for registering a PERMANENT service in the services cockpit (`monitor/services.registry` + `monitor/svc.sh`): when to register at all, the registry row and the URL convention (`.deploy/endpoint`), healthcheck design (identity not liveness, capture-then-match), supervision, auto-deploy companions, network exposure, the verification checklist, and clean removal. Use when adding, changing or removing a long-running service; for RESPONDING to a service-health emit use nexus.service-recovery."
+description: "Registering, changing or removing a permanent service in the services cockpit (`monitor/services.registry`, `monitor/svc.sh`): registry row, URL convention, healthcheck design, supervision, exposure, verification."
 ---
 
 # nexus.services — registering a permanent service in the cockpit
@@ -43,11 +43,24 @@ One line, **TAB-separated** (not spaces), in `monitor/services.registry`
 | Column | What it is | Who reads it |
 |---|---|---|
 | `name` | tmux window name and idempotency key | svc.sh, bootstrap-recover, watcher |
-| `workdir` | where launch and healthcheck run; `~` and `$NEXUS_ROOT` expand; a missing workdir skips the row | all three |
-| `launch-cmd` | a SUPERVISED restart loop (§4), never the bare server | bootstrap-recover, svc.sh start |
+| `workdir` | where launch and healthcheck run; ABSOLUTE (`~` and `$NEXUS_ROOT` expand); a missing workdir skips the row | all three |
+| `launch-cmd` | a SUPERVISED restart loop (§4), never the bare server; its script path ABSOLUTE (`$NEXUS_ROOT/...` counts) | bootstrap-recover, svc.sh start |
 | `healthcheck-cmd` | exit 0 healthy, 100 a FINDING, anything else DOWN (§3) | all three |
 | `logfile` | optional; default `<workdir>/serve.log` | svc.sh logs, bootstrap-recover |
 | `policy` | optional `auto-restart` (default) or `emit-only`; needs the 5th column present (leave it empty between two TABs) | the watcher's service-health task only |
+
+**Absolute paths only** (<your-org>/nexus-code#1938). A relative workdir or
+logfile resolves against whoever runs recovery (it opens the log before the
+supervisor's `cd`), and a relative launch path leans on the cwd at exec.
+`monitor/svc.sh lint` lists every row with a relative workdir, logfile or
+launch path (exit 1); `jupyter-up.sh` and `remote-up.sh` refuse to write such
+a row. Run `svc.sh lint` after adding a row by hand.
+
+**`emit-only` is not "do not start".** It only means the watcher never
+auto-restarts the row after a FAILURE; recovery still starts it after a
+sandbox restart, which the tmpfs-guard reporter and nexus-remote-ssh depend
+on. To keep a service from being started or restarted by anything automatic,
+for a data-safety window, use `svc.sh hold` (§4).
 
 **The URL convention.** The cockpit's DETAIL cell shows a copy-pasteable URL
 taken from, in order:
@@ -127,9 +140,55 @@ The rules:
   observed healthy (e.g. `jupyter-up.sh`), which the watcher records as
   `stop-request-superseded`. Use it to hold a service down, e.g. to pause an
   auto-deploy companion.
+- **`svc.sh hold <name> --reason "<why>"` freezes a service as it is**
+  (<your-org>/nexus-code#1938). It stops nothing. While
+  `monitor/.state/services/<name>.hold` stands, the `up`/boot recovery sweep
+  never starts the row, the watcher never restarts it (a DOWN one past grace
+  escalates to the orchestrator, like `emit-only`), version-restart leaves it
+  on its old code, `jupyter-up.sh` / `remote-up.sh` refuse to start it, and
+  `svc.sh start|restart` refuse with rc 77, the operator's included unless
+  `--force` (which overrides once and keeps the hold). The cockpit pins the row and leads its DETAIL with "HELD since <ts>
+  by <who>: <reason>". `svc.sh release <name>` ends it and starts nothing.
+  This is the tool for a data-safety window, not `emit-only` (which does not
+  stop a full-stack restart from starting the service: 2026-10-23, 18:40).
+  Release it when the window closes: nothing expires a hold.
 - `auto-restart` is right when a blind restart is safe. Use `emit-only` for
   anything with side effects on relaunch, any network listener exposed
   beyond the host, and any reporter whose failure means "look at this".
+- **Surviving a mount repair** (<your-org>/nexus-code#1938). The sandbox
+  replaces the project bind after a filer blip, several times a day; every
+  process whose cwd was inside the tree keeps a cwd on the OLD mount. That
+  old mount keeps working for I/O (measured 2026-10-23: writes through fds
+  opened before the swap landed in the live files, and a read through a
+  detached cwd saw a file the watcher had just replaced through the live
+  mount), but `getcwd()`, git and every printed path fail, and the cockpit
+  reads the row `DEGRADED cwd detached`. So, in the supervisor script:
+  1. start the long-lived SERVER with a cwd OFF the project tree (`cd /`, or
+     a dir under `$TMPDIR`) and hand it absolute paths for everything it
+     reads or writes (served dir, config, logs);
+  2. re-enter the workdir BY PATH at the top of every loop iteration: copy
+     the `>>> nexus cwd heal >>>` block from `monitor/remote-sshd-supervised.sh`
+     (it refuses to land on the read-only parent mid-blip). The loop must
+     TICK while the server lives (`sleep "$delay" & wait $!`, as that file
+     does); a bare `wait "$pid"` never reaches the heal until the server exits;
+  3. no need to re-open log fds periodically: a fd opened before the swap
+     keeps writing to the live file.
+  A supervisor with (2) but a server without (1) still reads DEGRADED. The
+  cockpit and the watcher walk the supervisor's descendants AND its SESSION
+  (<your-org>/nexus-code#1947), so a server that daemonized (reparented to
+  init) is still seen while it stays in the session; one that calls `setsid`
+  itself leaves it and is invisible. So do (1) in the script; do not rely on
+  the cockpit to notice its absence.
+- **The service is the supervisor's SESSION** (#1926, #1947). Recovery
+  `setsid`s every supervisor, so `svc.sh stop` also stops what outlived it
+  in its session (a daemonized child), and `restart` re-supervises. If
+  something outside both the group and the session still serves after the
+  stop, `restart` reports UNSUPERVISED (rc 1) instead of "healthy" (a labsh
+  supervisor is launched to adopt it), and `status` reads such a row
+  DEGRADED / `none`.
+- Recovery waits, bounded (`NEXUS_RECOVER_LAUNCH_RO_WAIT`, default 30 s), for
+  the tree to accept writes before launching, so a restart that overlaps a
+  repair does not pin a service on the read-only parent.
 
 ## 5. Companion services (watch + auto-deploy)
 
@@ -153,6 +212,47 @@ It is a reporter, so `emit-only` is usually right.
 - Who may reach it, and whether it needs auth, is the **operator's
   decision**. Ask; do not decide it in a worker.
 
+### TLS for a registered service
+
+A certificate and key the operator provides live in
+`$NEXUS_ROOT/secrets/<service>/` (dirs 700, files 600, never committed:
+`secrets/README.md`). **Paths only, never contents**: do not `cat`, print,
+copy, upload or paste anything under `secrets/`; to inspect a cert use
+`openssl x509 -in <cert> -noout -subject -enddate -fingerprint -sha256`.
+Never add `-ext …` to that line: Homebrew OpenSSL (measured 4.0.3) then
+prints a WRONG fingerprint at rc 0 with empty stderr, and one was published.
+Fingerprint in its own call or as `openssl x509 -outform DER -in <cert> |
+sha256sum`; prefer `/usr/bin/openssl` (the brew build also ships without
+`openssl.cnf`).
+
+- **Resolve the path in the supervisor, on every start**, and never
+  hard-code it:
+
+  ```bash
+  cert=$("$NEXUS_ROOT"/monitor/secret-path.sh <service> tls-cert.pem) || exit $?
+  key=$("$NEXUS_ROOT"/monitor/secret-path.sh <service> tls-key.pem)   || exit $?
+  ```
+
+  `secret-path.sh` resolves under the PRIMARY root from any clone and
+  fails closed: rc 3 missing, 4 loose permissions, 5 wrong owner/kind or a
+  symlink leaving `secrets/`. Make that rc the supervisor's exit status, so
+  a broken secret restart-loops LOUDLY. **Never fall back to plain HTTP**:
+  a service that quietly degrades still answers its healthcheck, and
+  nothing ever reports the downgrade.
+- `NEXUS_ROOT` is exported by `svc.sh` but NOT by the recovery sweep's
+  headless launch, so a supervisor must find the resolver from its own
+  path when the variable is unset. The resolver itself needs no env.
+- One key shared by several services: a relative symlink inside
+  `secrets/` (`secrets/<b>/tls-key.pem -> ../<a>/tls-key.pem`). The
+  resolver refuses a symlink that points outside the tree.
+- Healthcheck: probe `https://127.0.0.1:<port>` with `curl -k`. The cert
+  names a person or a host, not `127.0.0.1`, so verification would fail on
+  loopback. Identity still comes from the auth check (§3), not from TLS.
+- `monitor/secrets-guard.sh`, run by the `leak-screen` workflow, refuses
+  any tracked path under `secrets/` except the template README and
+  `.gitignore`, `git add -f` included. A secret that was ever pushed must
+  be ROTATED: untracking it leaves it in history.
+
 ## 7. Verify before you call it done
 
 - [ ] `monitor/svc.sh status` shows the row **UP** with its URL, and prints
@@ -163,6 +263,19 @@ It is a reporter, so `emit-only` is usually right.
 - [ ] It survives a restart: `monitor/bootstrap-recover.sh` relaunches it
       when it is down and has no window.
 - [ ] `monitor/svc.sh logs <name>` shows its log.
+- [ ] Every path the row names passes `test -x`. `svc.sh` execs registry
+      scripts by path, so a frozen 0444 script fails "Permission denied"
+      while a test calling `bash <script>` passes. Freeze executables 0555
+      in a new versioned directory; never chmod a cited copy.
+- [ ] `svc.sh status` shows it SUPERVISED, not only healthy. `svc.sh`
+      finds a supervisor by the registry launch basename in its cmdline;
+      a shim ending `exec run-supervised.sh` drops that name and the live
+      supervisor reads dead. Read the launcher to its last line.
+- [ ] Nothing it reads depends on someone else's fetch. A service reading a
+      remote-tracking ref it never fetches froze when the pusher moved off
+      a linked worktree. Before moving work off a worktree or shared repo,
+      grep every registered service's config for the old path and `*_ref`
+      keys, and repoint them in the same step.
 
 ## 8. Removing a service cleanly
 

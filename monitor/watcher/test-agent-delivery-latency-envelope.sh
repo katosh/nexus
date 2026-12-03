@@ -80,7 +80,7 @@ assert_not_contains() {
 }
 
 [[ -r "$CONTRACT" ]] || { echo "missing: $CONTRACT" >&2; exit 2; }
-doc=$(cat "$CONTRACT")
+doc=$(cat "$CONTRACT" "${CONTRACT%/SKILL.md}"/reference/*.md)   # the skill is SKILL.md + reference/ since #1949
 
 WORK=$(mktemp -d "/tmp/adle-$$-XXXXXX") || { echo "cannot mktemp" >&2; exit 2; }
 trap 'rm -rf "$WORK"' EXIT

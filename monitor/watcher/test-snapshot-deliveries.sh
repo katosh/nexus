@@ -116,7 +116,7 @@ mk_detail 1001 issue_comment created '{
   "action": "created",
   "repository": {"full_name": "your-org/your-nexus"},
   "issue": {"number": 11, "pull_request": null},
-  "comment": {"id": 91001, "user": {"login": "operator"}, "body": "fresh issue comment"}
+  "comment": {"id": 91001, "user": {"login": "operator"}, "body": "fresh issue comment", "created_at": "2026-10-24T20:01:02Z"}
 }'
 
 # 1002: in-repo PR review-thread comment from operator -> pr_review= shape.
@@ -124,14 +124,14 @@ mk_detail 1002 pull_request_review_comment created '{
   "action": "created",
   "repository": {"full_name": "your-org/your-nexus"},
   "pull_request": {"number": 42},
-  "comment": {"id": 92002, "path": "monitor/watcher/_deliveries.sh", "user": {"login": "operator"}, "body": "review comment"}
+  "comment": {"id": 92002, "path": "monitor/watcher/_deliveries.sh", "user": {"login": "operator"}, "body": "review comment", "created_at": "2026-10-24T20:02:03Z"}
 }'
 
 # 1003: in-repo issues:opened by operator -> issue_new= shape.
 mk_detail 1003 issues opened '{
   "action": "opened",
   "repository": {"full_name": "your-org/your-nexus"},
-  "issue": {"number": 17, "user": {"login": "operator"}, "body": "fresh issue body"}
+  "issue": {"number": 17, "user": {"login": "operator"}, "body": "fresh issue body", "created_at": "2026-10-24T20:03:04Z"}
 }'
 
 # 1004: cross-repo issue_comment from someone-else, body @-mentions bot.
@@ -139,7 +139,7 @@ mk_detail 1004 issue_comment created '{
   "action": "created",
   "repository": {"full_name": "your-org/some-other-repo"},
   "issue": {"number": 88, "pull_request": null},
-  "comment": {"id": 94004, "user": {"login": "operator"}, "body": "Hey @your-org-bot, can you look at this?"}
+  "comment": {"id": 94004, "user": {"login": "operator"}, "body": "Hey @your-org-bot, can you look at this?", "created_at": "2026-10-24T20:04:05Z"}
 }'
 
 # 1005: in-repo issue_comment but action=edited -> emit_ok=false.
@@ -216,6 +216,17 @@ assert_contains "cross-repo user-authored event -> mention= shape with repo=" "$
 assert_contains "cross-repo mention has kind= field" "$out" "kind=issue n=88"
 assert_not_contains "edited action filtered" "$out" "id=95005"
 assert_not_contains "push event filtered" "$out" "guid-1006"
+
+echo '=== #1953 item 6: comment events leave a created_at sidecar from the payload in hand ==='
+# Read from the payload `_process_delivery` already holds — no extra call.
+# Only COMMENT events: an issues:opened carries `issue.created_at` too, but its
+# `id=` is the issue number, so a sidecar there would sit under a foreign key.
+_cc="$STATE_DIR/comment-created"
+assert_eq "issue_comment: sidecar holds comment.created_at"          "$(cat "$_cc/91001" 2>/dev/null)" "2026-10-24T20:01:02Z"
+assert_eq "pull_request_review_comment: sidecar holds its created_at" "$(cat "$_cc/92002" 2>/dev/null)" "2026-10-24T20:02:03Z"
+assert_eq "cross-repo comment (mention= shape, comment id): sidecar written" "$(cat "$_cc/94004" 2>/dev/null)" "2026-10-24T20:04:05Z"
+assert_eq "issues:opened writes NO sidecar under its issue number"    "$( [[ -e "$_cc/17" ]] && echo present || echo absent )" "absent"
+assert_eq "an edited (not surfaced) comment writes NO sidecar"        "$( [[ -e "$_cc/95005" ]] && echo present || echo absent )" "absent"
 
 echo '=== cursor advances to newest GUID (guid-1001) ==='
 got_cursor=$(cat "$STATE_DIR/last-delivery-cursor.txt" 2>/dev/null)

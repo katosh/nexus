@@ -37,6 +37,9 @@
 #   6.  `restart` on an orphan whose daemon IS locatable: the daemon is
 #       really bounced (old pid gone, wrapper re-run) and a fresh VALID
 #       record exists. Exit 0.
+#   6m. a leftover labsh replace mark NAMING the located daemon is removed
+#       before the TERM (#1889 F4). 6n: control, a mark naming another pid
+#       is kept.
 #   7.  `restart` on an orphan whose daemon is NOT locatable: exits
 #       non-zero, prints CANNOT RECONCILE with the reason, PRESERVES the
 #       record, and never prints a bare `healthy` verdict.
@@ -414,6 +417,51 @@ fi
 grep -q '^ns=' "$ROOT/monitor/.state/services/svcA.pid" 2>/dev/null \
     && pass "6: the fresh record carries namespace identity" \
     || fail "6: fresh record lacks ns= identity"
+cleanup_case
+
+# Case 6m — a leftover labsh REPLACE MARK naming the located daemon is removed
+# BEFORE the TERM (your-org/nexus-code#1889 F4, the #1693 family). A mark is
+# left behind when an svc.sh dies between writing it and signalling, and a labsh
+# supervisor reading one that names it HANDS OFF instead of stopping. The
+# wrapper here is not labsh, so what is pinned is the clearing and its ORDER;
+# the hand-off it prevents is pinned in test-labsh-replace-adopt.sh (R9).
+build_case restart-replace-mark
+WRAP="$ROOT/wd/serve-supervised.sh"
+PIDMARK="$ROOT/wd/pidmark"
+make_wrapper "$WRAP" "$ROOT/marker" "$PIDMARK"
+reg_line5 svcA "$ROOT/wd" "$WRAP" "$(health_tracks_daemon "$PIDMARK")" "$ROOT/wd/a.log" > "$REG"
+ORPHAN=$(start_sleeper "$WRAP")
+write_record svcA 999999 "$(readlink /proc/$$/ns/pid)" '1'
+mkdir -p "$ROOT/wd/.jupyter"
+printf 'pid=%s\nat=%s\n' "$ORPHAN" "$(date +%s)" > "$ROOT/wd/.jupyter/labsh-supervisor.replace"
+: > "$ROOT/wd/.jupyter/labsh-supervisor.handoff"
+run_svc restart svcA
+[[ ! -e "$ROOT/wd/.jupyter/labsh-supervisor.replace" && ! -e "$ROOT/wd/.jupyter/labsh-supervisor.handoff" ]] \
+    && pass "6m: the replace mark naming the located daemon (and its ack) is gone" \
+    || fail "6m: the leftover replace mark survived the reconcile"
+_m=$(grep -n 'removed a leftover replace mark naming pid' "$ROOT/err" | cut -d: -f1)
+_t=$(grep -n 'TERM to its process group' "$ROOT/err" | cut -d: -f1)
+[[ -n "$_m" && -n "$_t" ]] && (( _m < _t )) \
+    && pass "6m: …and it was removed BEFORE the TERM, so on_term could never read it" \
+    || fail "6m: removal line ${_m:-absent} not before TERM line ${_t:-absent}: $(cat "$ROOT/err")"
+cleanup_case
+
+# Case 6n — CONTROL for 6m: a mark naming a DIFFERENT pid is not this signal's
+# hazard (on_term ignores it), and could belong to a replace in flight, so it
+# is LEFT ALONE. Without this, 6m passes just as well against a blanket rm.
+build_case restart-foreign-mark
+WRAP="$ROOT/wd/serve-supervised.sh"
+PIDMARK="$ROOT/wd/pidmark"
+make_wrapper "$WRAP" "$ROOT/marker" "$PIDMARK"
+reg_line5 svcA "$ROOT/wd" "$WRAP" "$(health_tracks_daemon "$PIDMARK")" "$ROOT/wd/a.log" > "$REG"
+ORPHAN=$(start_sleeper "$WRAP")
+write_record svcA 999999 "$(readlink /proc/$$/ns/pid)" '1'
+mkdir -p "$ROOT/wd/.jupyter"
+printf 'pid=%s\nat=%s\n' 424242 "$(date +%s)" > "$ROOT/wd/.jupyter/labsh-supervisor.replace"
+run_svc restart svcA
+[[ -e "$ROOT/wd/.jupyter/labsh-supervisor.replace" ]] && ! grep -q 'removed a leftover replace mark' "$ROOT/err" \
+    && pass "6n: control — a mark naming another pid is kept, and nothing claims a removal" \
+    || fail "6n: a foreign replace mark was removed: $(cat "$ROOT/err")"
 cleanup_case
 
 # Case 7 — `restart` cannot locate the daemon: fail loudly, keep evidence.

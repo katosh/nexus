@@ -1,5 +1,5 @@
 ---
-description: "A PR's CI has gone RED and you do not yet know whether the base or your diff caused it. CI builds the MERGE ref, so a red at your head is a claim about base+yours, never about yours alone — and inheriting a red is the normal case here, not the exotic one. Covers the check-dev-in-isolation recipe (a UNIQUE per-caller worktree, never a fixed path, never `git checkout` on the main clone), what a worktree's missing gitignored and untracked files hide from the run, why `ci-signal` green is not merge clearance, and why you read a failing lint's OFFENDER LIST rather than its count."
+description: "A PR's CI went red and you do not yet know whether the base or your diff caused it: check dev in isolation (CI builds the merge ref), in a unique worktree, and read the failing lint's offender list."
 ---
 
 # nexus.ci-triage — is `dev` broken, or is it me?
@@ -12,6 +12,13 @@ red and you are counting its output lines.
 The rule this skill exists to enforce lives in the workspace
 `CLAUDE.md` under "When CI goes red"; this is the recipe and the
 measured detail behind it.
+
+**CI runs only for `main`** (since 2026-11-19, CI budget): a PR to `dev` has
+no CI, so the red you are triaging is on a promotion PR (`dev` into `main`)
+or a `workflow_dispatch` run. On a promotion PR the "base" is `main`, and the
+suspects are the `dev` merges since the last promotion: bisect them with the
+recipe below, using a merge sha in place of `origin/dev`. Policy:
+`skills/nexus.self-fix/reference/merge-and-ci-policy.md`.
 
 ## First move, before you read your own diff
 
@@ -134,6 +141,13 @@ the repo's own *"a number that reconciles because its errors cancel is
 not verified"* rule arriving in the verification INSTRUMENT rather than
 in the code under test.
 
+Where known reds exist, the gate is SUBSET: the failing set must lie inside
+that environment's known-red set. When the reds are timeouts near a ceiling
+the failing set is drawn from a pool, so two sets that merely DIFFER are
+near-worthless from one pair of runs; the shape that IS evidence is
+NESTING (the PR's set a strict subset of the base's). Otherwise re-run, or
+narrow to the one suite on both refs.
+
 ### The HEAD guard is necessary and NOT sufficient
 
 `<your-org>/nexus-code#1228`. A worktree carrying a LEFTOVER MUTATION
@@ -197,6 +211,15 @@ base first is the DEFAULT move rather than a last resort.
   asserted.** At head `18ec3dca`, `ci-signal` concluded `success` while
   `tests` concluded `failure` in the same run set. Enumerate the bands
   independently; `ci-signal`'s own log says it is not a clearance.
+- **`gh pr checks` rc 0 is NOT a green either, and a PR body edit is enough
+  to produce it** (`<your-org>/nexus-code#1885`). `tests.yml` takes the `edited`
+  event, every job is skipped for a body or title edit, and that skipped run is
+  the NEWEST at the head, so `gh pr checks` reads it. Measured on `#1883`: rc 0
+  while the real `tests` run at the same head was `in_progress`. Gate on the
+  runs at the head sha: `ng ci-attempts <PR#>`, or merge with
+  `ng pr merge <n>`, which asks it right before the PUT by default
+  (`<your-org>/nexus-code#1889`; opting out takes `--no-verify-ci <reason>`,
+  which is recorded in the action log).
 - **Do not enumerate the bands by hand — `ng ci-attempts <sha|branch|PR#>`
   exists for it.** `gh run list` and the check-runs API return only the LATEST
   attempt, so a band that concluded `failure` and was re-run to `success` at the
@@ -218,6 +241,26 @@ base first is the DEFAULT move rather than a last resort.
   Independently hit and written up by a different worker on a different
   night (`#829`, "exactly ONE test file, exactly ONE assertion, exactly
   ONE real-tree offender"). Same lint, same trap, twice.
+- **A job's conclusion is set by whichever STEP ended it.** A `cancelled`
+  cell whose log ended `… 458 tests; 0 failed` was reported "8 suites never
+  ran". Where `monitor/slow-band-known-red.tsv` tolerates reds, a job
+  `success` says nothing about one test. Read the runner's total line and
+  the known-red file AT THAT SHA (`git show <sha>:…`).
+- **A red only in CI: suspect an ambient variable first.** Window-keyed
+  tools refuse when `NEXUS_WORKER_WINDOW` is unset (CI never sets it), and a
+  helper discarding stderr reads the refusal as an empty answer. Reproduce
+  with `env -u NEXUS_WORKER_WINDOW -u NEXUS_ASYNC_RUN_WINDOW` and no tmux.
+- **`guards-for-diff` green is not PR-CI green.** After every push to a PR
+  into `main` run `ng ci-attempts <PR>` and classify each failing job from its log: RUNNER (no
+  test ran), INHERITED (red on `dev` alone) or MINE.
+- **Merged-tree coverage: enumerate the workflows the merge EVENT fired.**
+  A `dev` merge fires none. `cc-harness.yml` has no `push:` trigger, so a
+  `main` merge runs `tests` only; check `gh api
+  "…/actions/runs?head_sha=<merge-sha>"`, then `gh workflow run
+  cc-harness.yml --ref main`.
+- **Name the interpreter you ran**: `monitor/toolchain-bash.sh
+  --print-path` resolves a built bash 5.x, so a re-test "under 4.4" through
+  it is mislabelled. Print `$BASH_VERSION`.
 
 ## A LOCAL band is evidence about ONE tree — so run it from a tree you never edit
 
@@ -252,6 +295,11 @@ one mixed-tree case this check errs toward missing.
 The same hazard exists at every smaller scale. A single suite whose source is
 rewritten while it runs fails with a parse error that is not in the file:
 `bash` reads a script incrementally, so an edit shifts the bytes under it.
+
+**Load is asymmetric evidence**: contention makes false REDS, not false
+greens. A red at high load is a hypothesis to re-run alone; record the load
+beside any local result, and settle it with a plant/revert pair (a real red
+names the plant and clears on revert). Stagger parallel runs.
 
 ## Reading a job log
 

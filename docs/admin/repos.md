@@ -30,7 +30,7 @@ want to collaborate do so informally — see
    |                                                 |
    |  <your-org>/<handle>-nexus-assets  (private)    |
    |  ├─ Issues:  overview + per-thread              |
-   |  └─ main:    assets/{N}/..., assets/reports/... |
+   |  └─ main:    assets/{N}/...                   |
    +-------------------------------------------------+
                  ▲                       ▲
                  │ git clone (read)      │ App installed here
@@ -127,10 +127,11 @@ The bot owns this repo's `main` branch and its issue tracker:
     | Path | Source | Printed URL shape |
     |---|---|---|
     | `assets/<N>/<basename>` | `ng upload --issue N <path>` | `.../raw/<sha>/assets/<N>/<basename>` for binaries, `.../blob/<sha>/...` for `.md`/`.ipynb` |
-    | `assets/reports/<basename>` | `ng upload reports/<file>.md` (auto-routed) | `.../blob/<sha>/assets/reports/<basename>` |
-    | `assets/general/<basename>` | `ng upload <path>` without `--issue` | `.../raw/<sha>/assets/general/<basename>` |
+    | (nothing else) | `ng upload <path>` without `--issue` is refused (exit 8) | none |
 
-    Override placement with `--repo-path`. Every printed URL is pinned
+    Override placement with `--repo-path <N>/<sub>/<file>` (must stay under `assets/<N>/`). **What may be committed:** only artefacts of ONE GitHub issue, under `assets/<issue-N>/` (figures, reports, rendered exports). No project code, run records, datasets, project docs or secrets: those belong in the project's own repo. `ng upload` without `--issue N` is REFUSED (exit 8). There is no size ceiling except GitHub's hard per-file limit (100 MiB = 104,857,600 bytes, measured at a symlink's target): a larger file is REFUSED (exit 9) before anything is staged; publish it as a release asset instead (`gh release create <tag> <file> --repo <asset repo> --latest=false`; ask the orchestrator first). See <your-org>/<your-nexus>#551.
+
+     Every printed URL is pinned
     to the post-push SHA — subsequent overwrites at the same path
     don't change what a previously-shared URL resolves to.
 
@@ -180,7 +181,7 @@ that bootstrap walks you through.
    See [GitHub App → First-time overview-issue setup](github-app.md#first-time-overview-issue-setup).
 
 6. **Verify**: `./monitor/ng issue 1`, `./monitor/ng preflight "$(./config/load.sh github.repo)"`,
-   `./monitor/ng upload README.md --message "preflight"`. All three
+   `./monitor/ng upload README.md --repo-path 0/preflight-README.md --message "preflight"`. All three
    should succeed before you launch the watcher.
 
 ## Branch protection and access

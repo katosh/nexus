@@ -696,6 +696,16 @@ assert_contains "22: second filer's body intact" "$("$RC" show "$_rt_c2")" "two"
 "$RC" ack "$_rt_obs" >/dev/null 2>&1
 assert_rc "22: ack accepts the observed-shape id" "$?" "0"
 
+echo "== 23. a skeptic verdict filed as a wrap-up REQUEST is told it records nothing (bundle 49 N2) =="
+_n2err=$("$RC" file --origin w1-sk --kind wrap-up --slug n2a \
+    --message $'## Summary\nverdict\n\n## Details\n- skeptic-verdict: credible\n' 2>&1 >/dev/null)
+assert_contains "23: wrap-up + skeptic-verdict line -> NOTE on stderr" "$_n2err" "request records NOTHING on the skeptic ledger"
+assert_contains "23: …naming the channel form of the recording verb" "$_n2err" "ng wrap-up --reply-to <your spawn request id>"
+_n2err=$("$RC" file --origin w1-sk --kind wrap-up --slug n2b --message $'plain wrap-up, no verdict line\n' 2>&1 >/dev/null)
+assert_eq "23 control: a wrap-up request with no skeptic-verdict line is silent" "$_n2err" ""
+_n2err=$("$RC" file --origin w1 --kind question --slug n2c --message $'skeptic-verdict: credible\n' 2>&1 >/dev/null)
+assert_eq "23 control: another kind carrying the line is silent (only wrap-up is the misroute)" "$_n2err" ""
+
 echo
 if (( FAIL == 0 )); then echo "ALL TESTS PASSED ($PASS)"; exit 0
 else echo "SOME TESTS FAILED ($FAIL failed, $PASS passed)" >&2; exit 1; fi

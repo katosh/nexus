@@ -390,6 +390,19 @@ fi
 # COVERAGE BOUNDARY: a body written to a file with any other name and executed
 # LATER (`cat > job <<EOF … EOF; bash job`) is still read as prose.
 _PROSE_BLIND_TAGS=' squeue-j sbatch-wait '
+# Rules that describe ONE agent environment, skipped where it does not apply
+# (your-org/nexus-code#1949). The launchers give agents bash via
+# CLAUDE_CODE_SHELL and real grep/find via --allowedTools=Grep,Glob
+# (monitor/shellenv/agent-shell.sh); in such an agent the zsh rows and the bfs
+# row describe a shell it is not running. The shell is read the way Claude Code
+# picks it: CLAUDE_CODE_SHELL, else $SHELL. Error direction: an unknown or zsh
+# value FIRES (the pre-#1949 behaviour), and only a positively-bash agent loses
+# the zsh rows.
+_ENV_SKIP_TAGS=' '
+case "${CLAUDE_CODE_SHELL:-${SHELL:-}}" in
+    *bash) _ENV_SKIP_TAGS+='zsh-word-split nullcmd-redirect ' ;;
+esac
+[ -n "${NEXUS_AGENT_TOOLS_ARG:-}" ] && _ENV_SKIP_TAGS+='find-newer-time '
 _strip_prose_heredocs() { # <cmd> → the cmd minus non-executed heredoc bodies
     local line term="" out="" held=""
     local re_open='(^|[^<])<<-?[[:space:]]*["'"'"']?([A-Za-z_][A-Za-z0-9_]*)'
@@ -443,6 +456,7 @@ if [ -f "$_pattern_file" ]; then
         # should have had. Substitution happens after field splitting, so the
         # separator semantics are untouched.
         cmd_re=${cmd_re//\\p/|}
+        case "$_ENV_SKIP_TAGS" in *" $tag "*) continue ;; esac
         _subj=$_cmd
         case "$_PROSE_BLIND_TAGS" in *" $tag "*) _subj=$_cmd_prose ;; esac
         [[ "$_subj" =~ $cmd_re ]] || continue
@@ -474,6 +488,25 @@ fi
 # ---- in-code matches (pipe-triggered; can't live in a |-delimited conf) --
 # These footguns trigger on a literal shell pipe, which the conf's field
 # separator forbids. Matched here instead. Same dedup + delivery.
+
+# `sbatch` WITHOUT `--export=NONE` (your-org/nexus-code#1977). Slurm defaults
+# to `--export=ALL`: the submitting environment, credential names included, is
+# copied into the job and kept in its job record. An ABSENCE, so it cannot be a
+# conf row (POSIX ERE has no negative lookahead). Read on the prose-stripped
+# command, like `sbatch-wait`, so a heredoc body that only MENTIONS sbatch is
+# not a submission. Warn, once per session: a `#SBATCH --export=NONE` line
+# inside the script satisfies the rule and is invisible from here, which is
+# why this advises rather than blocks. `--help`/`--version`/`--usage` submit
+# nothing and are exempt.
+_sx_re='(^|[;&|(`[:space:]])sbatch([[:space:]]|$)'
+_sx_none='(^|[[:space:]])--export[=[:space:]]+NONE([[:space:]]|$)'
+_sx_info='(^|[[:space:]])(--help|--version|--usage|-V)([[:space:]]|$)'
+_sx_hit=0
+[[ "$_cmd_prose" =~ $_sx_re ]] && ! [[ "$_cmd_prose" =~ $_sx_none ]] && ! [[ "$_cmd_prose" =~ $_sx_info ]] && _sx_hit=1
+if (( _sx_hit )); then
+    already_seen "sbatch-export" || collect "sbatch-export" \
+        "sbatch defaults to --export=ALL, copying your environment (credential names included) into the job and Slurm's job record. Submit with a bare --export=NONE (or put #SBATCH --export=NONE in the script), set every variable the job needs inside the payload, call tools by absolute path, and make the job's first step /abs/path/monitor/slurm-env-assert.sh --self-test --allow <each name your site injects> (names only, never values)."
+fi
 
 # python … | tail/tee block-buffers and reads as a hang.
 if grep -Eq 'python[0-9.]*\b[^|]*\|[[:space:]]*(tail|tee)\b' <<<"$_cmd"; then
@@ -529,7 +562,7 @@ _pm_wait='(^|[[:space:];&|(])(until|while)[[:space:]]'
 if grep -Eq "${_pm_wait}[^;]*\bps[[:space:]][^|]*\|[[:space:]]*${_pm_tool}" <<<"$_cmd"; then
     _pm_wait_hit=1
     already_seen "procmatch-wait-ps" || collect "procmatch-wait-ps" \
-        "A WAIT LOOP keyed on an argv match CANNOT BE MADE CORRECT BY SPELLING, and it fails in BOTH directions — so inverting it does not help. \`until … grep -q <pat>\` EXITS IMMEDIATELY on a sibling agent's prompt match when your job never started, and you proceed as though it finished; \`while … grep -q <pat>\` WAITS FOREVER while any agent holds that string in argv (a loop of this exact shape held a window for 5h20m reading \`working-background\`). Bracketing defeats only the grep's own hit: measured on this board 2026-08-27, a correctly bracketed \`[g]uards-for-diff\` matched 12 processes, three of them live sibling \`claude\`s whose PROMPTS quote the string. Use \`\$NEXUS_ROOT/monitor/proc-exists-authorized\`, which OWNS THE LOOP so the polarity cannot be written wrong: \`--until-present --token <t>\` / \`--pid <n>\` / \`--match <ere>\` (session-scoped, default-deny), or \`--until-gone --token <t>\` / \`--pid <n>\`. It REFUSES \`--until-gone --match\` on purpose — \`nothing I own matches\` is not \`the job is gone\`, and your own setsid-detached job is invisible to any session-scoped match. Its exit codes separate the three answers a two-valued predicate fuses: 0 present, 1 absent, 3 REFUSED (could not determine), 4 timeout."
+        "A wait loop keyed on an argv match cannot be made correct by spelling: \`until … grep -q <pat>\` exits at once on a sibling agent's prompt match, \`while … grep -q <pat>\` waits forever, and bracketing fixes only the grep's own hit. Use \`\$NEXUS_ROOT/monitor/proc-exists-authorized\`: \`--until-present\` or \`--until-gone\` with \`--token <t>\` or \`--pid <n>\` (\`--match <ere>\` only with \`--until-present\`); it refuses \`--until-gone --match\` (your own detached job is invisible to a session-scoped match). Read its rc: 0 present, 1 absent, 3 could not determine (neither), 4 timeout. (why: docs/reference/agent-traps.md)"
 fi
 
 # `ps … | grep <pattern>` — the third self-matching process-table shape
@@ -622,10 +655,10 @@ if grep -Eq "\bps[[:space:]][^|]*\|[[:space:]]*${_pm_tool}" <<<"$_cmd" && [ "$_p
     }
     if _pm_is_bracketed; then
         already_seen "procmatch-self" || collect "procmatch-self" \
-            "You BRACKETED the pattern, and that is the right instinct — it closes the grep's OWN self-match (measured: 3 hits unbracketed, 0 bracketed). IT CLOSES NOTHING ELSE, and the other match is the one that matters here. Under a worker every SIBLING agent's \`claude\` argv holds its entire PROMPT, and prompts quote the watched string verbatim — measured on this board 2026-08-27, a correctly bracketed \`[g]uards-for-diff\` matched 12 processes, three of them live sibling \`claude\`s in other sessions. That population grows with every worker spawned and NO string can exclude it, so a bracketed count is not a trustworthy count and a bracketed WAIT LOOP still cannot terminate. Ask by a handle instead: \`\$NEXUS_ROOT/monitor/proc-exists-authorized --token <async-run-token>\` / \`--pid <recorded-pid>\` / \`--match <ere>\` — it scopes by SESSION ownership (a process can leave your session, never join it), so siblings are excluded structurally rather than textually."
+            "You bracketed the pattern, which closes only the grep's own self-match. Sibling agents' \`claude\` argv hold whole prompts quoting the watched string, so a bracketed count or wait loop is still untrustworthy. Ask by handle: \`\$NEXUS_ROOT/monitor/proc-exists-authorized --token <async-run-token>\`, \`--pid <recorded-pid>\` or \`--match <ere>\` (session-scoped). (why: docs/reference/agent-traps.md)"
     else
         already_seen "procmatch-self" || collect "procmatch-self" \
-            "\`ps … | grep <pattern>\` cannot answer \"is it running\". TWO unintended matches, and they need different fixes. (1) The grep's OWN argv holds the pattern, so there is always a phantom hit — bracketing (\`[p]attern\`) closes THIS ONE AND ONLY THIS ONE. (2) Under a worker, every sibling agent's \`claude\` argv holds its entire PROMPT, and prompts quote the watched string verbatim; measured on this board 2026-08-27, even a correctly bracketed \`[g]uards-for-diff\` matched 12 processes, three of them live sibling \`claude\`s. No string excludes that population and it grows with every worker spawned. Ask by a handle: \`\$NEXUS_ROOT/monitor/proc-exists-authorized --token <async-run-token>\` / \`--pid <recorded-pid>\` / \`--match <ere>\` (session-scoped, reads /proc directly so it has no observer to self-match). \`pgrep -x <exact-name>\` is fine when you truly mean the command NAME. Best of all: record the pid at launch and test THAT."
+            "\`ps … | grep <pattern>\` cannot answer \"is it running\": the grep's own argv always matches (bracketing \`[p]attern\` closes only that one) and sibling agents' \`claude\` argv quote your pattern. Ask by handle: \`\$NEXUS_ROOT/monitor/proc-exists-authorized --token <async-run-token>\`, \`--pid <recorded-pid>\` or \`--match <ere>\`. \`pgrep -x <exact-name>\` is fine for a command name; best, record the pid at launch and test that. (why: docs/reference/agent-traps.md)"
     fi
 fi
 
@@ -731,8 +764,7 @@ awk -v P="$_pipe_sw" '
 # THE PATTERN MATCHES THE CONSTRUCT, NEVER THE BARE WORD, and that is the whole
 # care in this line. A first cut keyed on `pipefail|PIPESTATUS` anywhere in the
 # command disarmed the arm on FIVE genuine defects in an 80-command sample,
-# every one of them merely NAMING a file — `test-early-exit-pipefail-axis.sh`,
-# `test-claude-md-pipeline-status.sh`. A disarm keyed on a substring of a
+# every one of them merely NAMING a file — `test-early-exit-pipefail-axis.sh`. A disarm keyed on a substring of a
 # filename is a silent false negative in a guard, which is strictly worse than
 # the noise it was written to remove.
 if grep -Eq 'set[[:space:]]+-[A-Za-z]*o[A-Za-z]*[[:space:]]+pipefail|[$][{](PIPESTATUS|pipestatus)\[' <<<"$_cmd"; then
@@ -748,7 +780,7 @@ fi
 # hole; but do not read "the arm fires on X" as "the worker is told about X".
 if [ "$_consumed" = 1 ]; then
     already_seen "pipe-status" || collect "pipe-status" \
-        "A PIPELINE'S EXIT STATUS IS ITS LAST COMMAND'S. You piped into \`tail\`/\`head\`/\`wc\` — which essentially always succeed — and then TESTED that status, so you are reading the pipe-terminator's success, never the real command's. TWO DIRECTIONS, differing in severity: MASKING a failure is recoverable (something downstream eventually disagrees); MANUFACTURING a success is not — every visible artefact says the work was done and the only evidence is an absence. Both were measured in this workspace: \`./window-close.sh 17 | tail -5 || tmux kill-window -t 17 && echo closed\` printed its success line for a script that DOES NOT EXIST (the pipeline returned 0, so the \`||\` arm never ran, and the window resurfaced later); and \`git push … | tail -2\` reported rc=0 for a server-REJECTED push, inside a retry loop written to catch exactly this. Fix: drop the pipe, or capture the status BEFORE piping (\`cmd > out; rc=\$?; tail -5 out\`), or \`set -o pipefail\`. Note also that \`a || b && c\` parses as \`(a || b) && c\`, so a trailing \`&& echo done\` announces the same thing whether the primary or the fallback ran."
+        "You piped into \`tail\`/\`head\`/\`wc\` and then tested the status, so you read the pipe-terminator's success, not the real command's (masking failures, or reporting success for a missing script or rejected push). Drop the pipe, capture the status first (\`cmd > out; rc=\$?; tail -5 out\`), or \`set -o pipefail\`. Note \`a || b && c\` parses as \`(a || b) && c\`. (why: docs/reference/agent-traps.md)"
 fi
 
 # Everything that matched, delivered together (your-org/nexus-code#1057).

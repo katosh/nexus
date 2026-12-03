@@ -466,6 +466,7 @@ _process_delivery() {
                   author:  ($p.comment.user.login // ""),
                   body:    ($p.comment.body // ""),
                   path:    "",
+                  created: ($p.comment.created_at // ""),
                   action:  $action,
                   emit_ok: ($action == "created"),
                 }
@@ -477,6 +478,7 @@ _process_delivery() {
                   author:  ($p.comment.user.login // ""),
                   body:    ($p.comment.body // ""),
                   path:    ($p.comment.path // ""),
+                  created: ($p.comment.created_at // ""),
                   action:  $action,
                   emit_ok: ($action == "created"),
                 }
@@ -488,6 +490,7 @@ _process_delivery() {
                   author:  ($p.review.user.login // ""),
                   body:    ($p.review.body // ""),
                   path:    "",
+                  created: ($p.review.submitted_at // ""),
                   action:  $action,
                   # GitHub sends `submitted` for new top-level reviews;
                   # `edited` when the body is updated. Surface only the
@@ -532,7 +535,7 @@ _process_delivery() {
     rm -f "$body_file"
     [[ -n "$extracted" && "$extracted" != "null" ]] || return 0
 
-    local emit_ok kind n id author body path repo event
+    local emit_ok kind n id author body path repo event created
     emit_ok=$(jq -r '.emit_ok // false' <<<"$extracted")
     [[ "$emit_ok" == "true" ]] || return 0
     kind=$(jq -r '.kind   // ""' <<<"$extracted")
@@ -543,6 +546,7 @@ _process_delivery() {
     path=$(jq -r   '.path   // ""' <<<"$extracted")
     repo=$(jq -r   '.repo   // ""' <<<"$extracted")
     event=$(jq -r  '.event  // ""' <<<"$extracted")
+    created=$(jq -r '.created // ""' <<<"$extracted")
     [[ -n "$kind" && -n "$n" && -n "$id" ]] || return 0
 
     local is_in_repo=0
@@ -595,6 +599,13 @@ _process_delivery() {
     fi
     if [[ -n "$processed_content" ]] \
         && grep -qxF "$processed_key" <<<"$processed_content"; then
+        return 0
+    fi
+    # `ng` writes acks as `comment:<id>` / `rocket:<id>` with no repo, so the
+    # repo-keyed check above never matches a cross-repo comment. A 🚀 means
+    # done: a re-processed delivery (e.g. a redelivery) of it is dropped here.
+    if [[ -n "$processed_content" && "$kind" != issue_new ]] \
+        && grep -qxF "rocket:${id}" <<<"$processed_content"; then
         return 0
     fi
 
@@ -664,6 +675,16 @@ _process_delivery() {
         esac
     fi
     [[ -n "$block" ]] || return 0
+    # The comment's created_at for the emit-history meta (#1953 item 6), from
+    # the payload already in hand. Only the three COMMENT events carry
+    # `created`; an issue/PR open (whose `id=` is not a comment id) never
+    # does, so it can never write a sidecar under a foreign key. Same
+    # USER_LOGIN equality as `_filter_to_user_author`. The writer lives in
+    # _github.sh; sourced without it (some suites), the line is omitted.
+    if [[ -n "$created" && -n "${USER_LOGIN:-}" && "$author" == "$USER_LOGIN" ]] \
+        && declare -F _gh_record_comment_created >/dev/null 2>&1; then
+        _gh_record_comment_created <<<"${id}"$'\t'"${created}"
+    fi
     printf '%s' "$block"
     _append_to_deliveries_queue "$block"
 }

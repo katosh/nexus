@@ -98,7 +98,16 @@ assert_contains "…but a ledger-less 10 now says it is UNVERIFIED" "$(cat "$WOR
 
 printf '1' > "$PEND/legacy11"
 "$SC" init legacy11 >/dev/null
-( sleep 2; rm -f "$PEND/legacy11" ) &
+# The marker vanishes AFTER the await has entered (your-org/nexus-code#1897).
+# Exit 11 needs the await to have SEEN the marker, which it records at entry,
+# right after it writes its owner record. A fixed `sleep 2` raced the await's
+# own startup under load (131/1 in a 104-guard run, exit 15). So the removal
+# waits for that EVENT, the owner record, then 0.5 s for the few statements
+# between it and the marker check; a 20 s budget turns a never-started await
+# into a visible FAIL rather than a hang.
+_l11_owner="$("$SC" dir legacy11)/.await-owner"
+( for _i in $(seq 1 200); do [[ -s "$_l11_owner" ]] && break; sleep 0.1; done
+  sleep 0.5; rm -f "$PEND/legacy11" ) &
 assert_eq "CONTROL no ledger: a marker that vanishes mid-wait is still exit 11" "$(_aw legacy11 6)" "11"
 wait
 
@@ -534,8 +543,111 @@ _round1 decl815
 _res decl815 --reason "round one adjudicated: findings accepted as they stand" --disposition >/dev/null
 assert_contains "G1 CONTROL: a decline is still #815-suppressed" "$(_wrap decl815)" "marker=n reqs=0 owed=n DELTA=0 R815=1"
 
+# ═══ 14. your-org/nexus-code#1920: a RESUMED skeptic's verdict names no target ═══
+# Retirement prunes windows/<w>.json and `--resume` never recreates it, so a
+# resumed skeptic's role-path verdict read target="" — logged
+# `<unknown-target>`, wrote NO ledger row, cleared its own marker, rc 0. Now
+# `_skeptic_provenance` falls back to the window's last `skeptic-spawn` event,
+# and with no pairing on record at all the verdict is REFUSED before anything
+# is written.
+# The calling session (C1_SID) and the skeptic's recorded one (C1_SID_SK).
+# Synthetic UUIDs; C1_SID is overridden per case below.
+C1_SID_SK=11111111-1111-4111-8111-111111111111
+C1_SID=$C1_SID_SK
+_c1() {   # _c1 <case> [target] → "rc=<n> rows=<n> own=<y|n> tgt=<y|n> vrows=<n>"
+    local w="$WORK/c1"; rm -rf "$w"; mkdir -p "$w/state/skeptic/pending" "$w/reports"
+    local p="$w/state/skeptic/pending"
+    printf 'target-bytes\n' > "$w/reports/t.md"
+    local sha; sha=$(sha256sum < "$w/reports/t.md" | awk '{print $1}')
+    printf 'armed\t%s\t2026-10-20T06:00:00-07:00\t389\t%s\n' "$sha" "$w/reports/t.md" > "$p/.c1t.ledger"
+    : > "$p/c1t"; : > "$p/c1sk"
+    printf -- '---\nproject: c1sk\nstatus: completed\ndisposition: no-further-pass\n---\n\n# r\n\n## Summary\n\nverdict\n' > "$w/reports/sk.md"
+    local sp='{"ts":"2026-10-20T06:08:56-07:00","agent":"monitor","event":"skeptic-spawn","window":"%s","target-window":"c1t","orig-window":"c1t","depth":"1"}\n'
+    # The fresh `spawn` row spawn-worker.sh writes seconds BEFORE skeptic-spawn,
+    # carrying the session id the #1930 match reads (skeptic-spawn has none).
+    local fs='{"ts":"2026-10-20T06:08:50-07:00","agent":"monitor","event":"spawn","window":"c1sk","workdir":"/data/proj-x","session-id":"%s"}\n'
+    case "$1" in
+        none)   : ;;
+        spawn)  { printf "$fs" "$C1_SID_SK"; printf "$sp" c1sk; } > "$w/state/action-log.jsonl" ;;
+        legacy) printf "$sp" c1sk > "$w/state/action-log.jsonl" ;;
+        other)  printf "$sp" c1sk-2 > "$w/state/action-log.jsonl"
+                printf "$sp" c1s >> "$w/state/action-log.jsonl" ;;
+        reused) { printf "$fs" "$C1_SID_SK"; printf "$sp" c1sk; } > "$w/state/action-log.jsonl"
+                printf '{"ts":"2026-10-20T09:00:00-07:00","agent":"monitor","event":"spawn","window":"c1sk","workdir":"/data/proj-x"}\n' \
+                    >> "$w/state/action-log.jsonl" ;;
+        resumed) { printf "$fs" "$C1_SID_SK"; printf "$sp" c1sk; } > "$w/state/action-log.jsonl"
+                printf '{"ts":"2026-10-20T09:00:00-07:00","agent":"monitor","event":"spawn","window":"c1sk","workdir":"/data/proj-x","mode":"resume","session-id":"%s"}\n' "$C1_SID_SK" \
+                    >> "$w/state/action-log.jsonl" ;;
+        rotated) { printf "$fs" "$C1_SID_SK"; printf "$sp" c1sk; } > "$w/state/action-log.jsonl.1791533085"
+                printf 'not json {\n' >> "$w/state/action-log.jsonl.1791533085"
+                printf '{"ts":"2026-10-21T00:00:00-07:00","agent":"monitor","event":"wrap-up","window":"c1sk"}\n' \
+                    > "$w/state/action-log.jsonl" ;;
+        ro)     chmod 444 "$p/.c1t.ledger" ;;
+    esac
+    (
+        export NEXUS_STATE_DIR="$w/state"
+        unset CODEX_THREAD_ID
+        if [[ -n "${C1_SID:-}" ]]; then export CLAUDE_CODE_SESSION_ID="$C1_SID"; else unset CLAUDE_CODE_SESSION_ID; fi
+        source "$NG" >/dev/null 2>&1
+        STATE_DIR="$w/state"
+        _SK_REPORT_PATH="$w/reports/sk.md"
+        _SK_SUBJECT_ARG="$sha"
+        _wrapup_skeptic_step 389 c1sk owner/repo 1 "" "" "" credible "${2:-}" 1 "0" "" "" "" "" >"$w/out" 2>&1
+        rc=$?
+        printf 'rc=%s rows=%s own=%s tgt=%s vrows=%s\n' "$rc" \
+            "$(grep -c '^discharged' "$p/.c1t.ledger" || true)" \
+            "$([[ -e "$p/c1sk" ]] && echo y || echo n)" "$([[ -e "$p/c1t" ]] && echo y || echo n)" \
+            "$(cat "$w/state/action-log.jsonl" 2>/dev/null | grep -cF '"event":"skeptic-verdict"' || true)"
+    ) 2>/dev/null
+    chmod 644 "$p/.c1t.ledger" 2>/dev/null || true
+}
+# (i) no descriptor, no spawn row: REFUSED, nothing recorded, no marker touched.
+assert_eq "1920 (i) empty target, no skeptic-spawn on record: REFUSED, no ledger row, both markers KEPT, no verdict event" \
+    "$(_c1 none)" "rc=1 rows=0 own=y tgt=y vrows=0"
+assert_contains "1920 (i) …by THIS refusal, naming the remedy" "$(cat "$WORK/c1/out")" "--skeptic-target <window>"
+# (ii) the window's own skeptic-spawn row recovers the pairing → recorded.
+assert_eq "1920 (ii) no descriptor, a skeptic-spawn row for THIS window: discharged against its target" \
+    "$(_c1 spawn)" "rc=0 rows=1 own=n tgt=n vrows=1"
+assert_contains "1920 (ii) …the row is BY the filer, against the recovered target" \
+    "$(grep '^discharged' "$WORK/c1/state/skeptic/pending/.c1t.ledger")" "c1sk"
+assert_contains "1920 (ii) …and the banner names it" "$(cat "$WORK/c1/out")" "c1t"
+# (iii) a DIFFERENT window's row (a longer name, a prefix of it) is never used.
+assert_eq "1920 (iii) only OTHER windows' skeptic-spawn rows (c1sk-2, c1s): still REFUSED" \
+    "$(_c1 other)" "rc=1 rows=0 own=y tgt=y vrows=0"
+# (iv) a newer FRESH spawn of the same name is a different incarnation.
+assert_eq "1920 (iv) a fresh non-skeptic spawn NEWER than the skeptic-spawn: the old pairing is not carried over" \
+    "$(_c1 reused)" "rc=1 rows=0 own=y tgt=y vrows=0"
+# MUST-NOT-FLIP of (iv): a `mode=resume` spawn is the case being fixed.
+assert_eq "1920 (iv) CONTROL: a RESUME spawn after the skeptic-spawn keeps the pairing" \
+    "$(_c1 resumed)" "rc=0 rows=1 own=n tgt=n vrows=1"
+# (v) the pairing only in a size-rotated archive, past a torn line.
+assert_eq "1920 (v) skeptic-spawn only in a rotated action-log archive (with a torn line): recovered" \
+    "$(_c1 rotated)" "rc=0 rows=1 own=n tgt=n vrows=1"
+# (vi) NO RECORD, NO RELEASE: the discharge append fails → every marker kept.
+assert_eq "1920 (vi) explicit target, ledger unwritable: NOT recorded, and every marker is KEPT" \
+    "$(_c1 ro c1t)" "rc=0 rows=0 own=y tgt=y vrows=1"
+assert_contains "1920 (vi) …and the banner says the markers were kept" "$(cat "$WORK/c1/out")" "was KEPT"
+# CONTROL for (vi): the same call with a writable ledger records and releases.
+assert_eq "1920 (vi) CONTROL: explicit target, writable ledger: recorded and released" \
+    "$(_c1 none c1t)" "rc=0 rows=1 own=n tgt=n vrows=1"
+
+# ═══ 15. your-org/nexus-code#1930: a hand-opened NAMESAKE inherits nothing ═══
+# An absent descriptor is also what an operator-opened window looks like, and
+# such a window writes no `spawn` row, so (ii)'s fallback handed an old
+# skeptic's pairing to anyone who reused its name. The pairing now needs the
+# newest `spawn` row for the window to name the CALLER's session.
+assert_eq "1930 a hand-opened window reusing an old skeptic's name (another session): REFUSED, nothing recorded" \
+    "$(C1_SID=22222222-2222-4222-8222-222222222222 _c1 spawn)" "rc=1 rows=0 own=y tgt=y vrows=0"
+assert_eq "1930 no session id in the caller's environment: REFUSED (no session is not a match)" \
+    "$(C1_SID= _c1 spawn)" "rc=1 rows=0 own=y tgt=y vrows=0"
+assert_eq "1930 a skeptic-spawn row with NO spawn row beside it (nothing names a session): REFUSED" \
+    "$(_c1 legacy)" "rc=1 rows=0 own=y tgt=y vrows=0"
+# MUST-NOT-FLIP: (ii), (iv) CONTROL and (v) above pass with the matching session.
+assert_eq "1930 CONTROL: the same fixture from the skeptic's own session is still recovered" \
+    "$(C1_SID=$C1_SID_SK _c1 spawn)" "rc=0 rows=1 own=n tgt=n vrows=1"
+
 # ── ASSERTION-COUNT PIN ────────────────────────────────────────────────────
-EXPECTED=132
+EXPECTED=148
 if (( PASS + FAIL != EXPECTED )); then
     printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected. An assertion did not execute.\n' \
         "$(( PASS + FAIL ))" "$EXPECTED" >&2

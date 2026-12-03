@@ -27,6 +27,15 @@
 #   R7  replace + launch config changed     → handed off, then the successor
 #                                             restarts it (the middle path)
 #   R8  plain `svc.sh stop`                 → stopped
+#   R9  plain `svc.sh stop` with a LEFTOVER   → stopped, mark cleared first: an
+#       replace mark naming an ADOPTING        adopted server sits outside the
+#       supervisor                             supervisor's group, so a hand-off
+#                                              here would let it survive the stop
+#   R10 replace whose successor launch FAILS → rc 1, `SERVING UNSUPERVISED`,
+#                                              the handed-off server still up
+#   R11 `jupyter-up.sh --down` with a LEFTOVER → the supervisor STOPS, it does
+#       replace mark naming the ADOPTING        not hand off: `stop_supervisor`
+#       supervisor                              clears the mark first (#1893 S2)
 #
 # Run: bash monitor/watcher/test-labsh-replace-adopt.sh
 # Expected: ALL TESTS PASSED on stdout, exit 0.
@@ -185,6 +194,12 @@ wait_for "R1 the successor logged the adoption" 15 -- \
 assert_eq "R1 no second labsh start was issued" "$(starts "$P1")" "1"
 assert_eq "R1 still healthy" "$("$HEALTH" "$P1" >/dev/null 2>&1; echo $?)" "0"
 assert_no_file "R1 the replace mark was consumed" "$P1/.jupyter/labsh-supervisor.replace"
+# The hand-off decision runs inside svc.sh's wait, so its duration is logged on
+# BOTH sides: a decision that outran the wait (and became a KILL) is then visible.
+assert_contains "R1 svc.sh logs how long the supervisor took to exit" "$out" "the supervisor exited "
+assert_contains "R1 the supervisor logs how long its hand-off decision took" \
+    "$(cat "$P1/.jupyter/labsh-service.log")" "hand-off decided in "
+
 assert_no_file "R1 the hand-off ack was cleared" "$P1/.jupyter/labsh-supervisor.handoff"
 
 echo '=== R2: an operator `svc.sh restart` (no replace mode) still BOUNCES the server ==='
@@ -252,5 +267,72 @@ up p8; P8="$WORK/p8"; S=$(srv_pid "$P8")
 out=$("$SVC" stop p8 2>&1)
 assert_not_contains "R8 no replacement on stop" "$out" "REPLACING"
 wait_for "R8 the server was STOPPED" 15 -- gone "$S"
+
+echo '=== R9: a plain `svc.sh stop` clears a LEFTOVER replace mark before signalling ==='
+up p9; P9="$WORK/p9"; S=$(srv_pid "$P9"); OLD=$(sup_pid p9)
+out=$(replace p9)
+assert_contains "R9 PRECONDITION: the first supervisor handed off" "$out" "the new supervisor adopts the running server"
+NEW=$(sup_pid p9)
+wait_for "R9 PRECONDITION: the successor adopted the server" 15 -- \
+    grep -qF "a healthy server (pid $S) is already running with this supervisor's launch configuration — adopted" "$P9/.jupyter/labsh-service.log"
+assert_eq "R9 PRECONDITION: the adopted server is OUTSIDE the successor's process group" \
+    "$( [[ -n "$NEW" && "$(pgid_of "$S")" != "$NEW" ]] && echo outside)" "outside"
+# What an svc.sh that died between writing the mark and cleaning it up leaves.
+printf 'pid=%s\nat=%s\n' "$NEW" "$(date +%s)" > "$P9/.jupyter/labsh-supervisor.replace"
+n_rep=$(grep -cF 'being REPLACED' "$P9/.jupyter/labsh-service.log")
+out=$("$SVC" stop p9 2>&1); rc=$?
+assert_eq "R9 svc.sh stop exits 0" "$rc" "0"
+assert_not_contains "R9 no 'escaped the process group' warning" "$out" "healthcheck still passes after stop"
+wait_for "R9 the ADOPTED server was STOPPED" 15 -- gone "$S"
+assert_no_file "R9 the leftover replace mark is gone" "$P9/.jupyter/labsh-supervisor.replace"
+assert_eq "R9 the supervisor did NOT hand off (no new 'being REPLACED' line)" \
+    "$(grep -cF 'being REPLACED' "$P9/.jupyter/labsh-service.log")" "$n_rep"
+
+echo '=== R10: a replace whose successor launch FAILS → SERVING UNSUPERVISED, rc 1 ==='
+up p10; P10="$WORK/p10"; S=$(srv_pid "$P10")
+# setsid is how _recover_launch_service detaches the successor. A stub that
+# fails it is the narrowest way to make that one launch fail; everything before
+# it (the replace mark, the TERM, the hand-off ACK) runs for real.
+FAILBIN="$WORK/fail-setsid-bin"; mkdir -p "$FAILBIN"
+printf '#!/bin/sh\nexit 1\n' > "$FAILBIN/setsid"; chmod +x "$FAILBIN/setsid"
+out=$(PATH="$FAILBIN:$PATH" NEXUS_RECOVER_PIDFILE_TIMEOUT=3 replace p10); rc=$?
+assert_eq "R10 svc.sh restart exits 1" "$rc" "1"
+assert_contains "R10 the replace path was taken (printed BEFORE the TERM, so it proves the path, not the hand-off)" "$out" "REPLACING supervisor pid"
+# THE HAND-OFF ITSELF (#1889 F5: the line above cannot show it). svc.sh prints
+# this only when the supervisor's ACK named its pid AND the server it left is
+# healthy, and it prints it before the successor launch is attempted.
+assert_contains "R10 the supervisor ACKED the hand-off, leaving a healthy server" "$out" "supervisor replaced — the healthy server was left running for its successor to adopt"
+_r10_ack=$(grep -m1 -nF 'supervisor replaced — the healthy server was left running' <<<"$out" | cut -d: -f1)
+_r10_fail=$(grep -m1 -nF 'FAILED to launch the successor supervisor' <<<"$out" | cut -d: -f1)
+assert_eq "R10 …and the ACK came BEFORE the failed successor launch" \
+    "$([[ "$_r10_ack" =~ ^[0-9]+$ && "$_r10_fail" =~ ^[0-9]+$ ]] && (( _r10_ack < _r10_fail )) && echo ordered || echo "ack=${_r10_ack:-none} fail=${_r10_fail:-none}")" "ordered"
+assert_contains "R10 it says the server is SERVING UNSUPERVISED" "$out" "FAILED to launch the successor supervisor — the server is SERVING UNSUPERVISED"
+assert_eq "R10 the handed-off server is still alive" "$(live "$S")" "alive"
+assert_eq "R10 …and still healthy" "$("$HEALTH" "$P10" >/dev/null 2>&1; echo $?)" "0"
+assert_no_file "R10 no live pid record claims a supervisor" "$NEXUS_STATE_DIR/services/p10.pid"
+SPAWNED_PIDS+=("$S")
+
+echo '=== R11: jupyter-up.sh --down clears a LEFTOVER replace mark before its TERM (#1893 S2) ==='
+# R9's shape through the OTHER plain-stop site. `--down` runs `labsh stop` after
+# the TERM, so the server dies either way; what the leftover mark changes is the
+# SUPERVISOR's decision: without the clear it hands off and writes the ACK
+# instead of stopping. That decision is what is asserted. The name is jupyter-*
+# because `--down` finds its row by that prefix.
+up jupyter-p11; P11="$WORK/jupyter-p11"; S=$(srv_pid "$P11")
+out=$(replace jupyter-p11)
+assert_contains "R11 PRECONDITION: the first supervisor handed off" "$out" "the new supervisor adopts the running server"
+NEW=$(sup_pid jupyter-p11)
+wait_for "R11 PRECONDITION: the successor adopted the server" 15 -- \
+    grep -qF "a healthy server (pid $S) is already running with this supervisor's launch configuration — adopted" "$P11/.jupyter/labsh-service.log"
+printf 'pid=%s\nat=%s\n' "$NEW" "$(date +%s)" > "$P11/.jupyter/labsh-supervisor.replace"
+n_rep=$(grep -cF 'being REPLACED' "$P11/.jupyter/labsh-service.log")
+out=$("$MON_DIR/jupyter-up.sh" "$P11" --down 2>&1); rc=$?
+assert_eq "R11 jupyter-up.sh --down exits 0" "$rc" "0"
+assert_contains "R11 it says it cleared the leftover mark" "$out" "removed a leftover replace mark"
+wait_for "R11 the supervisor is gone" 15 -- gone "$NEW"
+assert_eq "R11 the supervisor did NOT hand off (no new 'being REPLACED' line)" \
+    "$(grep -cF 'being REPLACED' "$P11/.jupyter/labsh-service.log")" "$n_rep"
+assert_no_file "R11 …and wrote no hand-off ACK" "$P11/.jupyter/labsh-supervisor.handoff"
+wait_for "R11 the ADOPTED server was STOPPED" 15 -- gone "$S"
 
 th_summary_and_exit

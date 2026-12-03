@@ -43,7 +43,7 @@ FN="$WORK/nexus"
 mkdir -p "$FN/monitor/harness" "$FN/skills/nexus.worker-defaults" "$FN/reports" "$FN/codex-cli"
 for f in spawn-worker.sh _claude-bin.sh _tmux-window.sh _fm_lib.sh _bookkeeping.sh guard-block.sh.in \
          request-channel.sh _channel_lib.sh _codex.sh _spawn-codex.sh codex-trust-workdir.sh \
-         codex-hook.sh worker-heartbeat.sh; do
+         codex-hook.sh worker-heartbeat.sh _hb_rmw.sh; do
     cp "$MON/$f" "$FN/monitor/$f" || th_abort "copy $f"
 done
 cp "$MON/harness/codex.sh" "$MON/harness/generic-tmux.sh" "$FN/monitor/harness/" || th_abort "copy adapters"

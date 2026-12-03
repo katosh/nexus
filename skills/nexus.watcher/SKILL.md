@@ -1,5 +1,5 @@
 ---
-description: "Operating and diagnosing the nexus watcher: judging liveness by the UP/BUSY/WEDGED/DOWN verdict over the heartbeat/progress/cycle triple (NOT watcher.log mtime, and NOT the heartbeat alone), the supervisor's silent self-heal, recovery recipes by failure signature (wedge / stale-lock / decapitation-duplicate), phantom-window auto-resurrection, the eligible-comment eyes-ack + stale-eyes re-emit, and CC-banner vs gated cc-update. Orchestrator-facing; pairs with nexus.self-fix for code fixes and nexus.service-recovery for service-health emits."
+description: "Operating and diagnosing the watcher (orchestrator-facing): the UP/BUSY/WEDGED/DOWN verdict (not watcher.log mtime), supervisor self-heal, recovery recipes by failure signature, eyes-ack re-emit, cc-update banners."
 ---
 
 # nexus.watcher — operating & diagnosing the watcher
@@ -138,6 +138,32 @@ blocking the launch, the commands did not hang. Recipe:
 3. `timeout 60 monitor/svc.sh restart watcher` (now succeeds).
 4. Re-arm the supervisor `Monitor`; verify exactly one loop.
 
+**(d) After a sandbox restart, recovery is already running.** "All DOWN"
+plus a stale boot stamp is what recovery looks like at its START (it
+brings the orchestrator up first). Run `monitor/_autocontinue_plan.sh
+status` and look for `bootstrap-recover` before running anything by hand:
+two recoveries race and can resume one session in two panes.
+
+**Was it a container restart or a crash?** Check the tmux server first:
+`ps -o pid,lstart,cmd -p $(tmux display-message -p '#{pid}')`. A very low pid
+running `new-session ./watcher --continue` is a fresh PID namespace. The
+outer chaperon log under `.sandbox-state/chaperon/` is the outside witness:
+a lone `shutting down (pid=N)` is an orderly stop, and with no OOM/segfault
+in `dmesg` the trigger was outside the sandbox; say so rather than invent a
+cause. After it, every pid in `monitor/.state/` is from the old namespace,
+so a service can pass its healthcheck with no live supervisor (whether
+`svc.sh restart` reconciles that is disputed; re-verify with `svc.sh
+status`). `/tmp`, the scratchpad and worktrees there are gone (`git
+worktree prune`), and env-carried paths (`TMUX_TMPDIR`) are stale.
+
+**Answering a worker's permission prompt (orchestrator).** The watcher
+refuses some prompts on purpose; the orchestrator answers them: read the
+prompt (`tmux capture-pane -p -t ':=<w>'`), judge it against the floor,
+answer, re-check with `pane-state.sh`, then `ng decision-ack`. **An allow
+covers the WHOLE command line**, not the token the dialog names (an
+rm-of-scratch prompt also ran a suite under a hold). Unsure with a short
+deadline: DENY; a deny can be retried, an allow cannot be undone.
+
 ## 5. Auto-resurrection — phantom `claude` windows
 
 `monitor/watcher/main.sh` (`respawn-agent`) spawns a fresh `claude`
@@ -169,23 +195,32 @@ until it receives the bot's 👀 (eyes) reaction** — not a rocket, not the
 Eyes = "seen + being handled." Rocket does NOT clear eligibility (use it
 only as the wrap-up trigger ack).
 
+**Ack and action are independent, in BOTH directions**: an answered but
+un-👀'd comment re-emits, and un-acked does not mean unactioned. Ack on
+reading, before replying. Auditing: write `gh api --paginate …` to a FILE
+and `jq -s 'add | …'` it; an inline `--jq` applies PER PAGE.
+
 - **Never** `gh api …/reactions -f content=eyes` for this — the `gh` CLI
   authenticates from the operator's keyring and posts a *user* 👀, which
   does **not** clear the re-emit (the watcher requires the **bot's** 👀);
   even a `GH_TOKEN=` prefix can be ignored. Only `ng react` yields
   `eyes by …-bot[bot]`. Verify:
   `gh api repos/<repo>/issues/comments/<id>/reactions --jq '.[].user.login'`.
-- **Stale-eyes re-emit (a known papercut).** The watcher only counts a
-  bot reaction as clearing an emit if it falls within the emit's SLA
-  time-window `[emit_mtime - SLA, now]` — a 👀 from hours ago goes
-  "stale" against a fresh re-emit and stops clearing it (cross-repo
-  comments compound this). So an already-handled comment can re-surface
-  indefinitely. When you **recognize** a re-emitted comment as handled:
-  verify once that the bot 👀 **and** a visible bot reply are present,
-  then **let subsequent re-emits pass — do not re-implement or re-ack**
-  (re-adding 👀 is a no-op; GitHub keeps the original timestamp).
-  Hardening this (accept a valid bot 👀/🚀 from any time) is watcher code
-  → `nexus.self-fix`, operator-gated.
+- **A 👀 made OUTSIDE `ng react` used to miss one re-emit** (fixed,
+  <your-org>/nexus-code#1955 item 3). The staged GitHub snapshot is refreshed
+  every 600 s and `ng react` is what also writes `processed-comments.txt`, so
+  an ack posted any other way (a raw `gh api` with a minted token) was
+  invisible until the next poll, and the comment re-emitted once the 300 s
+  cooldown lapsed. A RE-emit now first reads the comment's live reactions
+  (`_emit_live_acked`, knob `monitor.emit_live_ack_recheck`, at most 2 reads per
+  pass); a bot 👀 or any 🚀 drops it and caches the ack. `ng react` is still
+  the canonical tool. If an acked comment still re-surfaces, the read failed
+  (it fails toward re-emitting): verify once that the bot 👀 **and** a visible
+  bot reply are present, then **let the re-emit pass — do not re-implement or
+  re-ack** (re-adding 👀 is a no-op; GitHub keeps the original timestamp).
+  The `[emit_mtime - SLA, now]` window an older version of this note blamed
+  belongs to the watcher's functional self-check (`_functional_check.sh`, which
+  audits reactions on recent emits); it does not gate re-emits.
 
 ## 7. CC update banner ≠ gated cc-update emit
 
@@ -246,6 +281,16 @@ The corpus survives only in a ROTATED ARCHIVE: `watcher.log` rotates at
 `monitor.diff_retention_days` are deleted on the NEXT rotation. The live
 `watcher.log` has carried zero pre-fix lines since `2026-08-28T11:29:46-0700`,
 so a search of the live log is a true zero for the wrong reason.
+
+**Check saturation BEFORE each spawn, by the direct signal**: the watcher
+starving, i.e. recent `prelude render exceeded` lines in
+`monitor/.state/watcher.log` that carry a measured `rc 124` (filter on that
+token; older lines overcount). Window count and our own CPU are proxies: a
+rapid burst of spawns co-occurred with an earlier board death, but no window
+count or CPU figure was established as the threshold, so do not anchor on one.
+`/proc/loadavg` is not namespaced (the whole node), a ceiling check at most.
+Treat 3+ suite-running workers as at the limit (a prudent rule, not a finding);
+the lever is to stop adding, not to retire.
 
 ## See also
 

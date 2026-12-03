@@ -98,13 +98,17 @@ _pane_cache_read() {
     local target="$1" expected_name="${2:-}"
     _pane_cache_enabled || return 1
     [[ "${MONITOR_PANE_CACHE_MODE:-read}" == "read" ]] || return 1
-    local f
-    f="$(_pane_cache_dir)/$(_pane_cache_key "$target").line"
+    # FORK-LIGHT (your-org/nexus-code#1698): the prelude calls this once per
+    # window per render, and at load ~120 every fork costs ~60 ms; the six
+    # forks/subshells this used to make cost ~0.38 s a window (6 s for 16, as
+    # measured). Path, clock, first line and name are now builtins; `stat` is
+    # the one fork left (bash has no builtin mtime).
+    local f="${MONITOR_PANE_CACHE_DIR:-${STATE_DIR:-/tmp}/pane-cache}/${target//[^A-Za-z0-9._-]/_}.line"
     [[ -f "$f" ]] || return 1
     local mtime now age
     mtime=$(stat -c %Y "$f" 2>/dev/null) || return 1
     [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
-    now=$(date +%s)
+    printf -v now '%(%s)T' -1
     age=$(( now - mtime ))
     # A negative age (clock skew / touched-in-the-future file) is as
     # untrustworthy as a stale one — treat as miss.
@@ -114,8 +118,8 @@ _pane_cache_read() {
     if (( age > MONITOR_PANE_CACHE_TTL_SECONDS )); then
         (( _sweep_reuse )) && _pane_cache_sweep_covers "$mtime" "$now" || return 1
     fi
-    local line
-    line=$(head -n1 "$f" 2>/dev/null) || return 1
+    local line=""
+    { IFS= read -r line < "$f"; } 2>/dev/null || [[ -n "$line" ]] || return 1
     [[ "$line" == *state=* ]] || return 1
     # Change signal (your-org/nexus-code#1698), SWEEP-REUSE callers only: a
     # recording is refused when the worker's hook heartbeat moved to the other
@@ -130,10 +134,9 @@ _pane_cache_read() {
         # window the caller thinks it describes. Only enforced when the
         # line actually carries a name token (pane-state.sh always
         # emits one; a test stub's minimal line passes through).
-        if [[ "$line" == *name=* ]]; then
-            local rec_name
-            rec_name=$(printf '%s' "$line" | sed -n 's/.*name=\([^ ]*\).*/\1/p')
-            [[ "$rec_name" == "$expected_name" ]] || return 1
+        # The LAST `name=` token, as the `sed` this replaces matched (greedy).
+        if [[ "$line" =~ .*name=([^ ]*) ]]; then
+            [[ "${BASH_REMATCH[1]}" == "$expected_name" ]] || return 1
         fi
     fi
     printf '%s\n' "$line"
@@ -221,7 +224,7 @@ _pane_cache_sweep_covers() {
     cap="${MONITOR_PANE_CACHE_SWEEP_MAX_AGE_SECONDS:-300}"
     [[ "$cap" =~ ^[0-9]+$ ]] || cap=300
     (( now - mtime <= cap )) || return 1
-    local sf; sf=$(_pane_cache_sweep_path)
+    local sf="${MONITOR_PANE_CACHE_DIR:-${STATE_DIR:-/tmp}/pane-cache}/.sweep"
     [[ -r "$sf" ]] || return 1
     IFS=$'\t' read -r start end < "$sf" 2>/dev/null || return 1
     [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] || return 1
@@ -285,14 +288,5 @@ _pane_cache_gc() {
     find "$dir" -maxdepth 1 -type f \
         \( -name '*.line' -o -name '*.line.tmp.*' \) \
         -mmin +"$keep_min" -delete 2>/dev/null || true
-    return 0
-}
-
-# Test-only: wipe the cache dir.
-_pane_cache_reset_for_tests() {
-    local dir
-    dir=$(_pane_cache_dir)
-    [[ -n "$dir" && "$dir" != "/" ]] || return 0
-    rm -f "$dir"/*.line "$dir"/*.line.tmp.* 2>/dev/null || true
     return 0
 }

@@ -55,6 +55,12 @@
 #                               sandbox). Grants the client ONLY a port-forward
 #                               to the nexus loopback port — no shell, no other
 #                               forward target. NON-secret (pubkey+options).
+#   transfer grant|revoke|list --principal P [--fingerprint SHA256:…]
+#                               per-KEY file/repo transfer grant (#1963), OFF
+#                               by default. `grant` without --fingerprint only
+#                               prints the enrolled key(s); with it, enables
+#                               transfer for exactly that key. `revoke` (and
+#                               principal revoke) removes it.
 #   guard [FILE]                pre-write secret grep guard (FILE or stdin);
 #                               exit 3 if a secret-shaped string is found
 #
@@ -655,6 +661,126 @@ cmd_revoke() {
         || die "revoke: failed to rewrite authorized_keys (lock timeout or write error)"
     after=$(wc -l < "$ak" 2>/dev/null || echo 0)
     warn "revoke: removed $(( before - after )) line(s) for principal '$principal' (no service restart needed)"
+    # A revoked principal keeps no transfer grant: a later re-enroll starts off.
+    _transfer_drop "$principal" "" "revoke"
+}
+
+# ── transfer (per-key file/repo grant, your-org/nexus-code#1963) ──────
+# The grant is the operator's explicit, per-KEY act: `grant` without
+# --fingerprint only PRINTS the enrolled key(s) and the command to run, so
+# enabling always names the exact key. Lines: `<principal> <SHA256:fp> <ts>`.
+_transfer_log() {
+    local d; d=$(_remote_principals_dir)
+    _ensure_service_log "$d/forced-command.log"
+    printf '%s principal=%s transfer-grant %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" \
+        >> "$d/forced-command.log" 2>/dev/null || true
+}
+
+# Fingerprints of P's CHANNEL-ONLY authorized_keys lines, one per line.
+_transfer_enrolled_fps() {
+    local principal="$1" d ak line fp
+    d=$(_remote_principals_dir); ak="$d/authorized_keys"
+    [[ -f "$ak" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *" $principal@nexus-remote"* ]] || continue
+        [[ "$line" =~ command=\"[^\"]*/remote-forced-command\.sh[[:space:]]+([A-Za-z0-9_-]+)\" ]] || continue
+        [[ "${BASH_REMATCH[1]}" == "$principal" ]] || continue
+        [[ "$line" =~ (ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)[[:space:]]+(AAAA[A-Za-z0-9+/=]+) ]] || continue
+        fp=$(_remote_fingerprint_of "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}") || continue
+        printf '%s\n' "$fp"
+    done < "$ak"
+}
+
+# Rewrite the grants file without P's line(s) (all of them, or only FP's).
+_transfer_rewrite() {   # <principal> <fp-or-empty> [<new line>]
+    local principal="$1" fp="$2" add="${3:-}" g tmp
+    g=$(_remote_transfer_grants_file)
+    umask 077
+    tmp=$(mktemp "$g.XXXXXX") || return 5
+    if [[ -f "$g" ]]; then
+        awk -v p="$principal" -v f="$fp" '!($1==p && (f=="" || $2==f))' "$g" > "$tmp" || { rm -f "$tmp"; return 5; }
+    fi
+    [[ -n "$add" ]] && printf '%s\n' "$add" >> "$tmp"
+    chmod 600 "$tmp" && mv -f "$tmp" "$g" || { rm -f "$tmp"; return 6; }
+}
+
+_transfer_drop() {   # <principal> <fp-or-empty> <why>
+    local g; g=$(_remote_transfer_grants_file)
+    [[ -f "$g" ]] || return 0
+    awk -v p="$1" -v f="$2" '$1==p && (f=="" || $2==f){n++} END{exit !n}' "$g" || return 0
+    _with_ak_lock _transfer_rewrite "$1" "$2" || die "transfer: failed to rewrite $g"
+    _transfer_log "$1" "REVOKED key=${2:-all} ($3)"
+    warn "transfer: grant removed for principal '$1'${2:+ key $2}"
+}
+
+cmd_transfer() {
+    # Flags and the subcommand in any order (the test-ng-flag-order shape):
+    # the subcommand is the first bare token, never a pre-captured $1. No
+    # diagnostic echoes the raw token (the D2 residue ratchet).
+    local sub="" principal="" fp=""
+    _argloop_prev_t=-1; while (( $# > 0 )); do (( $# != _argloop_prev_t )) || _argloop_stuck "$1"; _argloop_prev_t=$#
+        case "$1" in
+            --principal)   principal="${2:-}"; shift 2 || die "--principal needs a value" ;;
+            --fingerprint) fp="${2:-}";        shift 2 || die "--fingerprint needs a value" ;;
+            --*) die "transfer: unknown flag (known: --principal, --fingerprint)" ;;
+            *)
+                if [[ -z "$sub" ]]; then sub="$1"
+                else die "transfer: unexpected second positional argument; usage: transfer grant|revoke|list [--principal P] [--fingerprint SHA256:…]"
+                fi
+                shift
+                ;;
+        esac
+    done
+    case "$sub" in
+        grant)
+            _remote_valid_principal "$principal" || die "transfer grant: --principal must be [A-Za-z0-9_-]"
+            _ensure_principals_dir >/dev/null
+            local fps; fps=$(_transfer_enrolled_fps "$principal")
+            [[ -n "$fps" ]] || { warn "transfer grant: no channel-only key enrolled for '$principal'"; exit 2; }
+            if [[ -z "$fp" ]]; then
+                printf "Enrolled channel-only key(s) for '%s':\n" "$principal"
+                printf '  %s\n' $fps
+                printf 'Nothing granted. To enable file/repo transfer for ONE of these keys, run:\n'
+                printf '  monitor/ng remote transfer grant --principal %s --fingerprint <SHA256:…>\n' "$principal"
+                exit 2
+            fi
+            [[ "$fp" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || die "transfer grant: --fingerprint must be SHA256:<43 base64 chars>"
+            grep -qxF -- "$fp" <<<"$fps" || { warn "transfer grant: $fp is not an enrolled channel-only key of '$principal'"; exit 2; }
+            # The OPERATOR's act, typed at a terminal. An agent's tool shell has
+            # no TTY, so it cannot grant by accident or "helpfully". Not a
+            # boundary against a same-uid process set on it (that is the
+            # sandbox's job), but a grant can no longer happen as a side effect.
+            if [[ ! -t 0 ]] || ! { : </dev/tty; } 2>/dev/null; then
+                warn "transfer grant: refused — no terminal. The sandbox operator runs this in a terminal and types the principal name to confirm; an agent cannot grant transfer"
+                exit 3
+            fi
+            local answer=""
+            printf "Grant file/repo transfer to principal '%s', key %s?\nType the principal name to confirm: " "$principal" "$fp" >/dev/tty
+            IFS= read -r answer </dev/tty || answer=""
+            [[ "$answer" == "$principal" ]] || { warn "transfer grant: not confirmed — nothing granted"; exit 3; }
+            _with_ak_lock _transfer_rewrite "$principal" "$fp" "$principal $fp $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                || die "transfer grant: failed to write $(_remote_transfer_grants_file)"
+            _transfer_log "$principal" "GRANTED key=$fp"
+            warn "transfer: GRANTED for principal '$principal' key $fp"
+            warn "transfer: the live sshd must run with ExposeAuthInfo=yes (restart nexus-remote-ssh once after this upgrade); without it every transfer refuses with exit 15"
+            ;;
+        revoke)
+            _remote_valid_principal "$principal" || die "transfer revoke: --principal must be [A-Za-z0-9_-]"
+            _transfer_drop "$principal" "$fp" "ng remote transfer revoke"
+            ;;
+        list)
+            local g; g=$(_remote_transfer_grants_file)
+            [[ -f "$g" ]] || { warn "transfer: no grants (file/repo transfer is off for every key)"; return 0; }
+            local p f ts state
+            while read -r p f ts _; do
+                [[ -n "$p" && "$p" != \#* ]] || continue
+                state="enrolled"
+                grep -qxF -- "$f" <<<"$(_transfer_enrolled_fps "$p")" || state="KEY-NOT-ENROLLED (grant inert)"
+                printf '%s\t%s\t%s\t%s\n' "$p" "$f" "${ts:--}" "$state"
+            done < "$g"
+            ;;
+        *) die "transfer: usage: transfer grant|revoke|list [--principal P] [--fingerprint SHA256:…]" ;;
+    esac
 }
 
 # ── list ──────────────────────────────────────────────────────────────
@@ -700,8 +826,9 @@ case "$sub" in
     list)             cmd_list "$@" ;;
     carrier-authline) cmd_carrier_authline "$@" ;;
     guard)            cmd_guard "$@" ;;
+    transfer)         cmd_transfer "$@" ;;
     ""|-h|--help)
         sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
         [[ -z "$sub" ]] && exit 1 || exit 0 ;;
-    *) die "unknown subcommand: $sub (gen-host-key|host-fingerprint|issue-token|enroll|enroll-invite|prune-enroll|gc-tokens|revoke|list|carrier-authline|guard)" ;;
+    *) die "unknown subcommand: $sub (gen-host-key|host-fingerprint|issue-token|enroll|enroll-invite|prune-enroll|gc-tokens|revoke|list|carrier-authline|guard|transfer)" ;;
 esac

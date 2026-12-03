@@ -3,10 +3,11 @@
 #
 # Contract: skills/nexus.agent-delivery/SKILL.md §2.
 #
-# This adapter makes no assumption about what software runs in the pane. It
-# reaches anything with a tmux pane, which is why it is the last element of
-# every chain and why a chain always has a last resort. A harness that
-# declares nothing at all still gets addressed through here.
+# This adapter makes no assumption about WHICH agent runs in the pane, which is
+# why it is the last element of every chain and why a chain always has a last
+# resort. A harness that declares nothing at all still gets addressed through
+# here. It does require AN agent: paste-followup.sh refuses a pane that runs
+# none (rc 5, nothing pasted; your-org/nexus-code#2016) unless --force-raw.
 #
 # It does NOT read ~/.claude and must not learn to: that is the claude-code
 # adapter's business (SKILL §6). The one thing it consults is the nexus's own

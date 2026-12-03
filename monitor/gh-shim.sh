@@ -222,6 +222,35 @@ gh() {
     #      none of its variables leak into the dispatch below.
     ( _ghs_alc_scan "$@" )
 
+    # (0b) your-org/nexus-code#1893 S4 — a raw `gh pr merge` is UNGUARDED.
+    #      `ng pr merge` checks the CI runs at the head before its PUT (#1889)
+    #      and can pin the head; this command does neither, and it is the
+    #      escape hatch BOT_SETUP.md and skills/nexus.bot name. WARNING ONLY:
+    #      stderr, never the exit code, never the argv, and first, so the
+    #      explicit-GH_TOKEN form every write is told to use is covered.
+    #      GROUP/SUB are found as step (3) finds them, so a leading `-R X` is
+    #      skipped. Runs in a subshell, like (0a), so nothing leaks.
+    #      A flag VALUE after the group is skipped too (#1899 F8): in
+    #      `gh pr -R o/r merge` the loop used to read `o/r` as the subcommand
+    #      and stay silent. `-R`/`--repo` is the value-taking flag accepted
+    #      there; `--repo=o/r` is one word and already skipped by `-*`.
+    if ( _ghs_m_grp=0 _ghs_m_skip=0
+         for _ghs_m_a in "$@"; do
+             if [ "$_ghs_m_grp" = 0 ]; then
+                 [ "x$_ghs_m_a" = "xpr" ] && _ghs_m_grp=1
+             else
+                 if [ "$_ghs_m_skip" = 1 ]; then _ghs_m_skip=0; continue; fi
+                 case "$_ghs_m_a" in -R|--repo) _ghs_m_skip=1; continue ;; -*) continue ;; esac
+                 [ "x$_ghs_m_a" = "xmerge" ] && exit 0
+                 exit 1
+             fi
+         done
+         exit 1 ); then
+        printf 'gh-shim: WARNING — `gh pr merge` is UNGUARDED: it checks no CI run at the head and pins no head sha (your-org/nexus-code#1893).\n' >&2
+        printf 'gh-shim:   Use `monitor/ng pr merge <n>`, which merges only if `ng ci-attempts <n>` exits 0 (a repo with no CI needs --no-verify-ci "<reason>").\n' >&2
+        printf 'gh-shim:   Merging raw anyway: run `monitor/ng ci-attempts <n>` first and merge only on exit 0, never on `gh pr checks` (#1885).\n' >&2
+    fi
+
     # (0) Watcher safety, defence-in-depth. The watcher runs bash and DOES
     #     pick up the PATH-front wrapper, but it spawns WATCHER_WINDOW=headless,
     #     so this branch passes its deterministic, self-tokened calls through

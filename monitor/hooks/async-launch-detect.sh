@@ -98,6 +98,7 @@ launcher="${launcher:0:120}"
 [[ "$tool_name" == "Bash" || "$tool_name" == "Monitor" ]] || exit 0
 
 command_str=$(printf '%s' "$payload" | jq -r '.tool_input.command // empty' 2>/dev/null) || command_str=""
+tool_use_id=$(printf '%s' "$payload" | jq -r '.tool_use_id // empty' 2>/dev/null) || tool_use_id=""
 [[ -n "$command_str" ]] || exit 0
 
 # Cap stdout at 16 KiB. The launcher's "Submitted batch job N"
@@ -341,8 +342,15 @@ _mask_heredoc_bodies() {
             if (( d_dash[hp] )); then
                 while [[ "$t" == "	"* ]]; do t="${t#	}"; done
             fi
+            # THE TERMINATOR IS KEPT VERBATIM (your-org/nexus-code#1934). The
+            # quote mask below re-parses this view and finds each body's end
+            # by this line. Blanked, it never found one, read the rest of the
+            # command as body, exited "unterminated" and discarded the WHOLE
+            # quote mask — so after any heredoc, `echo "ok; sbatch x"` put
+            # sbatch in command position. The quote mask blanks terminators
+            # itself; a terminator is never a command.
             if [[ "$t" == "${d_delim[hp]}" ]]; then
-                if (( d_hold[hp] )); then hold_m+=$'\n'; hold_o+=$'\n'; pend=1; else out+=$'\n'; fi
+                if (( d_hold[hp] )); then hold_m+="$line"$'\n'; hold_o+="$line"$'\n'; pend=1; else out+="$line"$'\n'; fi
                 hp=$(( hp + 1 ))
                 continue
             fi
@@ -453,6 +461,15 @@ _mask_heredoc_bodies() {
             [[ "$delim" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
             cmdword="${seg#"${seg%%[![:space:]]*}"}"
             cmdword="${cmdword%%[[:space:]]*}"
+            # The membership test reads the BASENAME: `/venv/bin/python - <<'EOF'`
+            # is the same data consumer as `python - <<'EOF'`, and this
+            # workspace pins interpreters by absolute path. Comparing the raw
+            # word left every pinned-venv heredoc unmasked, so a python body
+            # that merely held the text `sbatch` armed a `syn-` wait
+            # (2026-11-02, a lane editing its own launcher). A path to a SHELL
+            # (`/bin/bash <<EOF`) still reads `bash`, not a member, so the
+            # default arm (DO NOT MASK) is unchanged for it.
+            cmdword="${cmdword##*/}"
             # The pipe test reads only what follows THIS delimiter (#1868 item 2),
             # and runs only for an opener the mask could otherwise apply to.
             # BOUNDED: a view per opener costs (removals x text length), so past
@@ -485,10 +502,10 @@ _mask_heredoc_bodies() {
             # Default DO NOT MASK, like every other arm here. (`rp` holds the
             # `)` so no tested line carries a lone paren: mutation-gate.sh
             # refuses to mutate a line it reads as unbalanced.)
-            local hold=0 odata=0 rp=')'
+            local hold=0 odata=0 rp=')' _ow=''
             if (( subst )); then
                 [[ "$outer" =~ ^((local|export|declare|readonly|typeset)([[:space:]]+-[A-Za-z]+)*[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=$ ]] && odata=1
-                [[ -n "$outer" && "$_HD_DATA_CMDS" == *" ${outer%%[[:space:]]*} "* ]] && odata=1
+                _ow="${outer%%[[:space:]]*}"; [[ -n "$outer" && "$_HD_DATA_CMDS" == *" ${_ow##*/} "* ]] && odata=1
             fi
             if [[ "$lpipe" != *'|'* ]] && (( segsub == 0 )) && [[ "$_HD_DATA_CMDS" == *" $cmdword "* ]]; then
                 if (( subst )); then
@@ -552,7 +569,16 @@ esac
 #   * any parse doubt — an unterminated quote, `$(`, backtick or heredoc —
 #     discards the whole mask and scans the unmasked view, i.e. today.
 # Heredoc BODIES are copied through untouched: the data-consumer mask above
-# already decided them, and a body is not shell-quoted text.
+# already decided them, and a body is not shell-quoted text. Their TERMINATOR
+# lines are blanked here and must therefore reach here intact: the heredoc
+# mask once blanked them, so this pass never saw a body end, exited
+# "unterminated" on EVERY command with a heredoc, and the quote mask was
+# silently off for whatever followed one (your-org/nexus-code#1934).
+# An unquoted backslash before `; & | ( ) {` is blanked too: an escaped
+# separator is an argument character, not a command position (#1934). A
+# backslash-NEWLINE is left alone: it is a continuation, and joining lines
+# would hide a launch behind a `VAR=1 \` prefix line (the per-line scan of a
+# continued `echo ok \` / `sbatch x` is a declared false positive instead).
 #
 # RESIDUAL FALSE NEGATIVE, declared: a non-runner command that executes a
 # quoted argument as shell (`nix-shell --run '…'`, `git rebase --exec '…'`,
@@ -583,8 +609,13 @@ END {
             rest = substr(src, i); j = index(rest, "\n")
             if (j == 0) { line = rest; adv = length(rest) } else { line = substr(rest, 1, j - 1); adv = j }
             t = line; if (hdash[hq]) sub(/^\t+/, "", t)
+            if (t == hdel[hq]) {
+                # A terminator is never a command (#1934): blank it, length kept.
+                gsub(/./, "_", line); printf "%s%s", line, (j == 0) ? "" : "\n"; i += adv
+                hq++; if (hq > hn) { inbody = 0; hn = 0; hq = 1 }
+                prevc = "\n"; continue
+            }
             printf "%s", substr(src, i, adv); i += adv
-            if (t == hdel[hq]) { hq++; if (hq > hn) { inbody = 0; hn = 0; hq = 1 } }
             prevc = "\n"; continue
         }
         c = substr(src, i, 1); c2 = substr(src, i + 1, 1); top = ctx[sp]
@@ -601,7 +632,11 @@ END {
             printf "%s", raw[sp] ? c : "_"; i++; continue
         }
         # Unquoted: top level, inside $( ), inside backticks.
-        if (c == "\\") { printf "%s", c c2; cur = cur c c2; i += 2; prevc = c2; continue }
+        if (c == "\\") {
+            # An ESCAPED separator never separates (#1934): `echo ok \; sbatch x`
+            # passes sbatch to echo. Blanked, so no row reads it as a position.
+            printf "%s%s", c, (!keepesc && c2 ~ /^[;&|(){]$/) ? "_" : c2; cur = cur c c2; i += 2; prevc = c2; continue
+        }
         if (c == SQ) { r = runner(); ctx[++sp] = "S"; raw[sp] = r; printf "%s", c; i++; continue }
         if (c == "$" && c2 == SQ) { r = runner(); ctx[++sp] = "A"; raw[sp] = r; printf "$%s", SQ; i += 2; continue }
         if (c == "\"") { r = runner(); ctx[++sp] = "D"; raw[sp] = r; printf "%s", c; i++; continue }
@@ -643,11 +678,36 @@ END {
     }
     if (sp != 0 || inbody || hn > 0) exit 3
 }'
+# A RE-PARSER TURNS AN ESCAPED SEPARATOR BACK INTO A REAL ONE (ncbundle43-sk F2).
+# `eval echo ok \; sbatch x` rejoins its words into `echo ok ; sbatch x`; `find …
+# -exec sbatch {} \;`, `ssh h … \; sbatch` and `xargs`/`parallel`/`watch`/`su`
+# hand their words to another parser. Blanking `\;` there silenced launches the
+# pre-#1934 code caught. `fd -x`/`-X` (and Debian's `fdfind`) re-parse like
+# `find -exec` (your-org/nexus-code#1946).
+#
+# THE GATE IS THE WHOLE COMMAND, AND THAT IS A DECLARED FALSE POSITIVE
+# (#1946). If such a word appears ANYWHERE in the command, not only where it
+# owns the escaped separator, EVERY escaped separator keeps its position. So
+# `find . -name x | wc -l; echo ok \; sbatch x.sh` fires, although that `\;`
+# is only echo's argument (test-async-launch-detect pins it as a KNOWN FP).
+# Deliberate: finding which words a re-parser owns is a parse this scan does
+# not do, and the error goes toward FIRING, the lesser harm. It is NOT true
+# that "the intended quiet cases stay quiet" whenever such a word is present.
+#
+# Audited 2026-10-24 on the host: none of fd, fdfind, pdsh, pssh, rush, entr,
+# dsh, clush is installed. Wrappers that exec argv directly (nice, timeout,
+# env, stdbuf, setsid, nohup, srun) do not re-parse an escaped separator and
+# do not belong here.
+_q_keepesc=0
+[[ "$command_str" =~ (^|[^[:alnum:]_.-])(eval|ssh|rsh|find|fd|fdfind|xargs|parallel|watch|su)([^[:alnum:]_.-]|$) ]] && _q_keepesc=1
 case "$command_scan" in
     *sbatch*|*srun*|*nohup*)
+        # `<<` too (#1934): the heredoc mask keeps TERMINATOR lines verbatim for
+        # this pass, which blanks them; skipping it on a command with no quote
+        # character left `cat <<sbatch … sbatch` with a bare `sbatch` line.
         case "$command_scan" in
-            *[\'\"#]*)
-                _q_scan=$(printf '%s' "$command_scan" | awk -v runners="$_Q_RUNNERS" "$_mask_quotes_awk" 2>/dev/null) \
+            *[\'\"#\\]*|*'<<'*)
+                _q_scan=$(printf '%s' "$command_scan" | awk -v runners="$_Q_RUNNERS" -v keepesc="$_q_keepesc" "$_mask_quotes_awk" 2>/dev/null) \
                     && [[ -n "$_q_scan" ]] && command_scan="$_q_scan" ;;
         esac ;;
 esac
@@ -1412,20 +1472,23 @@ while IFS='|' read -r kind cmd_re id_re desc; do
             done <<< "$_id_src"
         fi
         if (( ${#matched_ids[@]} == 0 )); then
-            # No id in stdout — a `nohup … &`, or a launcher whose success line
-            # this row cannot parse. Synthesize a stable id from the command so
-            # `declare-no-wait.sh <kind> <id>` still has something to key on.
-            # It is deliberately PREFIXED `syn-`, and that prefix is now load
-            # bearing rather than cosmetic: the wake loop's resolver checks it
-            # FIRST and reports `unresolvable` — "the launcher retained no
-            # handle" — instead of rounding an unlookuppable id to "finished".
-            local_syn=""
-            if command -v sha1sum >/dev/null 2>&1; then
-                local_syn=$(printf '%s' "$command_str" \
-                    | sha1sum 2>/dev/null | cut -c1-12)
-            fi
-            [[ -n "$local_syn" ]] || local_syn="$(date +%s)"
-            matched_ids=("syn-${local_syn}")
+            # No id in stdout. A Slurm launch records NOTHING: a placeholder
+            # wait nothing can resolve is worse than the NOT-ARMED notice below
+            # (your-org/nexus-code#2094). Other kinds (`nohup … &`) still need a
+            # key for `declare-no-wait.sh <kind> <id>`: unique PER LAUNCH (the
+            # tool_use_id, else time and pid), prefixed `syn-` — the wake
+            # loop's resolver reports a `syn-` id `unresolvable`.
+            case "$kind" in
+                slurm|slurm-srun-async) ;;
+                *)
+                    local_syn=""
+                    if command -v sha1sum >/dev/null 2>&1; then
+                        local_syn=$(printf '%s\n%s' "${tool_use_id:-$(date +%s%N).$$}" "$command_str" \
+                            | sha1sum 2>/dev/null | cut -c1-12)
+                    fi
+                    [[ -n "$local_syn" ]] || local_syn="$(date +%s%N)$$"
+                    matched_ids=("syn-${local_syn}") ;;
+            esac
         fi
         break
     fi
@@ -1434,48 +1497,95 @@ done < "$pattern_file"
 # No match → no work. Fast path for the common case of a
 # non-launching Bash call (cd, ls, grep, …).
 [[ -n "$matched_kind" ]] || exit 0
-(( ${#matched_ids[@]} > 0 )) || exit 0
-
-# Read existing heartbeat once, then check dismissed_waits BEFORE
-# mutating. Saves a write when (kind, id) was already dismissed.
-existing=$(read_existing)
-
-if [[ "$existing" == '{}' ]]; then
-    now=$(date +%s)
-    existing=$(jq -nc \
-        --arg window "$window" \
-        --argjson now "$now" \
-        '{window: $window, last_activity: $now, external_waits: [], dismissed_waits: []}')
+# A Slurm launch with no readable id skips the heartbeat and goes to the
+# NOT-ARMED notice (your-org/nexus-code#2094).
+_no_id=0
+if (( ${#matched_ids[@]} == 0 )); then
+    case "$matched_kind" in
+        slurm|slurm-srun-async) _no_id=1 ;;
+        *) exit 0 ;;
+    esac
 fi
 
+# Read, check dismissed_waits and merge INSIDE the one locked
+# read-modify-rename every writer of this file shares
+# (your-org/nexus-code#1935). Unlocked, two overlapping fires both read the
+# same old file and the later rename dropped the earlier one's rows: six
+# concurrent fires kept all six in 0/10 trials, and the `worker-heartbeat.sh
+# busy` tick that runs beside this hook on EVERY Bash call lost a launch in
+# 3/10. `updated` is left set for the auto-arm block below.
 # Idempotent insert, one entry PER ID: drop any prior row with the same
 # (kind, id), then append. Workers often re-submit the same job during a
 # retry; we want the latest desc and a single entry, not a stack of
 # duplicates. A (kind, id) already in `dismissed_waits` is skipped — the
 # worker declared it fire-and-forget — and skipping is PER ID, so dismissing
 # one job of a grid does not dismiss the other fourteen.
-ids_json=$(printf '%s\n' "${matched_ids[@]}" | jq -Rc '[., inputs]' 2>/dev/null) \
-    || ids_json=$(printf '%s\n' "${matched_ids[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))') \
-    || exit 0
-[[ -n "$ids_json" ]] || exit 0
+_hb_warn=""; updated=""
+if (( _no_id == 0 )); then
+    ids_json=$(printf '%s\n' "${matched_ids[@]}" | jq -Rc '[., inputs]' 2>/dev/null) \
+        || ids_json=$(printf '%s\n' "${matched_ids[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))') \
+        || exit 0
+    [[ -n "$ids_json" ]] || exit 0
 
-updated=$(printf '%s' "$existing" | jq -c \
-    --arg k "$matched_kind" \
-    --arg d "$matched_desc" \
-    --arg l "$launcher" \
-    --argjson ids "$ids_json" \
-    '. as $hb
-     | ($ids | map(select(. as $i | ($hb.dismissed_waits // [])
-                                    | map(select(.kind == $k and .id == $i)) | length == 0)))
-       as $fresh
-     | .external_waits = (
-        ((.external_waits // []) | map(select(.kind != $k or (.id as $x | $fresh | index($x) | not))))
-        + ($fresh | map({kind: $k, id: ., desc: $d} + (if $l == "" then {} else {launcher: $l} end)))
-    )') || exit 0
+    _ald_merge() {
+        existing=$(read_existing)
+        if [[ "$existing" == '{}' ]]; then
+            now=$(date +%s)
+            existing=$(jq -nc \
+                --arg window "$window" \
+                --argjson now "$now" \
+                '{window: $window, last_activity: $now, external_waits: [], dismissed_waits: []}')
+        fi
+        updated=$(printf '%s' "$existing" | jq -c \
+        --arg k "$matched_kind" \
+        --arg d "$matched_desc" \
+        --arg l "$launcher" \
+        --argjson ids "$ids_json" \
+        '. as $hb
+         | ($ids | map(select(. as $i | ($hb.dismissed_waits // [])
+                                        | map(select(.kind == $k and .id == $i)) | length == 0)))
+           as $fresh
+         | .external_waits = (
+            ((.external_waits // []) | map(select(.kind != $k or (.id as $x | $fresh | index($x) | not))))
+            + ($fresh | map({kind: $k, id: ., desc: $d} + (if $l == "" then {} else {launcher: $l} end)))
+        )') || return 1
+        [[ -n "$updated" ]] || return 1
+        # A failed WRITE is 73, not 1: rc 1 means "the merge declined" and ends the
+        # hook; a write failure must still reach the auto-arm (ncbundle43-sk F1).
+        printf '%s\n' "$updated" > "$1" 2>/dev/null || return 73
+    }
 
-tmp="$hb_file.$$.tmp"
-printf '%s\n' "$updated" > "$tmp" 2>/dev/null || { rm -f "$tmp"; exit 0; }
-mv -f "$tmp" "$hb_file" 2>/dev/null || rm -f "$tmp"
+    # shellcheck source=/dev/null
+    . "$(dirname "${BASH_SOURCE[0]}")/../_hb_rmw.sh" 2>/dev/null || {
+        # NEVER SILENT, NEVER A NO-OP (your-org/nexus-code#1935 gate finding): a copy
+        # of this hook without its helper (a fixture, a partial install) used to
+        # write NOTHING at rc 0. Degrade to the pre-lock read-modify-rename instead,
+        # and say so: an unlocked write can race, a skipped one loses every row.
+        echo "async-launch-detect.sh: cannot load monitor/_hb_rmw.sh — writing the heartbeat WITHOUT the lock" >&2
+        hb_rmw() {
+            local _f="$1" _fn="$3" _t; shift 3
+            _t="$_f.$$.tmp"
+            if "$_fn" "$_t" "$@"; then mv -f "$_t" "$_f" 2>/dev/null || { rm -f "$_t"; return 73; }
+            else local _rc=$?; rm -f "$_t" 2>/dev/null; return "$_rc"; fi
+        }
+    }
+    # A FAILED WRITE IS NOT A DECLINED MERGE (ncbundle43-sk F1). Only rc 1 — the
+    # merge itself declined (no fresh id, a jq failure) — ends the hook here, as it
+    # always did. rc 73 (the rename failed) and rc 75 (the lock timed out and the
+    # compare-and-swap could not confirm the row) used to `exit 0` too, which skipped
+    # the Slurm auto-arm and the #1727 notice below: under exactly the slow-filer
+    # stall the lock wait exists for, the launch got no wake at all (measured: 4/6
+    # arms and 0 notices, against 6/6 on the pre-lock code). The watch is the
+    # stronger wake, so it is armed regardless, and the agent is TOLD the heartbeat
+    # row may be missing.
+    hb_rmw "$hb_file" async-launch-detect.sh _ald_merge
+    _hb_rc=$?
+    case "$_hb_rc" in
+        0)  ;;
+        73|75) _hb_warn="the heartbeat write for this launch FAILED or could not be confirmed (monitor/_hb_rmw.sh rc $_hb_rc; see $state_dir/hb-lock-fallback.tsv), so its wait may be missing from the heartbeat: check with monitor/declare-wait.sh --list and re-declare with monitor/declare-wait.sh <kind> <id> if absent." ;;
+        *)  exit 0 ;;
+    esac
+fi
 
 # ---- auto-arm a longjob-watch for every detected Slurm launch (#1535) -------
 # The wake nobody remembers to arm is no wake, so a detected `sbatch` /
@@ -1531,22 +1641,19 @@ _lj_sid=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null) || 
 if (( ${#_rejected_ids[@]} > 0 )); then
     _na+=("refused job id(s) $(printf '%s ' "${_rejected_ids[@]}")— not a Slurm job id (job id 0 does not exist; 'sacct -j 0' answers about OTHER jobs)")
 fi
+if (( _no_id )); then
+    if (( _id_distrust == 1 )); then
+        _na+=("the sbatch ran inside \$(…) or backticks, so its stdout went into the variable and no bare number in this output can be trusted as its job id (end the call with: echo \"\$VAR\" — e.g. jid=\$(sbatch --parsable job.sh); echo \"\$jid\" — and this hook reads the id back)")
+    elif (( _id_distrust == 2 )); then
+        _na+=("this call ran other commands beside sbatch --parsable, so a bare number in its output may not be the job id (e.g. a grep -c count)")
+    elif (( ${#_rejected_ids[@]} == 0 )); then
+        _na+=("no job id could be read from this call's output")
+    fi
+fi
 for _jid in "${matched_ids[@]}"; do
     # Only THIS launch's ids that are still waits: a dismissed one is skipped,
     # silently and on purpose.
     grep -qxF -- "$_jid" <<<"$_fresh_ids" || continue
-    if [[ "$_jid" == syn-* ]]; then
-        if (( _id_distrust == 1 )); then
-            _na+=("the sbatch ran inside \$(…) or backticks, so its stdout went into the variable and no bare number in this output can be trusted as its job id (end the call with: echo \"\$VAR\" — e.g. jid=\$(sbatch --parsable job.sh); echo \"\$jid\" — and this hook reads the id back)")
-        elif (( _id_distrust == 2 )); then
-            _na+=("this call ran other commands beside sbatch --parsable, so a bare number in its output may not be the job id (e.g. a grep -c count)")
-        elif (( ${#_rejected_ids[@]} > 0 )); then
-            :   # the refused id(s) above are the reason; saying "none read" too would contradict it
-        else
-            _na+=("no job id could be read from this call's output")
-        fi
-        continue
-    fi
     if ! _slurm_id_ok "$_jid"; then
         _na+=("'$_jid' is not a Slurm job id (or the job-id predicate could not be loaded)")
         continue
@@ -1575,9 +1682,14 @@ done
 for _gi in "${!_grp_why[@]}"; do
     _na+=("job(s) ${_grp_ids[_gi]% }: ${_grp_why[_gi]}")
 done
+_msg=""
 if (( ${#_na[@]} > 0 )); then
     _msg="longjob NOT ARMED for this Slurm submission (your-org/nexus-code#1727) — no watch will wake you when it ends: $(printf '%s; ' "${_na[@]}")"
     _msg+="for each job, run: ng longjob add slurm:<id> (the REAL id — sbatch's output or squeue --me), and check it says ARMED; if add itself says NOT ARMED, use the fallback it prints."
+fi
+# The heartbeat failure is reported whether or not the watch armed (F1 above).
+[[ -n "$_hb_warn" ]] && _msg="${_msg:+$_msg }async-launch-detect: $_hb_warn"
+if [[ -n "$_msg" ]]; then
     jq -nc --arg m "${_msg:0:4000}" \
         '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}' \
         2>/dev/null || true

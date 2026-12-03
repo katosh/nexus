@@ -31,6 +31,14 @@
 # too defines functions only, so the side-effect-free contract above holds.
 # shellcheck source=_fm_lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_fm_lib.sh"
+# Bounded retry through a short read-only blip (#1905). A partial copy without
+# the helper writes once, exactly as before it existed.
+if ! declare -F nexus_ro_retry >/dev/null 2>&1 \
+   && [[ -r "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ro_retry.sh" ]]; then
+    . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ro_retry.sh"
+fi
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
 
 # Sanitize an identifier (window name / origin / slug / principal) into a
 # filename-safe token. Mirrors skeptic-channel.sh:_safe and the rule
@@ -174,19 +182,29 @@ _chan_body_capture() {
 # Usage: _chan_publish_atomic <dest> <die-fn> <builder-fn> [builder-args...]
 #   builder-fn is invoked as: builder-fn <tmp-path> [builder-args...]
 #   and must write the full intended file content to <tmp-path>.
+# The temp + build + rename runs as ONE unit through the bounded retry helper
+# (your-org/nexus-code#1905): a short read-only blip of the inbox is waited
+# out, never half-published (a failed create renames nothing). The unit's rc
+# names the step that failed, so the refusal text is unchanged.
+_chan_publish_once() {   # <dest> <builder> [builder-args...] -> 0 | 3 mktemp | 4 build | 5 rename
+    local dest="$1" builder="$2"; shift 2
+    local dir; dir=$(dirname -- "$dest")
+    local tmp; tmp=$(mktemp "$dir/.chan.XXXXXX") || return 3
+    if ! "$builder" "$tmp" "$@"; then rm -f "$tmp" 2>/dev/null || true; return 4; fi
+    if ! mv -f "$tmp" "$dest"; then rm -f "$tmp" 2>/dev/null || true; return 5; fi
+    return 0
+}
 _chan_publish_atomic() {
     local dest="$1" _die="$2" builder="$3"; shift 3
     local dir; dir=$(dirname -- "$dest")
-    local tmp; tmp=$(mktemp "$dir/.chan.XXXXXX") || { "$_die" "mktemp failed in $dir"; return 1; }
-    if ! "$builder" "$tmp" "$@"; then
-        rm -f "$tmp" 2>/dev/null || true
-        "$_die" "failed to build $dest"; return 1
-    fi
-    if ! mv -f "$tmp" "$dest"; then
-        rm -f "$tmp" 2>/dev/null || true
-        "$_die" "publish rename failed: $dest"; return 1
-    fi
-    return 0
+    local rc=0
+    nexus_ro_retry --label chan-publish "$dir" _chan_publish_once "$dest" "$builder" "$@" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) "$_die" "mktemp failed in $dir"; return 1 ;;
+        4) "$_die" "failed to build $dest"; return 1 ;;
+        *) "$_die" "publish rename failed: $dest"; return 1 ;;
+    esac
 }
 
 # Atomic claim: rename `src` → `dst`, the single-winner lock primitive.

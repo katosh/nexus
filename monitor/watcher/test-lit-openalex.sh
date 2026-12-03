@@ -19,9 +19,12 @@
 # OpenAlex for DOI/work-id lookups when no S2 key is configured, including
 # the dedup-refuse path and the abstract_inverted_index reconstruction.
 #
-# What is NOT tested here: the S2/ASTA code paths themselves (unchanged by
-# this PR, and pre-existing behavior with no prior test file to extend) —
-# ASTA is mocked only as the "another backend" in the degradation test.
+# Also tested: `add` with an S2 key configured — the bounded retry on an S2
+# HTTP 429, the fall back to OpenAlex when the S2 lookup of a DOI fails, and
+# the cross-process pacing of S2 request starts.
+#
+# What is NOT tested here: S2/ASTA search (ASTA is mocked only as the "another
+# backend" in the degradation test).
 
 set -uo pipefail
 
@@ -120,6 +123,10 @@ cat > "$WORK/asta_sse_multi.txt" <<'EOF'
 data: {"result":{"content":[{"type":"text","text":"{\"paperId\":\"astaB\",\"title\":\"Laplace Approximation Shared Paper\",\"year\":2015,\"venue\":\"Journal B\",\"externalIds\":{\"DOI\":\"10.1214/14-BA872\"},\"citationCount\":20,\"url\":\"https://example.org/b\",\"authors\":[{\"name\":\"B Author\"}]}"},{"type":"text","text":"{\"paperId\":\"astaD\",\"title\":\"Delta Other Paper\",\"year\":2018,\"venue\":\"Journal D\",\"externalIds\":{\"DOI\":\"10.5555/other-paper\"},\"citationCount\":5,\"url\":\"https://example.org/d\",\"authors\":[{\"name\":\"D Author\"}]}"}]}}
 EOF
 
+cat > "$WORK/s2_paper.json" <<'EOF'
+{"paperId":"s2paper1","title":"Differential abundance testing on single-cell data using k-nearest neighbor graphs","year":2021,"venue":"Nature Biotechnology","authors":[{"name":"Emma Dann"}],"externalIds":{"DOI":"10.1038/s41587-021-01033-z"},"abstract":"Hello world"}
+EOF
+
 cat > "$STUB_DIR/curl" <<CURLSTUB
 #!/usr/bin/env bash
 WORK="$WORK"
@@ -149,6 +156,17 @@ case "\$url" in
             cat "\$WORK/oa_search_multi.json"
         else
             cat "\$WORK/oa_search.json"
+        fi
+        ;;
+    */api.semanticscholar.org/*)
+        # MOCK_S2: ok (default) | 429 (always) | 429-once (first call only).
+        # Every call is counted, so a test can assert how many were made.
+        n=\$(( \$(cat "\$WORK/s2_calls" 2>/dev/null || echo 0) + 1 ))
+        echo "\$n" > "\$WORK/s2_calls"
+        if [[ "\${MOCK_S2:-ok}" == "429" || ( "\${MOCK_S2:-ok}" == "429-once" && \$n -eq 1 ) ]]; then
+            printf '{"message":"Too Many Requests"}\n429'
+        else
+            cat "\$WORK/s2_paper.json"; printf '\n200'
         fi
         ;;
     */asta-tools.allen.ai/*)
@@ -181,6 +199,14 @@ cat > "$CFG_ASTA" <<'EOF'
 lit:
   s2_api_key: ""
   asta_api_key: "fake-asta-key"
+  openalex_mailto: "tester@example.org"
+EOF
+
+CFG_S2="$WORK/cfg-s2.yml"
+cat > "$CFG_S2" <<'EOF'
+lit:
+  s2_api_key: "fake-s2-key"
+  asta_api_key: ""
   openalex_mailto: "tester@example.org"
 EOF
 
@@ -365,6 +391,70 @@ run_lit stdout stderr rc "$CFG_ASTA" "$LIBDIR4" search "shared" --source all --l
 unset MOCK_FUSION MOCK_OPENALEX_FAIL
 assert_contains "human output warns the results are incomplete" "$stdout" "INCOMPLETE"
 assert_contains "human output names the failed backend"         "$stdout" "openalex"
+
+# ---- S2 key configured: 429 retry, OpenAlex fallback, pacing ---------------
+DOI="10.1038/s41587-021-01033-z"
+s2_calls() { cat "$WORK/s2_calls" 2>/dev/null || echo 0; }
+lib_exists() { [[ -e "$1/.bipartite/refs.jsonl" ]] && echo yes || echo no; }
+# Pacing and retry waits are off unless a case turns them on.
+export LIT_S2_MIN_INTERVAL_SECS=0 LIT_S2_RETRY_BASE_SECS=0
+
+echo "=== add <DOI> with an S2 key: S2 is used when it answers ==="
+LIBDIR5="$WORK/root5"; mkdir -p "$LIBDIR5"; rm -f "$WORK/s2_calls"
+run_lit stdout stderr rc "$CFG_S2" "$LIBDIR5" add "$DOI"
+assert_eq  "exit 0"                                   "$rc" "0"
+assert_jq  "record came from S2"                      "$stdout" '.ref.source.type' "s2"
+assert_eq  "exactly one S2 request"                   "$(s2_calls)" "1"
+assert_not_contains "no fallback note when S2 answers" "$stderr" "falling back to OpenAlex"
+
+echo "=== add <DOI>: one 429 is retried and S2 still serves the record ==="
+LIBDIR6="$WORK/root6"; mkdir -p "$LIBDIR6"; rm -f "$WORK/s2_calls"
+export MOCK_S2=429-once
+run_lit stdout stderr rc "$CFG_S2" "$LIBDIR6" add "$DOI"
+assert_eq  "exit 0"                                   "$rc" "0"
+assert_jq  "record came from S2 after the retry"      "$stdout" '.ref.source.type' "s2"
+assert_eq  "two S2 requests (first 429, then served)" "$(s2_calls)" "2"
+assert_contains "stderr names the retry"              "$stderr" "rate limited (HTTP 429), retry 1 of 2"
+
+echo "=== add <DOI>: a persistent 429 is retried a BOUNDED number of times, then OpenAlex serves ==="
+LIBDIR7="$WORK/root7"; mkdir -p "$LIBDIR7"; rm -f "$WORK/s2_calls"
+export MOCK_S2=429
+run_lit stdout stderr rc "$CFG_S2" "$LIBDIR7" add "$DOI"
+assert_eq  "exit 0 — OpenAlex served the DOI"         "$rc" "0"
+assert_jq  "record came from OpenAlex"                "$stdout" '.ref.source.type' "openalex"
+assert_eq  "three S2 requests (1 + 2 retries), no more" "$(s2_calls)" "3"
+assert_contains "stderr reports S2's own message"     "$stderr" "S2: Too Many Requests"
+assert_contains "stderr names the fallback"           "$stderr" "falling back to OpenAlex for DOI $DOI"
+assert_eq  "library has exactly one record"           "$(wc -l < "$LIBDIR7/.bipartite/refs.jsonl" | tr -d ' ')" "1"
+
+echo "=== add <DOI>: S2 and OpenAlex both failing is an error, nothing is written ==="
+LIBDIR8="$WORK/root8"; mkdir -p "$LIBDIR8"
+export MOCK_OPENALEX_FAIL=1
+run_lit stdout stderr rc "$CFG_S2" "$LIBDIR8" add "$DOI"
+unset MOCK_OPENALEX_FAIL
+assert_eq  "exit 1"                                   "$rc" "1"
+assert_eq  "no library file was created"              "$(lib_exists "$LIBDIR8")" "no"
+
+echo "=== add <S2-id>: a failing S2 does NOT fall back, OpenAlex cannot resolve the id ==="
+run_lit stdout stderr rc "$CFG_S2" "$LIBDIR8" add 649def34f8be52c8b66281af98ae884c09aef38
+unset MOCK_S2
+assert_eq  "exit 1"                                   "$rc" "1"
+assert_not_contains "no fallback is attempted"        "$stderr" "falling back to OpenAlex"
+assert_eq  "still no library file"                    "$(lib_exists "$LIBDIR8")" "no"
+
+echo "=== S2 request starts are paced across processes ==="
+# One-sided, like the probe-delay case: sleeping can only ADD wall clock.
+# Three separate processes at a 1s interval must take at least 2s in total.
+LIBDIR9="$WORK/root9"; mkdir -p "$LIBDIR9"
+export LIT_S2_MIN_INTERVAL_SECS=1
+_t0=$SECONDS
+for _i in 1 2 3; do run_lit stdout stderr rc "$CFG_S2" "$LIBDIR9" add "$DOI"; done
+_paced=$(( SECONDS - _t0 ))
+export LIT_S2_MIN_INTERVAL_SECS=0
+assert_eq  "three paced requests took at least 2s"    "$(( _paced >= 2 ? 1 : 0 ))" "1"
+assert_eq  "the pacing stamp is under the nexus root" "$([[ -s "$LIBDIR9/monitor/.state/lit/s2-pace.stamp" ]] && echo yes || echo no)" "yes"
+# Control: with pacing off, no pacing state is written at all.
+assert_eq  "interval 0 writes no pacing state"        "$([[ -e "$LIBDIR5/monitor/.state/lit" ]] && echo yes || echo no)" "no"
 
 # ---- summary --------------------------------------------------------------
 

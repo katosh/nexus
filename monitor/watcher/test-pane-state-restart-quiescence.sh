@@ -69,7 +69,7 @@ gp_handle "$@"
 # ASSERTION CENSUS (your-org/nexus-code#807): counted BEFORE the census
 # assertion itself. Adopted from the start rather than opted out of in
 # summary-honesty.manifest. An aborted plant never reaches it; th_abort is red.
-EXPECTED_ASSERTIONS=79
+EXPECTED_ASSERTIONS=80  # +1 at #1896: E2e potency
 
 PASS=0
 FAIL=0
@@ -81,6 +81,19 @@ ck()   { if [[ "$2" == "$3" ]]; then pass "$1 ($2)"; else fail "$1 — got '$2' 
 [[ -r "$APPLY"  ]] || { echo "apply script not readable: $APPLY" >&2; exit 1; }
 
 WORK=$(mktemp -d -t nexus-quiesce-XXXXXX)
+# HERMETIC STATE (your-org/nexus-code#1896). The E2 cases drive pane-state.sh
+# with `--name orchestrator`; with NEXUS_STATE_DIR unset it resolved the
+# over-limit stamp under $NEXUS_ROOT, i.e. the LIVE board's, and a guards run
+# during the orchestrator's session limit failed 77/3. So the suite always runs
+# in the ADVERSE condition: NEXUS_ROOT names a root holding a live-shaped
+# orchestrator stamp, and NEXUS_STATE_DIR pins the suite's own empty state dir.
+# E2e below is the potency control: without the pin, that stamp IS read.
+_Q_HOSTILE_ROOT="$WORK/hostile-root"
+mkdir -p "$_Q_HOSTILE_ROOT/monitor/.state/over-limit" "$WORK/state"
+printf '{"ts":%s,"session_id":"00000000-0000-4000-8000-000000000000","error_type":"rate_limit","error_message":"You have hit your session limit · resets 5:30pm (America/Los_Angeles)","reset_at":"5:30pm_America/Los_Angeles","window":"orchestrator","hook_event_name":"StopFailure"}\n' \
+    "$(date +%s)" > "$_Q_HOSTILE_ROOT/monitor/.state/over-limit/orchestrator.json"
+export NEXUS_ROOT="$_Q_HOSTILE_ROOT"
+export NEXUS_STATE_DIR="$WORK/state"
 # Only ever signals process GROUPS this suite created with `setsid` and whose
 # leader pid it recorded at launch. Never a pattern: sibling agents' argv holds
 # these very strings (your-org/nexus-code#1073, #851). Every planted loop also
@@ -447,8 +460,9 @@ echo "=== E2: the REAL emitter x the gate — a login frame on the heartbeat rou
 # unchanged and is asserted the same way: the emitter's OWN line for a login
 # frame is never restart-eligible, and it still carries `auth=login` — the label
 # the veto keys on, now a second line of defence behind the state. E2c is driven
-# against the suite's live L1 tree (`--pane-pid`), because with no pane pid a
-# row-less capture reaches the one door to `absent`, a fixture-mode artefact.
+# against the suite's live L1 tree (`--pane-pid`), because the process fact is
+# what this case is about. (With no pane pid this capture now reads `empty` as
+# well: a fixture whose last row is a dialog hint models a live pane, #1885.)
 _e2_now=$(date +%s)
 _e2_hb="$WORK/e2-hb.json"; printf '{"state":"idle_prompt","last_activity":%s,"last_turn_end":%s}\n' "$_e2_now" "$_e2_now" > "$_e2_hb"
 _e2_hb2="$WORK/e2-hb2.json"; printf '{"state":"idle_prompt","last_activity":%s,"last_turn_end":%s,"scheduled_wakeup_at":%s}\n' "$_e2_now" "$_e2_now" "$(( _e2_now + 600 ))" > "$_e2_hb2"
@@ -488,6 +502,12 @@ if [[ -r "$_e2_login" && -r "$_e2_paste" && -r "$_e2_busyq" ]]; then
            "$(sed -n 's/.*state=\([a-z-]*\).*/\1/p' <<<"$out")" busy
         ck "E2d CONTROL …and a BUSY pane quoting a login literal stays unlabelled" \
            "$(sed -n 's/.*[[:space:]]auth=\([a-z]*\).*/\1/p' <<<"$out")" ""
+        # E2e POTENCY (#1896): the same call with the state-dir pin removed reads
+        # the hostile root's stamp. Without this, a green E2 could mean the plant
+        # was never readable rather than that the pin defends it.
+        out=$(env -u NEXUS_STATE_DIR "$HELPER" --fixture "$_e2_spliced" --window 2 --name orchestrator --active 1 2>&1)
+        ck "E2e POTENCY without the NEXUS_STATE_DIR pin the hostile root's over-limit stamp IS read (#1896)" \
+           "$(sed -n 's/.*state=\([a-z-]*\).*/\1/p' <<<"$out")" over-limit
     else
         fail "E2d the splice did not take, or the capture has a REPL row — the control would assert nothing"
         fail "E2d (second assertion withheld for the same reason)"

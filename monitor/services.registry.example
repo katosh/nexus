@@ -160,6 +160,16 @@
 #               NOTE: only the service-health task consumes this; bootstrap-
 #               recover / svc.sh / version-restart ignore it (they read it
 #               into a throwaway var so it can't corrupt their logfile).
+#               `emit-only` does NOT mean "do not start": recovery starts an
+#               emit-only row after a sandbox restart. To keep a service from
+#               being started or restarted by anything automatic, use
+#               `monitor/svc.sh hold <name> --reason "<why>"` (and `release`).
+#
+# ABSOLUTE PATHS (your-org/nexus-code#1938): write <workdir>, <logfile> and the
+# launch script's path absolute ($NEXUS_ROOT/... counts). `monitor/svc.sh lint`
+# lists rows that do not. Supervisors should start their server with a cwd off
+# the project tree and re-enter <workdir> by path every loop: see
+# skills/nexus.services/SKILL.md §4 "Surviving a mount repair".
 #
 # THE COCKPIT'S DETAIL COLUMN — declare your endpoint, do not spell your
 # healthcheck for it (your-org/nexus-code#1144). `monitor/svc.sh` shows a
@@ -199,11 +209,11 @@
 # keeps the tabs. The trailing 5th column is the optional <logfile>; the
 # 6th is the optional <policy> (auto-restart | emit-only).
 #
-# mysite-serve   $NEXUS_ROOT/work/myproject/website   ./serve-supervised.sh   curl -fsS -o /dev/null --max-time 3 http://localhost:8765/   $NEXUS_ROOT/work/myproject/website/serve.log
+# mysite-serve   $NEXUS_ROOT/work/myproject/website   $NEXUS_ROOT/work/myproject/website/serve-supervised.sh   curl -fsS -o /dev/null --max-time 3 http://localhost:8765/   $NEXUS_ROOT/work/myproject/website/serve.log
 #
 # Same service, but pinned emit-only (watcher emits + lets the orchestrator
 # decide instead of auto-restarting — the 6th column):
-# mysite-serve   $NEXUS_ROOT/work/myproject/website   ./serve-supervised.sh   curl -fsS -o /dev/null --max-time 3 http://localhost:8765/   $NEXUS_ROOT/work/myproject/website/serve.log   emit-only
+# mysite-serve   $NEXUS_ROOT/work/myproject/website   $NEXUS_ROOT/work/myproject/website/serve-supervised.sh   curl -fsS -o /dev/null --max-time 3 http://localhost:8765/   $NEXUS_ROOT/work/myproject/website/serve.log   emit-only
 #
 # JupyterLab services (jupyter-*) are NOT hand-written here: run
 # `monitor/jupyter-up.sh <project-dir>` and it appends/maintains the
@@ -238,7 +248,7 @@
 # loop, and the healthcheck asserts the stamp is younger than one interval.
 # Both ask about a thing; `pgrep -f` asks about a STRING, and a string cannot
 # distinguish the thing from a description of the thing.
-# myviewer        $NEXUS_ROOT/work/myviewer   ./run-supervised.sh   curl -fsS -o /dev/null --max-time 3 http://localhost:8766/   $NEXUS_ROOT/work/myviewer/myviewer.log
+# myviewer        $NEXUS_ROOT/work/myviewer   $NEXUS_ROOT/work/myviewer/run-supervised.sh   curl -fsS -o /dev/null --max-time 3 http://localhost:8766/   $NEXUS_ROOT/work/myviewer/myviewer.log
 #
 # The confined remote SSH endpoint (agent-channel RFC Part A) is NOT
 # hand-written either: run `monitor/remote-up.sh` and it appends/maintains

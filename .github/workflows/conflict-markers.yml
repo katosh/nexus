@@ -29,6 +29,10 @@ name: conflict-markers
 # `branches: [main, dev]` filter, collects zero checks, and GitHub renders that
 # state identically to "all checks passed".
 #
+# SUPERSEDED 2026-11-19 (operator, CI budget): it now filters `branches: [main]`
+# like every workflow; a `dev` PR is merged on local evidence instead. Run
+# `bash monitor/test-conflict-marker-lint.sh` locally before a `dev` merge.
+#
 # WHAT THE TWO TRIGGERS EACH COVER — they are not redundant.
 #
 #   pull_request  checks out `refs/pull/N/merge`, i.e. the MERGE PREVIEW. This
@@ -66,9 +70,12 @@ name: conflict-markers
 
 on:
   pull_request:
+    # Base main only: dev merges are tested locally, CI runs when dev is merged
+    # to main (operator 2026-11-19; skills/nexus.self-fix/reference/merge-and-ci-policy.md)
     types: [opened, synchronize, reopened, edited, ready_for_review]
+    branches: [main]
   push:
-    branches: [main, dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -77,7 +84,10 @@ permissions:
 jobs:
   conflict-markers:
     name: no conflict markers in tracked files
-    runs-on: ubuntu-latest
+    # PINNED, not ubuntu-latest (<your-org>/nexus-code#1894): GitHub moved
+    # ubuntu-latest to ubuntu-26.04 on 2026-10-19 (bash 5.3 vs the 5.2 pin,
+    # nine suites red in every band). Move off 24.04 only as a deliberate port.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       # `fetch-depth: 0` is NOT needed: the lint scans the working tree via

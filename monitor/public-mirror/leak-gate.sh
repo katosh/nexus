@@ -4,6 +4,7 @@
 # this script hardcodes NO identifiers, so its own public copy is clean.
 #
 #   leak-gate.sh <mapping.tsv> [<repo-dir>] [--allow-unstaged] [--commit <sha>]
+#   leak-gate.sh <mapping.tsv> [<repo-dir>] --messages <base>..<head>
 #
 # Exit 0 = clean. Exit 1 = leak (offending lines printed). Exit 2 = usage, and
 #          (with --commit) REFUSED: the sha does not resolve to a commit, or
@@ -34,11 +35,24 @@
 # tree differs is REFUSED (exit 5), never scanned separately — a second,
 # independent tree scanner would be a second gate to keep in sync with this
 # one. Without --commit, behaviour is unchanged.
+#
+# --messages <base>..<head> — screen the MESSAGE of every non-merge commit in
+# the range, and nothing else (your-org/nexus-code#1889 item 9). A private commit's message
+# does not ship (the mirror is one squashed commit, screened by --commit), but a
+# message naming live internal identifiers is still a leak waiting for the day a
+# history is published or quoted, and it was measured once with nothing to catch
+# it. This mode skips the tree scan and the identity headers: private commits
+# legitimately carry the operator's identity, which is what --commit exists to
+# screen on the ONE commit that ships. Hits print as `<sha>:message:<n>` with no
+# content, so the report itself cannot republish the token. Exit 0 clean,
+# 1 hit, 2 REFUSED (the range does not resolve, or holds no commit: zero
+# messages screened is not a PASS).
 set -uo pipefail
 export LC_ALL=C
 ALLOW_UNSTAGED=0
 COMMIT_MODE=0
 COMMIT=""
+MESSAGES_RANGE=""
 args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -46,12 +60,15 @@ while [ "$#" -gt 0 ]; do
         --commit)
             [ "$#" -ge 2 ] || { echo "leak-gate: --commit needs a <sha>" >&2; exit 2; }
             COMMIT_MODE=1; COMMIT="$2"; shift ;;
+        --messages)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "leak-gate: --messages needs a <base>..<head> range" >&2; exit 2; }
+            MESSAGES_RANGE="$2"; shift ;;
         *) args+=("$1") ;;
     esac
     shift
 done
 set -- ${args[@]+"${args[@]}"}
-MAP="${1:?usage: leak-gate.sh <mapping.tsv> [repo-dir] [--allow-unstaged] [--commit <sha>]}"
+MAP="${1:?usage: leak-gate.sh <mapping.tsv> [repo-dir] [--allow-unstaged] [--commit <sha>] | --messages <base>..<head>}"
 DIR="${2:-.}"
 cd "$DIR"
 
@@ -90,7 +107,8 @@ fi
 # `--allow-unstaged` is for the legitimate other caller: a test or an operator
 # deliberately scanning a working copy that is not bound for publication. It
 # says so loudly, so the two cases never share a spelling.
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+# (--messages reads commit objects only, so the tree's state is not its subject.)
+if [ -z "$MESSAGES_RANGE" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     # `git diff --quiet` compares the INDEX against the WORKING TREE, which is
     # exactly the disagreement that matters. NOT `--cached`: that compares the
     # index against HEAD, and after a correct `git add -A` of a scrubbed tree
@@ -138,6 +156,66 @@ if [ -n "$_bad_rows" ]; then
     echo "  A scan with an uncompilable pattern returns no hits at all, so a PASS would be vacuous." >&2
     echo "  Fix the row(s) in $MAP; nothing was screened." >&2
     exit 7
+fi
+
+# ---- --messages: EVERY COMMIT MESSAGE IN A RANGE, AND NOTHING ELSE ----------
+#
+# Same deny/keep semantics as the --commit message screen below, line by line.
+# Fail closed twice: a range git cannot resolve, and a range that resolves to
+# ZERO commits, both REFUSE (exit 2) — "no message had a hit" over no messages
+# is the vacuous PASS this file refuses everywhere else. Each object is read
+# into a variable first, so a producer that failed cannot feed an empty stream.
+if [ -n "$MESSAGES_RANGE" ]; then
+    if [ "$COMMIT_MODE" -eq 1 ]; then
+        echo "leak-gate: --messages and --commit are separate screens; run them separately." >&2
+        exit 2
+    fi
+    # --no-merges: a MERGE commit's message is GENERATED from a ref name
+    # ("Merge pull request #N from <owner>/<operator>/<branch>"), so it carries
+    # the operator's branch prefix by construction, and screening it was
+    # measured red on every PR merge. What a person WROTE is in the non-merge
+    # commits, and the PR title a merge reuses is screened by the workflow.
+    if ! _shas=$(git rev-list --no-merges "$MESSAGES_RANGE" -- 2>/dev/null); then
+        echo "LEAK GATE: REFUSED — --messages range '$MESSAGES_RANGE' does not resolve in $DIR." >&2
+        echo "  Nothing was screened; this is not a PASS." >&2
+        exit 2
+    fi
+    if [ -z "$_shas" ]; then
+        echo "LEAK GATE: REFUSED — --messages range '$MESSAGES_RANGE' holds no non-merge commit; nothing was screened." >&2
+        exit 2
+    fi
+    msg_hits=""; _ncommits=0
+    while IFS= read -r _sha; do
+        [ -n "$_sha" ] || continue
+        if ! _msg=$(git log -1 --format=%B "$_sha" 2>/dev/null); then
+            echo "LEAK GATE: REFUSED — cannot read the message of ${_sha}." >&2
+            exit 2
+        fi
+        _ncommits=$((_ncommits+1))
+        # ONE deny pass per message, line-numbered; keep is applied per HIT line
+        # only, so a clean message costs one grep. rc 1 is "no hit"; rc 2 is a
+        # scan that errored, and an errored scan is never a clean one (#1760).
+        _dhits=$(grep -niE -e "$DENY" <<<"$_msg"); _drc=$?
+        if [ "$_drc" -ge 2 ]; then
+            echo "LEAK GATE: REFUSED — the deny scan errored (rc $_drc) on ${_sha}; nothing can be vouched for." >&2
+            exit 7
+        fi
+        while IFS= read -r _h; do
+            [ -n "$_h" ] || continue
+            _n=${_h%%:*}; _l=${_h#*:}
+            if [ -n "$KEEP" ] && grep -qE -e "$KEEP" <<<"$_l"; then continue; fi
+            msg_hits="${msg_hits}${_sha}:message:${_n}
+"
+        done <<<"$_dhits"
+    done <<<"$_shas"
+    msg_hits=$(printf '%s' "$msg_hits" | sed '/^$/d')
+    if [ -n "$msg_hits" ]; then
+        echo "LEAK GATE: FAIL — denied token in a commit MESSAGE in $MESSAGES_RANGE (line numbers only; the text is not repeated here)"
+        printf '%s\n' "$msg_hits"
+        exit 1
+    fi
+    echo "LEAK GATE: PASS — ${_ncommits} commit message(s) in $MESSAGES_RANGE screened, no denied token"
+    exit 0
 fi
 
 # ---- --commit: THE COMMIT'S METADATA, AND ITS TREE BY BINDING ---------------

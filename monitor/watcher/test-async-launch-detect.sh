@@ -41,6 +41,11 @@ export MONITOR_LONGJOB_AUTO_WATCH=false
 [[ -f "$PATTERNS_DEFAULT" ]] || { echo "missing default patterns: $PATTERNS_DEFAULT" >&2; exit 1; }
 
 hb_file="$WORK/.state/heartbeat/testw.json"
+# The hook's stdout of the last fire. A Slurm launch whose id cannot be read
+# records NO wait and prints the NOT-ARMED notice instead (#2094), so a match is
+# visible as a wait OR as that notice; auto-watch is on only to print it and
+# NEXUS_ROOT is empty so no real longjob-watch runs.
+LAST_OUT="$WORK/last.out"
 
 reset_hb() { rm -f "$hb_file"; rm -rf "$WORK/.state/heartbeat"; }
 
@@ -60,7 +65,24 @@ fire_hook_as() {
           NEXUS_STATE_DIR="$WORK/.state" \
           NEXUS_WORKER_WINDOW=testw \
           NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" \
-          bash "$HOOK"
+          MONITOR_LONGJOB_AUTO_WATCH=true NEXUS_ROOT= \
+          bash "$HOOK" > "$LAST_OUT"
+    local _r=$?; cat "$LAST_OUT"; return $_r
+}
+
+# Same, with the payload's tool_use_id set — the per-call key a `syn-` id is
+# derived from (your-org/nexus-code#1922 F1).
+fire_hook_tuid() {   # <tool_use_id> <cmd> <stdout>
+    jq -nc \
+        --arg tuid "$1" --arg cmd "$2" --arg out "$3" \
+        '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_use_id:$tuid,tool_input:{command:$cmd},tool_response:{stdout:$out}}' \
+      | env -u NEXUS_WORKER_WINDOW \
+          NEXUS_STATE_DIR="$WORK/.state" \
+          NEXUS_WORKER_WINDOW=testw \
+          NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" \
+          MONITOR_LONGJOB_AUTO_WATCH=true NEXUS_ROOT= \
+          bash "$HOOK" > "$LAST_OUT"
+    local _r=$?; cat "$LAST_OUT"; return $_r
 }
 
 # Same, but under a wall-clock bound. The pipeline's status is `timeout`'s,
@@ -75,6 +97,9 @@ fire_hook_timed() {   # <seconds> <cmd>
           NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" \
           timeout "$secs" bash "$HOOK"
 }
+
+_notice() { grep -q 'NOT ARMED' "$LAST_OUT" 2>/dev/null; }
+_nowait() { [[ "$(read_waits)" == "[]" ]] && _notice; }   # no wait recorded, NOT-ARMED printed
 
 read_waits() {
     if [[ -f "$hb_file" ]]; then
@@ -172,7 +197,7 @@ fi
 
 # (9) srun --no-block with id in stdout.
 reset_hb
-fire_hook "srun --no-block --partition=campus-new -n 1 ./script.sh" \
+fire_hook "srun --no-block --partition=compute -n 1 ./script.sh" \
           "Submitted job 52527299"
 got=$(read_waits)
 kind=$(jq -r '.[0].kind' <<<"$got")
@@ -186,7 +211,7 @@ fi
 # (10) plain srun (no --no-block) → no match. Hooks should not
 #      add a wait for synchronous srun calls.
 reset_hb
-fire_hook "srun --partition=campus-new -n 1 ./script.sh" \
+fire_hook "srun --partition=compute -n 1 ./script.sh" \
           "Submitted job 52527311"
 got=$(read_waits)
 if [[ "$got" == "[]" ]]; then
@@ -383,7 +408,7 @@ _case() {   # _case <label> <expect: fire|quiet> <command>
     fire_hook "$cmd" "" >/dev/null 2>&1
     local got n
     got=$(read_waits); n=$(jq -r 'length' <<<"$got")
-    if [[ "$expect" == fire && "$n" -ge 1 ]] || [[ "$expect" == quiet && "$n" -eq 0 ]]; then
+    if [[ "$expect" == fire ]] && { [[ "$n" -ge 1 ]] || _notice; } || { [[ "$expect" == quiet && "$n" -eq 0 ]] && ! _notice; }; then
         ok "$label"
     else
         bad "$label" "expected $expect, got $got"
@@ -418,7 +443,7 @@ _gap() {    # _gap <label> <command> — a genuine launch not covered YET
     reset_hb
     fire_hook "$cmd" "" >/dev/null 2>&1
     local n; n=$(jq -r 'length' <<<"$(read_waits)")
-    if (( n == 0 )); then
+    if (( n == 0 )) && ! _notice; then
         _GAPS_OPEN=$(( _GAPS_OPEN + 1 ))
         ok "GAP still open: $label"
     else
@@ -940,6 +965,31 @@ else
 fi
 
 
+# A Slurm launch with no readable id records NOTHING, whatever the call count
+# (#2094): no placeholder wait exists for `--supersedes` to retire by mistake.
+reset_hb
+fire_hook_tuid toolu_A 'jid=$(sbatch --parsable job.sh)' ""
+fire_hook_tuid toolu_B 'jid=$(sbatch --parsable job.sh)' ""
+if _nowait; then
+    ok "#2094 two identical id-less submissions record no wait and print the NOT-ARMED notice"
+else
+    bad "#2094 id-less submissions recorded a wait" "got=$(jq -c 'map(.id)' <<<"$(read_waits)")"
+fi
+fire_hook_tuid toolu_A 'jid=$(sbatch --parsable job.sh)' ""
+if _nowait; then
+    ok "#2094 …and a re-fire for the SAME call adds none"
+else
+    bad "#2094 re-fire recorded a wait" "got=$(read_waits)"
+fi
+reset_hb
+fire_hook 'jid=$(sbatch --parsable job.sh)' ""
+fire_hook 'jid=$(sbatch --parsable job.sh)' ""
+if _nowait; then
+    ok "#2094 …and with NO tool_use_id too"
+else
+    bad "#2094 no-tool_use_id submissions recorded a wait" "got=$(read_waits)"
+fi
+
 echo "=== F2: `sbatch --parsable` prints a BARE id, and used to mint a syn- ==="
 # Skeptic F2 on your-org/nexus-code#1071, CONFIRMED, and this is the mechanism
 # that ACTUALLY produced the observed `slurm:syn-…` tokens — observed live: a
@@ -997,7 +1047,7 @@ fi
 reset_hb
 fire_hook "sbatch --parsable j.sh" "2345678 jobs queued"
 got=$(read_waits)
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$got" >/dev/null; then
+if _nowait; then
     ok "#1629 a line that only BEGINS with digits is not a parsable id (syn- fallback)"
 else
     bad "#1629 digits-then-words line read as an id" "got=$got"
@@ -1019,7 +1069,7 @@ fi
 reset_hb
 fire_hook "sbatch --parsable j.sh" "0" >/dev/null
 got=$(read_waits)
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$got" >/dev/null; then
+if _nowait; then
     ok "#1727 a bare 0 is not a job id (syn- fallback, no slurm:0 wait)"
 else
     bad "#1727 job id 0 accepted" "got=$got"
@@ -1027,7 +1077,7 @@ fi
 reset_hb
 fire_hook 'J=$(sbatch --parsable j.sh); echo $?' "1" >/dev/null
 got=$(read_waits)
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$got" >/dev/null; then
+if _nowait; then
     ok "#1727 inside \$(…) the bare number printed by \`echo \$?\` is not read as the job id"
 else
     bad "#1727 substituted sbatch read a bare number as its id" "got=$got"
@@ -1041,7 +1091,7 @@ fi
 reset_hb
 fire_hook "sbatch job.sh" "2345678"
 got=$(read_waits)
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$got" >/dev/null; then
+if _nowait; then
     ok "a plain sbatch does NOT read bare numeric stdout as a job id"
 else
     bad "plain sbatch must not gain bare-id reading" "got=$got"
@@ -1162,7 +1212,7 @@ _ids_are() {   # <label> <cmd> <stdout> <expected ids as JSON array, or "syn">
     fire_hook "$cmd" "$out" >/dev/null 2>&1
     got=$(jq -c 'map(.id)' <<<"$(read_waits)")
     if [[ "$want" == syn ]]; then
-        if jq -e 'length == 1 and (.[0] | startswith("syn-"))' <<<"$got" >/dev/null; then ok "$label"; else bad "$label" "got=$got"; fi
+        if _nowait; then ok "$label"; else bad "$label" "got=$got"; fi
     elif jq -e --argjson w "$want" '. == $w' <<<"$got" >/dev/null; then
         ok "$label"
     else
@@ -1191,8 +1241,8 @@ reset_hb
 jq -nc --arg cmd 'sbatch --parsable a.sh; grep -c x f' \
     '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:{stdout:"3",stderr:"sbatch: error: Batch job submission failed"}}' \
   | env -u NEXUS_WORKER_WINDOW NEXUS_STATE_DIR="$WORK/.state" NEXUS_WORKER_WINDOW=testw \
-      NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" bash "$HOOK" >/dev/null 2>&1
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$(read_waits)" >/dev/null; then
+      NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" MONITOR_LONGJOB_AUTO_WATCH=true NEXUS_ROOT= bash "$HOOK" >"$LAST_OUT" 2>&1
+if _nowait; then
     ok "#1832 guard: a FAILED sbatch (error in stderr) does not lend its slot to grep"
 else
     bad "#1832 guard: stderr sbatch error" "got=$(read_waits)"
@@ -1245,8 +1295,8 @@ reset_hb
 jq -nc --arg cmd 'sbatch --parsable a.sh; echo done' \
     '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:{stdout:"1234567\ndone",stderr:"warning: something"}}' \
   | env -u NEXUS_WORKER_WINDOW NEXUS_STATE_DIR="$WORK/.state" NEXUS_WORKER_WINDOW=testw \
-      NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" bash "$HOOK" >/dev/null 2>&1
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$(read_waits)" >/dev/null; then
+      NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" MONITOR_LONGJOB_AUTO_WATCH=true NEXUS_ROOT= bash "$HOOK" >"$LAST_OUT" 2>&1
+if _nowait; then
     ok "#1832 F1 guard (separated stderr, isolated): any stderr refuses the first-line rule"
 else
     bad "#1832 F1 guard: separated stderr" "got=$(read_waits)"
@@ -1257,8 +1307,8 @@ reset_hb
 jq -nc --arg cmd 'sbatch --parsable j.sh; grep -c done log' \
     '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:{stdout:"3",stderr:"error: chaperon is not responding"}}' \
   | env -u NEXUS_WORKER_WINDOW NEXUS_STATE_DIR="$WORK/.state" NEXUS_WORKER_WINDOW=testw \
-      NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" bash "$HOOK" >/dev/null 2>&1
-if jq -e 'length == 1 and (.[0].id | startswith("syn-"))' <<<"$(read_waits)" >/dev/null; then
+      NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" MONITOR_LONGJOB_AUTO_WATCH=true NEXUS_ROOT= bash "$HOOK" >"$LAST_OUT" 2>&1
+if _nowait; then
     ok "#1832 F1 repro: a stub's unrecognised stderr, then grep -c → never slurm:3"
 else
     bad "#1832 F1 repro: stub stderr" "got=$(read_waits)"
@@ -1304,7 +1354,7 @@ _k1854() {   # <label> <want: id | syn | none> <cmd> <stdout>
     local got; got=$(_ids)
     case "$2" in
         none) assert_eq "$1" "$got" "" ;;
-        syn)  if [[ "$got" == syn-* && "$got" != *,* ]]; then ok "$1"; else bad "$1" "got=[$got] want a single syn- wait"; fi ;;
+        syn)  if _nowait; then ok "$1"; else bad "$1" "got=[$got] want no wait and the NOT-ARMED notice"; fi ;;
         *)    assert_eq "$1" "$got" "$2" ;;
     esac
 }
@@ -1638,7 +1688,156 @@ _case "#1868 bound: the 9th data-consumer opener on a line reads the RAW text (\
 _case "#1868 bound control: the same opener FIRST on its line is masked" quiet \
     "$(printf 'cat <<a9 $(x | y) > f9\nsbatch job.sh\na9')"
 
-_EXPECTED_ASSERTIONS=282   # +3: #1873 N1 backslash-continued closing ) line (fire, known FP, control); +14: #1870 ANSI-C walk (5 cases) and $(cat <<EOF value (9 cases; the #1868 gap closed, the $x dataflow gap opened); +16: #1868 heredoc-mask residuals (15 cases, 1 gap); +40: #1864 per-invocation dry runs (+2 gaps), #1863 pipe inside a complete substitution; +4: ncbundle32-sk R2 (compound reassignment); +18: #1859 echoed substitution / option-value skip; +17: #1854 dry runs / file-then-cat attribution; +5: ncbundle27-sk R1 (conditional vouch); +12: ncbundle27-sk F1 (#1832 B invariant); +26: #1832 command position / spoke-first; +3: #1439 launcher identity on the row; +3: #1629 phantom parsable ids; +2: #1727 id 0 / $(…)
+echo "=== #2094: an id-less Slurm launch prints NOT ARMED and records no placeholder ==="
+# Auto-watch is on for these calls only (the suite default is off, see the top),
+# and NEXUS_ROOT is unset so no real longjob-watch runs.
+_fire_na() {   # <cmd> <stdout> → the hook's additionalContext
+    jq -nc --arg cmd "$1" --arg out "$2" \
+        '{hook_event_name:"PostToolUse",tool_name:"Bash",session_id:"s1922",tool_input:{command:$cmd},tool_response:{stdout:$out}}' \
+      | env -u NEXUS_WORKER_WINDOW -u NEXUS_ROOT \
+          NEXUS_STATE_DIR="$WORK/.state" NEXUS_WORKER_WINDOW=testw \
+          NEXUS_ASYNC_PATTERNS="$PATTERNS_DEFAULT" MONITOR_LONGJOB_AUTO_WATCH=true \
+          bash "$HOOK" \
+      | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null
+}
+reset_hb
+_c1922=$(_fire_na 'jid=$(sbatch --parsable job.sh); echo submitted' 'submitted')
+if [[ "$_c1922" == "longjob NOT ARMED"* && "$_c1922" != *"--supersedes"* && "$_c1922" != *"placeholder"* && "$(read_waits)" == "[]" ]]; then
+    ok "#2094 the notice names no placeholder and the heartbeat holds no wait"
+else
+    bad "#2094 notice/placeholder" "ctx='$_c1922' waits=$(read_waits)"
+fi
+# CONTROL: the id IS read back (#1859 echo form): a wait exists and the notice
+# (NEXUS_ROOT unset: nothing can watch it) still prints, so an empty context
+# cannot pass.
+reset_hb
+_c1922b=$(_fire_na 'jid=$(sbatch --parsable job.sh); echo "$jid"' '1234567')
+if [[ "$_c1922b" == "longjob NOT ARMED"* && "$_c1922b" != *"--supersedes"* && "$(read_waits | jq -r '.[0].id')" == 1234567 ]]; then
+    ok "#2094 CONTROL: a read-back id gets a wait and a NOT-ARMED notice (no watcher here)"
+else
+    bad "#2094 control" "ctx='$_c1922b' waits=$(read_waits)"
+fi
+
+echo "=== #1934: the quote mask survives a heredoc; an escaped separator is not a position ==="
+# THE DEFECT. The heredoc mask blanked every body's TERMINATOR line. The quote
+# mask re-parses that view and ends a body only on its terminator, so it never
+# saw one end, exited "unterminated" and was DISCARDED for the whole command:
+# after any heredoc, `echo "ok; sbatch x"` put sbatch in command position. A
+# window that never ran sbatch got `slurm:syn-…` from a status line it wrote.
+# The issue's table, verbatim in shape (synthetic values):
+# Built with printf from double-quoted pieces, not $'…\'…': the subshell-exit
+# scanner (_subshell_exit_scan.py) cannot balance an escaped quote inside $'…'
+# and refuses the whole file. Byte-identical to the $'…' form (checked).
+_hd1934=$(printf '%s\n' "cat > m <<'EOF'" 'no apostrophe here' 'EOF')$'\n'
+_case "#1934 row 1 CONTROL: quoted '; sbatch' with no heredoc is quiet" quiet \
+    'echo "ok; sbatch 1c62; done" >> s.md'
+_case "#1934 row 2: the same line AFTER a heredoc is quiet"          quiet "${_hd1934}echo \"ok; sbatch 1c62; done\" >> s.md"
+_case "#1934 row 3: after a heredoc, no ';' in the quote, quiet"     quiet "${_hd1934}echo \"ok, sbatch 1c62, done\" >> s.md"
+_case "#1934 row 4: heredoc then echo done is quiet"                 quiet "${_hd1934}echo done"
+_case "#1934 row 5 CONTROL: echo \"x\" && sbatch job.sh fires"       fire  'echo "x" && sbatch job.sh'
+_case "#1934 control: a real launch AFTER the same heredoc fires"    fire  "${_hd1934}echo \"x\" && sbatch job.sh"
+# The replay shape: a message file, a status line naming sbatch and a job id
+# in double quotes, then an ordinary script.
+_case "#1934 replay shape: msg heredoc + quoted status line + bash script is quiet" quiet \
+    "$(printf '%s\n' 'd=/data/proj-x/run' "cat > \$d/msg.txt <<'EOF'" 'Status: sbatch 1234567 is queued; will check.' 'EOF' \
+        'echo "- 12:41 polled 12:36:19; sbatch 1c622534; tool f93e2152; next poll 12:50" >> $d/state.md' 'bash send_batch.sh')"
+_case "#1934 replay shape CONTROL: the same, with a REAL sbatch line, fires" fire \
+    "$(printf '%s\n' 'd=/data/proj-x/run' "cat > \$d/msg.txt <<'EOF'" 'Status: queued.' 'EOF' \
+        'echo "- 12:41 polled; sbatch 1c622534" >> $d/state.md' 'sbatch job.sh')"
+
+# BY CONSTRUCTION, not by this case: every heredoc shape x every quoting x a
+# launch as PROSE (quiet) and in COMMAND POSITION (fire). The full product
+# (1071 cells, three launch kinds, eight separators) was measured once, recorded
+# on the issue's evidence; this is the slice that runs every time.
+declare -A _P1934=(
+    [qdelim]=$(printf '%s\n' "cat > m <<'EOF'" 'then; sbatch j.sh' 'EOF')$'\n'
+    [udelim]=$'cat > m <<EOF\nthen; sbatch $x\nEOF\n'
+    [dash]=$'cat > m <<-EOF\n\tthen; sbatch j.sh\n\tEOF\n'
+    [two]=$'cat > a <<"A"; cat > b <<B\nthen; sbatch a.sh\nA\nthen; sbatch b.sh\nB\n'
+    [exec]=$(printf '%s\n' "bash <<'EOF'" 'echo hi' 'EOF')$'\n'
+    [held]=$(printf '%s\n' "x=\$(cat <<'EOF'" 'then; sbatch j.sh' 'EOF' ')')$'\n'
+)
+for _p in qdelim udelim dash two exec held; do
+    _pre="${_P1934[$_p]}"
+    _case "#1934 grid [$_p] \"…; sbatch …\" is quiet"     quiet "${_pre}echo \"ok; sbatch 1c62\" >> s.md"
+    _case "#1934 grid [$_p] '… && sbatch …' is quiet"      quiet "${_pre}echo 'ok && sbatch 1c62' >> s.md"
+    _case "#1934 grid [$_p] \$'…|| srun --no-block' quiet" quiet "${_pre}echo \$'ok || srun --no-block ./j.sh' >> s.md"
+    _case "#1934 grid [$_p] \"…nohup …&<NL>…\" is quiet"   quiet "${_pre}echo \"ok; nohup ./run.sh &"$'\n'"later\" >> s.md"
+    _case "#1934 grid [$_p] \"x\" && sbatch fires"          fire  "${_pre}echo \"x\" && sbatch 1c62"
+    _case "#1934 grid [$_p] 'x'; srun --no-block fires"     fire  "${_pre}echo 'x'; srun --no-block ./j.sh"
+    _case "#1934 grid [$_p] \"…\" then sbatch on a new line fires" fire "${_pre}echo \"ok; sbatch prose\""$'\n'"sbatch 1c62"
+    _case "#1934 grid [$_p] \"\$(sbatch …)\" EXECUTES, fires" fire "${_pre}jid=\"\$(sbatch 1c62)\""
+    _case "#1934 grid [$_p] nohup … & with a quoted arg fires" fire "${_pre}nohup ./run.sh \"a; b\" > log 2>&1 &"
+done
+# Every separator, prose vs position, after one heredoc.
+for _s in ';' '&&' '||' '&' $'\n' '; ('; do
+    _case "#1934 sep [${_s//$'\n'/NL}] inside \"…\" after a heredoc is quiet" quiet "${_hd1934}echo \"ok${_s} sbatch 1c62\" >> s.md"
+    _case "#1934 sep [${_s//$'\n'/NL}] real, after a heredoc, fires"           fire  "${_hd1934}echo \"ok\"${_s} sbatch 1c62"
+done
+# A terminator is never a command: a heredoc whose DELIMITER is the launcher word.
+_case "#1934 a heredoc delimited by the word sbatch is quiet" quiet \
+    "$(printf "cat > m <<'sbatch'\nbody\nsbatch\necho \"a\"")"
+# The same with an UNQUOTED delimiter and no quote character anywhere: the
+# quote-mask pass (which blanks terminators) is gated on `<<` as well.
+_case "#1934 an UNQUOTED sbatch delimiter, no quotes anywhere, is quiet" quiet \
+    "$(printf 'cat > m <<sbatch\nbody\nsbatch\necho done')"
+_case "#1934 CONTROL: the same heredoc, then a real sbatch line, fires" fire \
+    "$(printf 'cat > m <<sbatch\nbody\nsbatch\nsbatch job.sh')"
+_case "#1934 CONTROL: a real sbatch after that heredoc fires" fire \
+    "$(printf "cat > m <<'sbatch'\nbody\nsbatch\necho \"a\"; sbatch j.sh")"
+
+# AN ESCAPED SEPARATOR IS AN ARGUMENT CHARACTER (#1934, found by the grid on
+# the no-heredoc row): `echo ok \; sbatch x` passes sbatch to echo.
+_case "#1934 escaped \; before sbatch is quiet"   quiet 'echo ok \; sbatch 1c62 >> s.md'
+_case "#1934 escaped \\&\\& before sbatch is quiet" quiet 'echo ok \&\& sbatch 1c62 >> s.md'
+_case "#1934 escaped \\( before sbatch is quiet"   quiet 'echo ok \( sbatch 1c62 \) >> s.md'
+_case "#1934 escaped \\& at the end of a nohup line is quiet" quiet 'echo nohup ./run.sh \&'
+_case "#1934 CONTROL: an escape ELSEWHERE does not hide a real ; sbatch" fire 'echo o\k; sbatch 1c62'
+_case "#1934 CONTROL: a real nohup … & beside an escape fires" fire 'nohup ./run.sh o\k > log 2>&1 &'
+# A RE-PARSER turns the escaped separator back into a real one (ncbundle43-sk
+# F2): each of these FIRED before #1934, went QUIET with it, and fires again.
+_case "#1934 sk-F2 eval rejoins \\; into a real separator: fires"      fire 'eval echo ok \; sbatch x.sh'
+_case "#1934 sk-F2 find -exec … \\; -exec sbatch fires"               fire 'find . -exec echo {} \; -exec sbatch {} \;'
+_case "#1934 sk-F2 ssh: the remote shell re-parses \\;, fires"        fire 'ssh h echo \; sbatch x.sh'
+_case "#1934 sk-F2 xargs hands its words on: fires"                    fire 'xargs -a ids echo \; sbatch x.sh'
+# #1946: `fd -x` / `fdfind -x` re-parse like `find -exec` (missed before).
+_case "#1946 fd -x … \\; -x sbatch fires"                               fire 'fd . -x echo {} \; -x sbatch {} \;'
+_case "#1946 fdfind -x … \\; -x sbatch fires"                           fire 'fdfind . -x echo {} \; -x sbatch {} \;'
+# DECLARED FALSE POSITIVE (#1946): the re-parser gate is the WHOLE command, so a
+# re-parser word ANYWHERE disables escaped-separator blanking, even where it
+# owns nothing. That `\;` is echo's argument, yet this fires. Its control is the
+# "#1934 escaped \; before sbatch is quiet" case above (no re-parser word).
+_case "KNOWN FP (#1946): a re-parser word elsewhere makes echo's \\; a separator" fire \
+    'find . -name x | wc -l; echo ok \; sbatch x.sh'
+# DECLARED FALSE POSITIVE: a backslash-NEWLINE continues the line, so sbatch is
+# echo's argument, but the scan is per line. Joining lines would hide a launch
+# behind a `VAR=1 \` line, the expensive direction, so this one stays.
+_case "KNOWN FP (#1934): sbatch after a backslash-newline continuation fires" fire \
+    "$(printf 'echo ok \\\nsbatch 1c62')"
+_case "#1934 CONTROL: a launch behind a VAR=1 \\ continuation still fires" fire \
+    "$(printf 'A=1 \\\nsbatch 1c62')"
+
+echo "=== N1 (bundle 49): a data consumer named by PATH is still a data consumer ==="
+# THE DEFECT. The heredoc mask's allowlist compared the RAW command word, so a
+# pinned interpreter (`/venv/bin/python - <<'EOF'`) was "unknown" and its body
+# scanned. A python body that edited a launcher and so held `'Usage: sbatch'`
+# armed a `syn-` wait in a lane that submitted nothing (2026-11-02).
+_case "N1: path-python heredoc body holding 'sbatch' is quiet" quiet \
+    "$(printf '%s\n' "/data/proj-x/venv/bin/python -I - <<'EOF'" "s='x'" "a=s.index('Usage: sbatch')" 'EOF')"
+_case "N1: the incident shape (RS=\$(…) && /path/python … \"\$RS\" <<'EOF') is quiet" quiet \
+    "$(printf '%s\n' "RS=\$(sha256sum f | cut -d' ' -f1) && /data/proj-x/venv/bin/python -I - \"\$RS\" <<'EOF'" "b=s.index('Usage: sbatch')" 'EOF')"
+_case "N1: /usr/bin/python3 heredoc with an unindented sbatch line is quiet" quiet \
+    "$(printf '%s\n' "/usr/bin/python3 - <<'EOF'" 'sbatch job.sh' 'EOF')"
+_case "N1: \$(/usr/bin/cat <<EOF) as an assignment value is quiet" quiet \
+    "$(printf '%s\n' "x=\$(/usr/bin/cat <<'EOF'" 'sbatch job.sh' 'EOF' ')')"
+# CONTROLS: a path to a SHELL is still not a data consumer, and a pipe after a
+# path-named consumer still refuses the mask.
+_case "N1 control: /bin/bash heredoc running sbatch fires" fire \
+    "$(printf '%s\n' "/bin/bash <<'EOF'" 'sbatch job.sh' 'EOF')"
+_case "N1 control: path-python heredoc piped to bash fires" fire \
+    "$(printf '%s\n' "/data/proj-x/venv/bin/python - <<'EOF' | bash" 'sbatch job.sh' 'EOF')"
+
+_EXPECTED_ASSERTIONS=386   # +6: N1 (bundle 49) a data consumer named by path (4 quiet, 2 fire controls); +3: #1946 fd -x and fdfind -x re-parse (fire), the whole-command gate's declared FP; +4: ncbundle43-sk F2 re-parsers keep an escaped separator (eval, find -exec, ssh, xargs); +2: #1934 an unquoted `<<sbatch` delimiter with no quotes (quiet, and its fire control); +84: #1934 quote mask across a heredoc (8 table/replay, 54 grid slice, 14 separator/terminator, 8 escaped separators); +3: #1922 skeptic F1 per-launch syn- ids (two submissions, same-call re-fire, no tool_use_id); +2: #1922 the notice names the syn- placeholder and --supersedes (and its control); +3: #1873 N1 backslash-continued closing ) line (fire, known FP, control); +14: #1870 ANSI-C walk (5 cases) and $(cat <<EOF value (9 cases; the #1868 gap closed, the $x dataflow gap opened); +16: #1868 heredoc-mask residuals (15 cases, 1 gap); +40: #1864 per-invocation dry runs (+2 gaps), #1863 pipe inside a complete substitution; +4: ncbundle32-sk R2 (compound reassignment); +18: #1859 echoed substitution / option-value skip; +17: #1854 dry runs / file-then-cat attribution; +5: ncbundle27-sk R1 (conditional vouch); +12: ncbundle27-sk F1 (#1832 B invariant); +26: #1832 command position / spoke-first; +3: #1439 launcher identity on the row; +3: #1629 phantom parsable ids; +2: #1727 id 0 / $(…)
 _ran=$(( PASS + FAIL + 1 ))
 if (( _ran == _EXPECTED_ASSERTIONS )); then
     ok "every declared assertion executed ($_EXPECTED_ASSERTIONS)"

@@ -349,14 +349,39 @@ Found 5 papers (sources: asta openalex)
 Fetches a paper's metadata and appends a schema-compatible record to the
 library, dedup-checked by DOI (refused if already present):
 
-- **With an S2 key** (unchanged): accepts a bare DOI (`10.xxxx/...`) or an
-  S2 paper id / `CorpusId:...`, via S2.
+- **With an S2 key**: accepts a bare DOI (`10.xxxx/...`) or an
+  S2 paper id / `CorpusId:...`, via S2. If the S2 lookup of a DOI fails
+  (rate limit, not found, network), the DOI is looked up via OpenAlex
+  instead; a non-DOI id has no fallback.
 - **Without an S2 key**: falls back to OpenAlex, which needs no key but only
   resolves a bare DOI or an OpenAlex work id (`Wnnnn` or `openalex:Wnnnn`) —
   it has no equivalent of an S2 paper id / `CorpusId:...` to look up by.
 
 So `ng lit add <DOI>` now works on a completely unconfigured nexus; only
 non-DOI ids still require an S2 key.
+
+### S2 request pacing and 429 retry
+
+S2 limits a key to about one request per second, and every `ng lit` call is
+its own process, so several `add`s in a row or two workers searching at once
+used to exceed it. Every S2 request (search, probe, `add`) now waits until
+`LIT_S2_MIN_INTERVAL_SECS` has passed since the last S2 request started in any
+process of the nexus. The shared state is a lock and a timestamp under
+`monitor/.state/lit/`. An S2 `429` is retried up to `LIT_S2_MAX_RETRIES`
+times, waiting `LIT_S2_RETRY_BASE_SECS` times the attempt number; after that
+S2 is reported failed as before (`search`) or the DOI falls back to OpenAlex
+(`add`).
+
+| Variable | Value | Meaning |
+|---|---|---|
+| `LIT_S2_MIN_INTERVAL_SECS` | `1.1` | gap between S2 request starts; `0` disables pacing |
+| `LIT_S2_MAX_RETRIES` | `2` | retries after a 429; `0` disables them |
+| `LIT_S2_RETRY_BASE_SECS` | `2` | waits are 2s, then 4s |
+
+These three values were chosen for this tool, not taken from S2: 1.1s leaves
+headroom under the documented limit, and two retries bound the worst case of
+one request at about 6s of waiting. Pacing is per nexus, so two nexuses
+sharing one S2 key are not coordinated. ASTA and OpenAlex are not paced.
 
 ### `ng lit setup`
 

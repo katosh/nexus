@@ -95,7 +95,6 @@ fi
 hb_dir="$state_dir/heartbeat"
 mkdir -p "$hb_dir" 2>/dev/null || exit 0
 hb_file="$hb_dir/$window.json"
-tmp_file="$hb_file.$$.tmp"
 
 # Read claude's hook payload from stdin (best-effort). Capping at
 # 64 KiB keeps a pathological payload from stalling the hook;
@@ -207,98 +206,121 @@ fi
 # Best-effort: read fails / corrupt JSON / jq absent ⇒ empty
 # external_waits, the worker can re-declare. No-op when there's
 # no prior content.
-preserved_waits='[]'
-preserved_dismissed='[]'
-preserved_scheduled_wakeup_at=''
-if [[ -f "$hb_file" ]] && [[ -r "$hb_file" ]] && command -v jq >/dev/null 2>&1; then
-    prior=$(<"$hb_file") || prior=""
-    if [[ -n "$prior" ]] && printf '%s' "$prior" | jq empty >/dev/null 2>&1; then
-        waits_json=$(printf '%s' "$prior" | jq -c '.external_waits // []' 2>/dev/null) || waits_json="[]"
-        [[ -n "$waits_json" ]] && preserved_waits="$waits_json"
-        dismissed_json=$(printf '%s' "$prior" | jq -c '.dismissed_waits // []' 2>/dev/null) || dismissed_json="[]"
-        [[ -n "$dismissed_json" ]] && preserved_dismissed="$dismissed_json"
-        # Carry forward any previously-stamped wakeup unless this
-        # tick is itself a ScheduleWakeup (in which case the new
-        # delaySeconds wins, computed below). The wakeup expires
-        # naturally — the classifier compares fire_at against now.
-        if [[ -z "$schedule_delay_seconds" ]]; then
-            prior_swa=$(printf '%s' "$prior" | jq -r '.scheduled_wakeup_at // empty' 2>/dev/null) || prior_swa=""
-            [[ "$prior_swa" =~ ^[0-9]+$ ]] && preserved_scheduled_wakeup_at="$prior_swa"
+# The prior read and the rewrite happen INSIDE the one locked
+# read-modify-rename every writer of this file shares
+# (your-org/nexus-code#1935). This tick runs beside async-launch-detect.sh
+# on every Bash PostToolUse; unlocked, it read the heartbeat before the hook
+# wrote its wait and renamed over it afterwards, dropping the wait in 3/10
+# trials at 0ef9b7af. `_whb_build` writes the new content to the path it is
+# given; hb_rmw renames it.
+_whb_build() {
+    preserved_waits='[]'
+    preserved_dismissed='[]'
+    preserved_scheduled_wakeup_at=''
+    if [[ -f "$hb_file" ]] && [[ -r "$hb_file" ]] && command -v jq >/dev/null 2>&1; then
+        prior=$(<"$hb_file") || prior=""
+        if [[ -n "$prior" ]] && printf '%s' "$prior" | jq empty >/dev/null 2>&1; then
+            waits_json=$(printf '%s' "$prior" | jq -c '.external_waits // []' 2>/dev/null) || waits_json="[]"
+            [[ -n "$waits_json" ]] && preserved_waits="$waits_json"
+            dismissed_json=$(printf '%s' "$prior" | jq -c '.dismissed_waits // []' 2>/dev/null) || dismissed_json="[]"
+            [[ -n "$dismissed_json" ]] && preserved_dismissed="$dismissed_json"
+            # Carry forward any previously-stamped wakeup unless this
+            # tick is itself a ScheduleWakeup (in which case the new
+            # delaySeconds wins, computed below). The wakeup expires
+            # naturally — the classifier compares fire_at against now.
+            if [[ -z "$schedule_delay_seconds" ]]; then
+                prior_swa=$(printf '%s' "$prior" | jq -r '.scheduled_wakeup_at // empty' 2>/dev/null) || prior_swa=""
+                [[ "$prior_swa" =~ ^[0-9]+$ ]] && preserved_scheduled_wakeup_at="$prior_swa"
+            fi
         fi
     fi
-fi
 
-# Compute the wakeup epoch this tick stamps. ScheduleWakeup tool
-# call ⇒ fire_at = now + delaySeconds. Otherwise carry forward
-# the prior stamp (if any) so the classifier doesn't lose track
-# of a pending wakeup between tool calls.
-if [[ -n "$schedule_delay_seconds" ]]; then
-    scheduled_wakeup_at_value=$(( now + schedule_delay_seconds ))
-elif [[ -n "$preserved_scheduled_wakeup_at" ]]; then
-    scheduled_wakeup_at_value="$preserved_scheduled_wakeup_at"
-else
-    scheduled_wakeup_at_value=""
-fi
-
-# Build the JSON. Prefer jq (proper escaping); fall back to a
-# minimal hand-rolled JSON when jq is unavailable so a stripped
-# environment doesn't disable the hook silently. jq path always
-# emits `external_waits` (preserved from prior write) and the
-# optional `scheduled_wakeup_at` (omitted when unset rather than
-# null, to keep the classifier's `> 0` check simple).
-if command -v jq >/dev/null 2>&1; then
-    jq_args=(
-        --arg state "$emit_state"
-        --argjson last_activity "$now"
-        --arg event "$event_name"
-        --arg tool "$tool_name"
-        --arg session "$session_id"
-        --arg window "$window"
-        --argjson external_waits "$preserved_waits"
-        --argjson dismissed_waits "$preserved_dismissed"
-    )
-    if [[ -n "$last_turn_end" ]]; then
-        jq_args+=( --argjson last_turn_end "$last_turn_end" )
-    fi
-    if [[ -n "$scheduled_wakeup_at_value" ]]; then
-        jq_args+=( --argjson scheduled_wakeup_at "$scheduled_wakeup_at_value" )
-    fi
-    # The filter assembles the object from optional pieces. Keys
-    # whose source variable is absent get dropped via `|
-    # del(.k|select(. == null))`.
-    jq_filter='{state: $state,
-        last_activity: $last_activity,
-        event: ($event // null),
-        last_tool: (if $tool == "" then null else $tool end),
-        session_id: (if $session == "" then null else $session end),
-        window: $window,
-        external_waits: $external_waits,
-        dismissed_waits: $dismissed_waits}'
-    if [[ -n "$last_turn_end" ]]; then
-        jq_filter="$jq_filter"' + {last_turn_end: $last_turn_end}'
-    fi
-    if [[ -n "$scheduled_wakeup_at_value" ]]; then
-        jq_filter="$jq_filter"' + {scheduled_wakeup_at: $scheduled_wakeup_at}'
-    fi
-    jq -nc "${jq_args[@]}" "$jq_filter" \
-        > "$tmp_file" 2>/dev/null || { rm -f "$tmp_file"; exit 0; }
-else
-    # Minimal fallback: emit the original three-field shape (state /
-    # last_activity / window) plus, when known, the wakeup. We don't
-    # try to preserve external_waits in this branch — without jq we
-    # can't safely read & re-emit arbitrary JSON. A jq-less worker is
-    # already degraded; the classifier falls through to pane-footer
-    # parsing for the async signals.
-    if [[ -n "$scheduled_wakeup_at_value" ]]; then
-        printf '{"state":"%s","last_activity":%s,"window":"%s","scheduled_wakeup_at":%s,"external_waits":[],"dismissed_waits":[]}\n' \
-            "$emit_state" "$now" "$window" "$scheduled_wakeup_at_value" \
-            > "$tmp_file" 2>/dev/null || { rm -f "$tmp_file"; exit 0; }
+    # Compute the wakeup epoch this tick stamps. ScheduleWakeup tool
+    # call ⇒ fire_at = now + delaySeconds. Otherwise carry forward
+    # the prior stamp (if any) so the classifier doesn't lose track
+    # of a pending wakeup between tool calls.
+    if [[ -n "$schedule_delay_seconds" ]]; then
+        scheduled_wakeup_at_value=$(( now + schedule_delay_seconds ))
+    elif [[ -n "$preserved_scheduled_wakeup_at" ]]; then
+        scheduled_wakeup_at_value="$preserved_scheduled_wakeup_at"
     else
-        printf '{"state":"%s","last_activity":%s,"window":"%s","external_waits":[],"dismissed_waits":[]}\n' \
-            "$emit_state" "$now" "$window" \
-            > "$tmp_file" 2>/dev/null || { rm -f "$tmp_file"; exit 0; }
+        scheduled_wakeup_at_value=""
     fi
-fi
 
-mv -f "$tmp_file" "$hb_file" 2>/dev/null || rm -f "$tmp_file"
+    # Build the JSON. Prefer jq (proper escaping); fall back to a
+    # minimal hand-rolled JSON when jq is unavailable so a stripped
+    # environment doesn't disable the hook silently. jq path always
+    # emits `external_waits` (preserved from prior write) and the
+    # optional `scheduled_wakeup_at` (omitted when unset rather than
+    # null, to keep the classifier's `> 0` check simple).
+    if command -v jq >/dev/null 2>&1; then
+        jq_args=(
+            --arg state "$emit_state"
+            --argjson last_activity "$now"
+            --arg event "$event_name"
+            --arg tool "$tool_name"
+            --arg session "$session_id"
+            --arg window "$window"
+            --argjson external_waits "$preserved_waits"
+            --argjson dismissed_waits "$preserved_dismissed"
+        )
+        if [[ -n "$last_turn_end" ]]; then
+            jq_args+=( --argjson last_turn_end "$last_turn_end" )
+        fi
+        if [[ -n "$scheduled_wakeup_at_value" ]]; then
+            jq_args+=( --argjson scheduled_wakeup_at "$scheduled_wakeup_at_value" )
+        fi
+        # The filter assembles the object from optional pieces. Keys
+        # whose source variable is absent get dropped via `|
+        # del(.k|select(. == null))`.
+        jq_filter='{state: $state,
+            last_activity: $last_activity,
+            event: ($event // null),
+            last_tool: (if $tool == "" then null else $tool end),
+            session_id: (if $session == "" then null else $session end),
+            window: $window,
+            external_waits: $external_waits,
+            dismissed_waits: $dismissed_waits}'
+        if [[ -n "$last_turn_end" ]]; then
+            jq_filter="$jq_filter"' + {last_turn_end: $last_turn_end}'
+        fi
+        if [[ -n "$scheduled_wakeup_at_value" ]]; then
+            jq_filter="$jq_filter"' + {scheduled_wakeup_at: $scheduled_wakeup_at}'
+        fi
+        jq -nc "${jq_args[@]}" "$jq_filter" \
+            > "$1" 2>/dev/null || return 1
+    else
+        # Minimal fallback: emit the original three-field shape (state /
+        # last_activity / window) plus, when known, the wakeup. We don't
+        # try to preserve external_waits in this branch — without jq we
+        # can't safely read & re-emit arbitrary JSON. A jq-less worker is
+        # already degraded; the classifier falls through to pane-footer
+        # parsing for the async signals.
+        if [[ -n "$scheduled_wakeup_at_value" ]]; then
+            printf '{"state":"%s","last_activity":%s,"window":"%s","scheduled_wakeup_at":%s,"external_waits":[],"dismissed_waits":[]}\n' \
+                "$emit_state" "$now" "$window" "$scheduled_wakeup_at_value" \
+                > "$1" 2>/dev/null || return 1
+        else
+            printf '{"state":"%s","last_activity":%s,"window":"%s","external_waits":[],"dismissed_waits":[]}\n' \
+                "$emit_state" "$now" "$window" \
+                > "$1" 2>/dev/null || return 1
+        fi
+    fi
+}
+
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/_hb_rmw.sh" 2>/dev/null || {
+    # NEVER SILENT, NEVER A NO-OP (your-org/nexus-code#1935 gate finding): a copy
+    # of this hook without its helper (a fixture, a partial install) used to
+    # write NOTHING at rc 0. Degrade to the pre-lock read-modify-rename instead,
+    # and say so: an unlocked write can race, a skipped one loses every row.
+    echo "worker-heartbeat.sh: cannot load monitor/_hb_rmw.sh — writing the heartbeat WITHOUT the lock" >&2
+    hb_rmw() {
+        local _f="$1" _fn="$3" _t; shift 3
+        _t="$_f.$$.tmp"
+        if "$_fn" "$_t" "$@"; then mv -f "$_t" "$_f" 2>/dev/null || { rm -f "$_t"; return 73; }
+        else local _rc=$?; rm -f "$_t" 2>/dev/null; return "$_rc"; fi
+    }
+}
+hb_rmw "$hb_file" worker-heartbeat.sh _whb_build || true
 exit 0

@@ -1,0 +1,69 @@
+# job-precheck.conf — the ONE config source for `ng job-precheck` (monitor/job-precheck).
+#
+# WHERE THE LIVE ONE LIVES. $NEXUS_ROOT/monitor/.state/job-precheck.conf, owned by
+# the orchestrator (instance state, never tracked: it names this site's nodes and
+# paths). `--config PATH` or $NEXUS_JOB_PRECHECK_CONF override it. The values below
+# are SYNTHETIC placeholders (#1762); copy the file and fill in your instance's values.
+#
+# FORMAT. `key = value`, one per line; `#` starts a comment line. Scalar keys may
+# appear once; list keys (deny_prefix, allow_prefix, scratch_prefix, mem_guard_name)
+# repeat. An unknown key, a missing key, or a relative prefix is an ERROR (exit 70).
+
+# Nodes every job must exclude (comma-separated; checked on #SBATCH and --sbatch-args).
+exclude_nodes = node01,node02,node03
+
+# SMALL-job ceiling (ruling DESK-TRIM r1): requested cpus x time x array < this.
+small_cpu_hours_max = 10
+
+# --time must be >= sum(timeout N + -k K) + this margin, in seconds. CHOSEN value.
+time_margin_seconds = 300
+
+# The barred-path list and the served-link map, read by EXACT path and pinned by
+# sha256. A record whose sha differs is refused (exit 70) until this file is updated:
+# a new barred list is a new decision, not a silent upgrade.
+barred_paths = /data/proj-x/nexus/monitor/.state/barred-paths.txt
+barred_paths_sha256 = 0000000000000000000000000000000000000000000000000000000000000000
+served_map = /data/proj-x/nexus/work/desk/served-map/served-link-map.tsv
+served_map_sha256 = 0000000000000000000000000000000000000000000000000000000000000000
+
+# Extra prefixes a SMALL job may not touch (canonical outputs and the like).
+deny_prefix = /data/proj-x/canonical/out/
+
+# Prefixes a small job may name besides its own repository: system trees, /dev/null,
+# scratch roots. A path under none of these and not in the script's repository is
+# UNCLASSIFIABLE (small=no). An allow_prefix that is NOT also under a system_prefix is a
+# WRITE location: a job may create its fresh dir there, but any EXISTING content there
+# is not pinned, so naming it (or importing from it) reads small=no.
+allow_prefix = /dev/null
+allow_prefix = /dev/stdout
+allow_prefix = /dev/stderr
+allow_prefix = /usr/
+allow_prefix = /bin/
+allow_prefix = /app/
+allow_prefix = /data/proj-x/nexus/monitor/
+allow_prefix = /scratch/
+
+# Admin-owned trees whose content counts as PINNED (code a job may load and read).
+# Giving any system_prefix REPLACES the default list (/usr /bin /lib /lib64 /etc /dev
+# /app /opt/conda), so list them all. The nexus monitor/ dir belongs here, or every job
+# calling slurm-mem-guard.sh / slurm-env-assert.sh / job-scratch.sh by absolute path
+# reads small=no.
+system_prefix = /usr/
+system_prefix = /bin/
+system_prefix = /lib/
+system_prefix = /lib64/
+system_prefix = /etc/
+system_prefix = /dev/
+system_prefix = /app/
+system_prefix = /data/proj-x/nexus/monitor/
+
+# Prefixes where a job may create its fresh output dir besides its own repository.
+scratch_prefix = /scratch/
+
+# Command names that count as an in-job memory guard (besides `ulimit -v N`).
+mem_guard_name = slurm-mem-guard.sh
+
+# Trusted helpers a step may run WITHOUT a memory guard (tiny, fixed-size). Default:
+# slurm-env-assert.sh and job-scratch.sh (the worker floor's first steps).
+mem_exempt_name = slurm-env-assert.sh
+mem_exempt_name = job-scratch.sh

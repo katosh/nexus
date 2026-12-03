@@ -1,4 +1,14 @@
-#!/usr/bin/env bash
+#!/bin/bash
+# ABSOLUTE INTERPRETER (your-org/nexus-code#1953 item 1b). `#!/usr/bin/env bash`
+# made the kernel exec `env`, which then tried `bash` in every PATH entry ahead
+# of /bin: 22 failed execve per call on this host's agent PATH, many of them on
+# network mounts, on EVERY tmux/gh call an agent or the watcher makes. Where
+# /bin/bash is too old for this file (macOS ships 3.2), hand over ONCE to the
+# PATH's bash; the variable stops a second hand-over from looping.
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [ -z "${NEXUS_SHIM_BASH_REEXEC:-}" ]; then
+    NEXUS_SHIM_BASH_REEXEC=1 exec /usr/bin/env bash "$0" "$@"
+fi
+unset NEXUS_SHIM_BASH_REEXEC     # a child shim decides for itself
 # monitor/pipwrap/pip — PATH-FRONT guard against the sandbox /app/bin/pip
 # fork storm (fork-storm class, your-org/nexus-code#487).
 #

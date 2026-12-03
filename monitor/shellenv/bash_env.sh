@@ -66,6 +66,30 @@
 #      scoped WARNING rather than a refusal. `timeout bash …`, `env … bash …`
 #      and any other exec-interposer breaks the pid chain and simply yields no
 #      upstream — the stated residual, not a false record.
+# (a-1) RE-RESOLVE A CWD LEFT ON A DETACHED MOUNT (your-org/nexus-code#1904).
+#      A sandbox mount repair replaces the project bind; a shell that inherits
+#      a cwd from a process started before it gets a cwd on the OLD mount, where
+#      getcwd() fails (git exits 128, `pwd -P` fails). $PWD still holds the
+#      path, and resolving it again lands on the same directory through the
+#      live mount. UNCONDITIONAL: builtin `pwd -P` resolves the cached $PWD
+#      string and says "fine" on a detached cwd (measured), so it cannot gate
+#      this. One chdir by path, builtins only, silent, no fork; never a cd
+#      anywhere else. GUARDED (skeptic F1 on #1911): a cd that runs INSIDE a
+#      blip lands on the read-only parent, so when the old cwd was writable and
+#      the new one is not, it goes back through an fd opened first. OLDPWD is
+#      left exactly as it was. Logic and measurements: monitor/_cwd_heal.sh.
+# >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+    _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+    [[ -w . ]] && _nx_hw=1
+    builtin cd -- "$PWD" >/dev/null 2>&1
+    [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+    if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+    { exec {_nx_hfd}<&-; } 2>/dev/null
+    unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+fi
+# <<< nexus cwd heal <<<
+
 if [ -n "${NEXUS_INHERITED_PATH_PID:-}" ] && [ "${NEXUS_INHERITED_PATH_PID}" = "$PPID" ]; then
     export NEXUS_INHERITED_PATH_UPSTREAM="${NEXUS_INHERITED_PATH:-}"
     export NEXUS_INHERITED_PATH_UPSTREAM_PID="$PPID"
@@ -140,7 +164,8 @@ if [ -n "${NEXUS_ROOT:-}" ]; then
     # your-org/nexus-code#1188 - PER-WRAPPER fixture opt-out.
     #
     # NEXUS_PATH_FRONT_OFF is a SPACE-SEPARATED list of wrapper DIRECTORY names:
-    # tmuxwrap, ghwrap, pipwrap, notifywrap. Each named wrapper declines to
+    # tmuxwrap, ghwrap, pipwrap, notifywrap, uvwrap, and `locals` for locals/bin
+    # (#1925; also honoured by locals-env.sh). Each named entry declines to
     # front; every other wrapper fronts exactly as before.
     #
     # THERE IS DELIBERATELY NO BLANKET SPELLING. `all`, `*` and a bare `off`
@@ -203,15 +228,21 @@ if [ -n "${NEXUS_ROOT:-}" ]; then
     _nb_locals="${NEXUS_LOCALS:-$NEXUS_ROOT/locals}"
     # Front in REVERSE of the desired final order, so the LAST call wins the
     # very-front slot. Final order:
-    #   ghwrap : notifywrap : pipwrap : tmuxwrap : locals/bin : <rest>
+    #   ghwrap : notifywrap : pipwrap : tmuxwrap : uvwrap : locals/bin : <rest>
     # — matching front-path.zsh and locals-env.sh (invariant: ghwrap leads).
-    [ -d "$_nb_locals/bin" ] && _nb_front_dir "$_nb_locals/bin"
+    # `locals` in NEXUS_PATH_FRONT_OFF leaves a caller's stub dir ahead of
+    # locals/bin (your-org/nexus-code#1925; see monitor/locals-env.sh).
+    [ -d "$_nb_locals/bin" ] && ! _nb_front_off locals && _nb_front_dir "$_nb_locals/bin"
     # Board-lethal tmux-kill guard (monitor/tmuxwrap) — bash analog of the
     # .zshenv force-front (your-org/nexus-code#892). This surface is the reason
     # the guard is an executable rather than a hook: a kill nested inside a
     # script an agent writes at runtime reaches the shim through here. Refuses
     # ONLY a positively-lethal kill against the board socket; fronted before
     # pipwrap/notifywrap/ghwrap so those keep the very-front slots.
+    # uv link-mode guard (monitor/uvwrap, your-org/your-nexus#541): refuses a
+    # copy into a venv holding hard-linked files. Fronted before tmuxwrap, so
+    # it sits BEHIND it and every incumbent keeps its slot.
+    [ -x "$NEXUS_ROOT/monitor/uvwrap/uv" ] && ! _nb_front_off uvwrap && _nb_front_dir "$NEXUS_ROOT/monitor/uvwrap"
     [ -x "$NEXUS_ROOT/monitor/tmuxwrap/tmux" ] && ! _nb_front_off tmuxwrap && _nb_front_dir "$NEXUS_ROOT/monitor/tmuxwrap"
     # Fork-storm pip guard (monitor/pipwrap) — refuses the self-re-exec'ing
     # sandbox /app/bin/pip (your-org/nexus-code#487); fronted before
@@ -222,8 +253,30 @@ if [ -n "${NEXUS_ROOT:-}" ]; then
     # BEFORE ghwrap so ghwrap remains the very-front entry.
     [ -x "$NEXUS_ROOT/monitor/notifywrap/sandbox-notify" ] && ! _nb_front_off notifywrap && _nb_front_dir "$NEXUS_ROOT/monitor/notifywrap"
     [ -x "$NEXUS_ROOT/monitor/ghwrap/gh" ] && ! _nb_front_off ghwrap && _nb_front_dir "$NEXUS_ROOT/monitor/ghwrap"
+    # DROP LATER DUPLICATES (your-org/nexus-code#1917). Nested login shells
+    # re-prepend the operator's rc entries, and an agent's PATH was measured at 68
+    # entries, 26 distinct, with /usr/bin at position 63. Every program that
+    # execs by PATH (`timeout`, `env`, `xargs`, python's subprocess) tries each
+    # entry in turn: 64 failed execs per lookup, most of them on the filer, and
+    # one such walk took 0.63 s once the negative-lookup cache had expired. The
+    # watcher's render made 25,216 of them in one cycle. Resolution is unchanged
+    # by construction: a lookup takes the FIRST match, and only a LATER copy of
+    # an entry already seen is dropped. An empty entry (the cwd) is kept where it
+    # first occurs, and only its later copies go.
+    _nb_dedupe_path() {
+        local rest="${PATH}:" seen=":" out="" e first=1
+        while [ -n "$rest" ]; do
+            e="${rest%%:*}"; rest="${rest#*:}"
+            case "$seen" in *":$e:"*) continue ;; esac
+            seen="$seen$e:"
+            if [ "$first" = 1 ]; then out="$e"; first=0; else out="$out:$e"; fi
+        done
+        # A PATH of nothing but cwd entries would print as "" — leave it be.
+        [ -n "$out" ] && PATH="$out"
+    }
+    _nb_dedupe_path
     export PATH
-    unset -f _nb_front_dir _nb_front_off
+    unset -f _nb_front_dir _nb_front_off _nb_dedupe_path
     unset _nb_locals
 fi
 

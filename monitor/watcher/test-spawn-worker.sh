@@ -336,6 +336,32 @@ rc=$?
 assert_eq        "exit 0 with -r relative path"      "$rc" "0"
 assert_contains  "prompt embeds the prior body"      "$out" "PRIOR_REPORT_BODY_TOKEN_9c12f3"
 
+# ---- Test 3b: your-org/nexus-code#1976 — a LARGE prior report goes BY PATH,
+# and a prompt over one argv string's limit is refused before any window ----
+echo '=== #1976 -r with a report over the inline bound is passed by path ==='
+BIG_REPORT="$WORK/big-prior-report.md"
+{ printf '# big\n\nBIG_PRIOR_BODY_TOKEN_5e1d\n'; head -c 40000 /dev/zero | tr '\0' 'x'; printf '\n'; } > "$BIG_REPORT"
+out=$("$SCRIPT" -n test-win -c "$WORKDIR" -p "$PROMPT_FILE" -r "$BIG_REPORT" --print-prompt 2>&1)
+rc=$?
+assert_eq           "#1976 exit 0 with a large -r report"           "$rc" "0"
+assert_contains     "#1976 the prompt cites the report path"         "$out" "Path: $BIG_REPORT"
+assert_contains     "#1976 …and tells the worker to READ it"         "$out" "READ IT FIRST"
+assert_not_contains "#1976 …and does NOT inline its body"            "$out" "BIG_PRIOR_BODY_TOKEN_5e1d"
+assert_contains     "#1976 stderr says it went by path"              "$out" "passed BY PATH, not inlined"
+# CONTROL: the small report from Test 2 is still inlined (asserted there too).
+out=$("$SCRIPT" -n test-win -c "$WORKDIR" -p "$PROMPT_FILE" -r "$REPORT" --print-prompt 2>&1)
+assert_contains     "#1976 CONTROL a small report is still inlined"  "$out" "PRIOR_REPORT_BODY_TOKEN_9c12f3"
+echo '=== #1976 a composed prompt over MAX_ARG_STRLEN is refused (exit 30) ==='
+HUGE_TASK="$WORK/huge-task.md"
+{ printf 'TASK_PROMPT_TOKEN_44ee0a\n'; head -c 140000 /dev/zero | tr '\0' 'y'; printf '\n'; } > "$HUGE_TASK"
+# No tmux to reach: should the gate ever be lost, the run stops at "no tmux
+# server" (exit 8) on a private, empty socket root, never on the board.
+mkdir -p "$WORK/notmux1976"
+out=$(env -u TMUX TMUX_TMPDIR="$WORK/notmux1976" "$SCRIPT" -n test-win1976 -c "$WORKDIR" -p "$HUGE_TASK" 2>&1)
+rc=$?
+assert_eq           "#1976 an over-limit prompt is refused with exit 30" "$rc" "30"
+assert_contains     "#1976 …naming E2BIG and the byte count"             "$out" "would fail with E2BIG"
+
 # ---- Test 4: -r missing path → exit 9 ---------------------------------
 
 echo '=== -r <missing path> → exit 9 ==='

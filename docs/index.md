@@ -52,5 +52,7 @@ The detailed path — including a fully manual fallback — is [Install](getting
 - **[Operating](operating/overview.md)** — day-to-day operator playbook: dashboard, workers, watcher, notifications, reports, troubleshooting.
 - **[Admin](admin/github-app.md)** — GitHub App creation, repo topology, security tiers, runtime monitoring.
 - **[Reference](reference/architecture.md)** — architecture, every config key, every `ng` verb, the watcher protocol, skills catalog, file layout.
+- **[Principles](PRINCIPLES.md)**: what nexus-code is for and how to change it; read before any change to the nexus.
+- **[Project map](PROJECT-MAP.md)** — one page: purpose, principles, why the main mechanisms exist, lessons learned, architecture, and where each topic is documented.
 - **[Contributing](contributing/development.md)** — local dev, the test suite, adding a skill, release flow. Start with **[Design guidelines](contributing/design-guidelines.md)** if you are about to write a check, a count, or a guard: it names the one defect class this repo keeps producing.
 - **[GitHub](https://github.com/<your-org>/nexus-code)** — source, issues, releases.

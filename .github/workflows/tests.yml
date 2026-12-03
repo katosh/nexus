@@ -2,6 +2,8 @@ name: tests
 
 on:
   pull_request:
+    # Base main only: dev merges are tested locally, CI runs when dev is merged
+    # to main (operator 2026-11-19; skills/nexus.self-fix/reference/merge-and-ci-policy.md)
     # `types:` includes `edited` for ONE reason: retargeting a PR's base emits
     # only the `edited` event — never `synchronize` — so with the default
     # types a PR moved off a feature branch onto `dev` does NOT re-run CI, and
@@ -10,7 +12,7 @@ on:
     # trigger gap silently failed to trigger. Every job below is gated on
     # `edited` ⇒ the BASE changed, so title/body edits cost no runner minutes.
     types: [opened, synchronize, reopened, edited, ready_for_review]
-    branches: [main, dev]
+    branches: [main]
     paths:
       - 'monitor/**'
       - 'config/**'
@@ -26,10 +28,8 @@ on:
       # reasoning that left #736 undetected for as long as it was: the rule was
       # applied to the file someone happened to touch.
       - '.github/workflows/**'
-      # CLAUDE.md is EXECUTED by this suite, not merely read:
-      # test-claude-md-618-remedies.sh runs every ignore-file-blind search
-      # form CLAUDE.md recommends against a planted fixture, so the doc's
-      # fenced remedy block is a tested surface. Seven suites read the file.
+      # CLAUDE.md is read by suites (test-claude-md-entry-budget.sh holds its
+      # size), so an edit to it must reach the band.
       # Without this path the guard is BLIND TO THE FILE IT GUARDS — a
       # CLAUDE.md edit that breaks a documented remedy produces no run at
       # all, and `gh pr checks` shows only the by-construction-green
@@ -49,7 +49,7 @@ on:
       # floor's own force-push assertions, which were themselves unreachable.
       - 'skills/**'
   push:
-    branches: [main, dev]
+    branches: [main]
     paths:
       - 'monitor/**'
       - 'config/**'
@@ -65,10 +65,8 @@ on:
       # reasoning that left #736 undetected for as long as it was: the rule was
       # applied to the file someone happened to touch.
       - '.github/workflows/**'
-      # CLAUDE.md is EXECUTED by this suite, not merely read:
-      # test-claude-md-618-remedies.sh runs every ignore-file-blind search
-      # form CLAUDE.md recommends against a planted fixture, so the doc's
-      # fenced remedy block is a tested surface. Seven suites read the file.
+      # CLAUDE.md is read by suites (test-claude-md-entry-budget.sh holds its
+      # size), so an edit to it must reach the band.
       # Without this path the guard is BLIND TO THE FILE IT GUARDS — a
       # CLAUDE.md edit that breaks a documented remedy produces no run at
       # all, and `gh pr checks` shows only the by-construction-green
@@ -136,7 +134,10 @@ jobs:
     # a skipped run is not counted as signal by ci-signal.yml, which then
     # reports MISSING-RUN.
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    # PINNED, not ubuntu-latest (<your-org>/nexus-code#1894): GitHub moved
+    # ubuntu-latest to ubuntu-26.04 on 2026-10-19 (bash 5.3 vs the 5.2 pin,
+    # nine suites red in every band). Move off 24.04 only as a deliberate port.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
@@ -285,7 +286,7 @@ jobs:
   unit:
     name: unit suite (${{ matrix.login_shell }}, jobs ${{ matrix.jobs }})
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 60, was 40 (<your-org>/nexus-code#1474 item 18, operator decision 2026-09-25):
     # four of five bands sat within two minutes of 40 and the bash cell was
     # cancelled in 7 of the last 12 `dev` runs. A STOPGAP — suite growth
@@ -708,7 +709,7 @@ jobs:
   inherited-root:
     name: unit suite (NEXUS_ROOT exported — the agent's environment)
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # THE GATE HAS ITS OWN JOB NOW (`inherited-root-gate` below;
     # <your-org>/nexus-code#1384, #1443, #1332 option 1). This job used to run
     # the ~400-suite band AND the fixture-band gate, and the gate — a ~17 m
@@ -792,7 +793,7 @@ jobs:
           # Fail LOUD if the decoy is not actually a decoy. A checkout missing
           # the wrapper dirs would make this job green for the wrong reason —
           # the same vacuity the job exists to retire, one level up.
-          for d in ghwrap notifywrap pipwrap tmuxwrap; do
+          for d in ghwrap notifywrap pipwrap tmuxwrap uvwrap; do
             [ -d "$NEXUS_ROOT/monitor/$d" ] || {
               echo "::error::NEXUS_ROOT=$NEXUS_ROOT has no monitor/$d — this job would be vacuous"
               exit 1
@@ -1089,7 +1090,7 @@ jobs:
   inherited-root-gate:
     name: fixture-band decoy gate ${{ matrix.shard }}/4 (NEXUS_ROOT exported per suite)
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1167,7 +1168,7 @@ jobs:
   bash-legacy:
     name: unit suite (bash 4.4, the version this lab runs)
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 60, was 45 (<your-org>/nexus-code#1474 item 18) — the same stopgap as the
     # `unit` cells, and the band is bounded below it the same way.
     # 90, was 60: the same measured reason as the `unit` cells (#1703).
@@ -1271,7 +1272,7 @@ jobs:
   tmux-matrix:
     name: tmux ${{ matrix.tmux }} probe
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false

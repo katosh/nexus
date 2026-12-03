@@ -8,14 +8,19 @@
 # copy of it:
 #
 #   L1  .github/workflows/leak-screen.yml exists and parses
-#   L2  it triggers on pull_request with no paths:/branches: filter (a leak
-#       can land in any tracked byte, on a PR against any base)
+#   L2  it triggers on pull_request to `main` with no paths: filter (a leak
+#       can land in any tracked byte; CI runs for `main` only since 2026-11-19)
 #   L3  the job installs nothing (no apt-get) and is not a matrix (CI budget)
 #   L4  its step runs test-public-mirror-dictionary-coverage.sh
 #   L5  suite rc 0  -> step rc 0
 #   L6  suite rc 1  -> step rc 1   (a leak is red)
 #   L7  suite rc 77 -> step NON-ZERO (a decline is the screen not running)
 #   L8  no mapping.tsv -> step rc 0 with a notice, and the suite NOT run
+#   L9  an ADVISORY commit-message step exists, runs only on pull_request, and
+#       comes AFTER the screen above (#1889 item 9)
+#   L10 gate rc 1 -> step rc 0 with one ::warning:: per hit, naming sha:line
+#   L11 gate rc 2 (unscreened) -> step rc 0 with a NOT-screened warning
+#   L12 fetch fails -> step rc 0 with a NOT-screened warning, gate not run
 #       (the public mirror has no dictionary by design)
 #
 # Run: bash monitor/watcher/test-leak-screen-workflow.sh
@@ -48,7 +53,9 @@ print("ok")
 on = wf.get("on", wf.get(True))            # PyYAML reads a bare `on:` key as True
 pr = on.get("pull_request") if isinstance(on, dict) else None
 print("pr=%s" % ("yes" if isinstance(on, dict) and "pull_request" in on else "no"))
-filt = isinstance(pr, dict) and any(k in pr for k in ("paths", "paths-ignore", "branches", "branches-ignore"))
+# Base `main` only since 2026-11-19 (operator, CI budget); no paths filter.
+filt = isinstance(pr, dict) and (any(k in pr for k in ("paths", "paths-ignore", "branches-ignore"))
+                                 or pr.get("branches") != ["main"])
 print("filter=%s" % ("yes" if filt else "no"))
 jobs = wf.get("jobs", {})
 print("njobs=%d" % len(jobs))
@@ -58,6 +65,12 @@ runs = [s.get("run", "") for s in job.get("steps", []) if "run" in s]
 print("apt=%s" % ("yes" if any("apt-get" in r for r in runs) else "no"))
 body = next((r for r in runs if "test-public-mirror-dictionary-coverage.sh" in r), "")
 print("hasstep=%s" % ("yes" if body else "no"))
+steps = job.get("steps", [])
+mi = next((i for i, st in enumerate(steps) if "--messages" in st.get("run", "")), -1)
+si = next((i for i, st in enumerate(steps) if "test-public-mirror-dictionary-coverage.sh" in st.get("run", "")), -1)
+print("msgstep=%s" % ("yes" if mi >= 0 else "no"))
+print("msgafter=%s" % ("yes" if mi > si >= 0 else "no"))
+print("msgif=%s" % ("yes" if mi >= 0 and "pull_request" in str(steps[mi].get("if", "")) else "no"))
 PY
 fact(){ awk -F= -v k="$1" '$1==k{print $2; exit}' "$WORK/facts.txt"; }
 
@@ -68,6 +81,8 @@ wf = yaml.safe_load(open(sys.argv[1]))
 job = next(iter(wf["jobs"].values()))
 body = next((s["run"] for s in job["steps"] if "test-public-mirror-dictionary-coverage.sh" in s.get("run", "")), "")
 open("step.sh", "w").write(body)
+msg = next((s["run"] for s in job["steps"] if "--messages" in s.get("run", "")), "")
+open("msgstep.sh", "w").write(msg)
 PY
 )
 
@@ -77,7 +92,7 @@ else
     fail "L1: leak-screen.yml missing or unparseable: $(tr '\n' ' ' < "$WORK/facts.err" 2>/dev/null)"
 fi
 if [ "$(fact pr)" = yes ] && [ "$(fact filter)" = no ]; then
-    pass "L2: triggers on every pull_request (no paths:/branches: filter)"
+    pass "L2: triggers on every pull_request to main (branches: [main], no paths:)"
 else
     fail "L2: pull_request=$(fact pr) filter=$(fact filter) (want yes/no)"
 fi
@@ -117,9 +132,40 @@ run_step 0 0
     && pass "L8: no dictionary -> step rc 0 with a notice, suite not run" \
     || fail "L8: no dictionary -> step rc $SRC ran=$RAN (want 0/no + notice): $SOUT"
 
+[ "$(fact msgstep)" = yes ] && [ "$(fact msgafter)" = yes ] && [ "$(fact msgif)" = yes ] \
+    && pass "L9: an advisory --messages step exists, after the screen, on pull_request only" \
+    || fail "L9: msgstep=$(fact msgstep) after=$(fact msgafter) if=$(fact msgif) (want yes/yes/yes)"
+
+# run_msgstep <gate-rc> <fetch-rc> -> MRC, MOUT, MRAN. `git` is a stub on PATH
+# (the step's only git call is the fetch); the gate is a stub at its real path.
+run_msgstep(){
+    local grc=$1 frc=$2 d="$WORK/mrun"
+    rm -rf -- "$d"; mkdir -p "$d/monitor/public-mirror" "$d/bin"
+    printf 'deny\tzarquon\n' > "$d/monitor/public-mirror/mapping.tsv"
+    printf '#!/usr/bin/env bash\n[ "$1" = fetch ] && exit %s\nexit 0\n' "$frc" > "$d/bin/git"; chmod +x "$d/bin/git"
+    printf '#!/usr/bin/env bash\ntouch "%s/ran"\n[ %s = 1 ] && { echo "LEAK GATE: FAIL"; echo "1111111111111111111111111111111111111111:message:3"; echo "2222222222222222222222222222222222222222:message:1"; }\n[ %s = 2 ] && echo "LEAK GATE: REFUSED — range" >&2\nexit %s\n' \
+        "$d" "$grc" "$grc" "$grc" > "$d/monitor/public-mirror/leak-gate.sh"
+    MOUT=$(cd "$d" && PATH="$d/bin:$PATH" bash -eo pipefail "$WORK/msgstep.sh" 2>&1); MRC=$?
+    MRAN=no; [ -e "$d/ran" ] && MRAN=yes
+    return 0
+}
+run_msgstep 1 0
+[ "$MRC" -eq 0 ] && [ "$(grep -c '^::warning::commit message holds a denied identifier: ' <<<"$MOUT")" = 2 ] \
+    && grep -qF '2222222222222222222222222222222222222222:message:1' <<<"$MOUT" \
+    && pass "L10: gate rc 1 -> step rc 0, one ::warning:: per hit naming sha:line" \
+    || fail "L10: gate rc 1 -> step rc $MRC (want 0 + 2 warnings): $MOUT"
+run_msgstep 2 0
+[ "$MRC" -eq 0 ] && grep -q '::warning::commit messages were NOT screened (leak-gate rc 2)' <<<"$MOUT" \
+    && pass "L11: gate rc 2 -> step rc 0 with a NOT-screened warning (unscreened is not clean)" \
+    || fail "L11: gate rc 2 -> step rc $MRC: $MOUT"
+run_msgstep 0 1
+[ "$MRC" -eq 0 ] && [ "$MRAN" = no ] && grep -q "::warning::could not fetch the PR's history" <<<"$MOUT" \
+    && pass "L12: fetch fails -> step rc 0, NOT-screened warning, gate not run" \
+    || fail "L12: fetch fails -> step rc $MRC ran=$MRAN: $MOUT"
+
 # THE ASSERTION TOTAL IS EXACT: an assertion that silently stops running (a
 # section that aborted, a loop over an empty set) is a red, not a smaller green.
-EXPECTED=8
+EXPECTED=12
 if (( PASS + FAIL != EXPECTED )); then
     printf '  FAIL: assertion census %d != EXPECTED %d — an assertion did not run, or one was added without updating EXPECTED\n' \
         "$(( PASS + FAIL ))" "$EXPECTED" >&2

@@ -70,6 +70,25 @@ _band "$WORK/both.log" "$FX/test-bv-ok-a.sh" "$FX/test-bv-slow.sh" "$FX/test-bv-
 assert_contains "one of each: the marker counts both" \
     "$(sed -n '$p' "$WORK/both.log")" "1 TIMED OUT (no verdict about them), 1 failed) ==="
 
+echo "=== 1b. a suite RERUN once (#2136) is still ONE suite: the last row decides (your-org/nexus-code#2148) ==="
+# The real runner reruns every red suite once and prints a second row for it. The
+# rerun path is NOT disabled here: a planted RED suite (red twice) and a FLAKY one
+# (red, then green) both go through it.
+printf '#!/usr/bin/env bash\nf="$(dirname "$0")/.bv-flaky-seen"\nif [ -e "$f" ]; then exit 0; fi\n: > "$f"; echo "  FAIL: first run" >&2; exit 1\n' > "$FX/test-bv-flaky.sh"
+chmod +x "$FX/test-bv-flaky.sh"
+_band "$WORK/rerun-red.log" "$FX/test-bv-ok-a.sh" "$FX/test-bv-red.sh"
+assert_contains "control: the planted red suite WAS rerun (two FAIL rows in the log)" \
+    "$(grep -c '^  FAIL  test-bv-red.sh' "$WORK/rerun-red.log")" "2"
+_read "$WORK/rerun-red.log"
+assert_rc       "a red suite that is rerun and red again is rc 1, not a refusal" "$RC" "1"
+assert_contains "…one row per suite: selected=2 reported=2 fail=1" "$LINE" "verdict=red class=complete end_rc=1 selected=2 reported=2 pass=1 fail=1"
+rm -f "$FX/.bv-flaky-seen"
+_band "$WORK/rerun-flaky.log" "$FX/test-bv-ok-a.sh" "$FX/test-bv-flaky.sh"
+assert_rc       "control: red then green on the rerun, the runner itself exits 0" "$BAND_RC" "0"
+_read "$WORK/rerun-flaky.log"
+assert_contains "a FLAKY suite reads green with the LAST row deciding, no marker/row contradiction" "$LINE" "verdict=green class=complete end_rc=0 selected=2 reported=2 pass=2 fail=0"
+rm -f "$FX/.bv-flaky-seen"
+
 echo "=== 2. the same green log, damaged the ways a band gets damaged ==="
 sed '$d' "$WORK/green.log" > "$WORK/killed.log"
 _read "$WORK/killed.log"
@@ -201,7 +220,7 @@ for _l in "$WORK"/*.log; do
 done
 assert_eq "no log makes the machine line disagree with the exit code" "$_viol" "0"
 
-EXPECTED_ASSERTIONS=48
+EXPECTED_ASSERTIONS=53
 TOTAL_ASSERTIONS=$(( PASS + FAIL + ${SKIP:-0} ))
 if (( TOTAL_ASSERTIONS != EXPECTED_ASSERTIONS )); then
     printf '  FAIL: assertion count %d != expected %d — an assertion was silently dropped\n' \

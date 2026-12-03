@@ -266,21 +266,37 @@ if [[ ! "$port" =~ ^[0-9]+$ ]]; then
         assert_eq "behaviour: $_l" "no-server" "server"
     done
 else
+    # WAIT FOR THE EXEC, NOT THE FORK (your-org/nexus-code#1929). /proc/$cp/cmdline
+    # is readable straight after the fork, while the child still carries THIS
+    # script's argv; under load a read landed there and returned
+    # `bash …/test-argv-credential-lint.sh`. The URL is in curl's argv and in
+    # neither the parent's nor the forked subshell's, so seeing it marks the
+    # exec — and still does if `curl` is a wrapper script, where a readlink of
+    # /proc/$cp/exe names the interpreter. Never seen -> NOT-OBSERVED, which
+    # both assertions below FAIL on: given the wrong process's argv, the
+    # not-contains arm would otherwise PASS.
     _cmdline_of_curl() {   # <outfile> <curl args…>: start curl, return its cmdline
         local out="$1"; shift
-        curl -sS --max-time 15 "$@" "http://127.0.0.1:$port/" > "$out" &
-        local cp=$! i
-        for i in 1 2 3 4 5 6 7 8 9 10; do
-            [[ -r /proc/$cp/cmdline ]] && break; sleep 0.1
+        local url="http://127.0.0.1:$port/"
+        curl -sS --max-time 15 "$@" "$url" > "$out" &
+        local cp=$! i c=""
+        for (( i = 0; i < 100; i++ )); do     # ≤5 s; the server holds curl 3 s
+            c=$( { tr '\0' ' ' < "/proc/$cp/cmdline"; } 2>/dev/null )
+            [[ "$c" == *"$url"* ]] && break
+            c=""; sleep 0.05
         done
-        sleep 0.5
-        { tr '\0' ' ' < "/proc/$cp/cmdline"; } 2>/dev/null
+        printf '%s' "${c:-NOT-OBSERVED}"
         wait "$cp"
     }
+    _not_observed() {   # <label>: one FAILING assertion, distinct from "no secret"
+        assert_eq "$1 — NOT OBSERVED: curl's argv never appeared in /proc within 5 s" "not-observed" "observed"
+    }
     old=$(_cmdline_of_curl "$WORK/old.out" -H "Authorization: Bearer $SECRET")
-    assert_contains "control: the OLD form's cmdline DOES carry the value" "$old" "$SECRET"
+    if [[ "$old" == NOT-OBSERVED ]]; then _not_observed "control: the OLD form's cmdline"
+    else assert_contains "control: the OLD form's cmdline DOES carry the value" "$old" "$SECRET"; fi
     new=$(_cmdline_of_curl "$WORK/new.out" -H @<(printf 'Authorization: Bearer %s\n' "$SECRET"))
-    assert_not_contains "fix: the header-file form's cmdline does NOT carry the value" "$new" "$SECRET"
+    if [[ "$new" == NOT-OBSERVED ]]; then _not_observed "fix: the header-file form's cmdline"
+    else assert_not_contains "fix: the header-file form's cmdline does NOT carry the value" "$new" "$SECRET"; fi
     assert_contains "fix: …and curl still sent the header" "$(cat "$WORK/new.out")" "AUTH=Bearer $SECRET"
     assert_contains "control: the OLD form sent it too (same server, same check)" "$(cat "$WORK/old.out")" "AUTH=Bearer $SECRET"
 fi
@@ -290,6 +306,7 @@ echo '=== behaviour: upload-asset.sh credential helper answers git, from the env
 helper=$(sed -n "s/^    local helper='\(.*\)'\$/\1/p" "$REPO_ROOT/monitor/upload-asset.sh")
 assert_contains "the helper is defined in upload-asset.sh" "$helper" 'NEXUS_ASSET_TOKEN'
 assert_not_contains "the helper text carries no value, only the variable name" "$helper" "$SECRET"
+assert_contains "the helper drains stdin before answering, so git cannot die of SIGPIPE (#1895)" "$helper" '{ cat >/dev/null;'
 # rc and stderr are kept apart and named in the labels: one node run (job
 # 1234567, f61e3447) returned an EMPTY answer here, stdout AND stderr, which
 # git never does on a real failure and which no local run reproduced (plain,
@@ -308,7 +325,10 @@ _cf() {   # <helper> -> CF_OUT, CF_RC, CF_ERR (globals; no subshell, so they sur
           git -c credential.helper= -c "credential.helper=$1" credential fill >"$o" 2>"$e"
     CF_RC=${PIPESTATUS[1]}; CF_OUT=$(cat "$o"); CF_ERR=$(tr '\n' ' ' < "$e"); rm -f "$e" "$o"
 }
-_cf '!f() { echo username=u; echo password=CONTROL; }; f'
+# The control DRAINS stdin like the real helper (#1895): a helper that exits
+# before git writes the request kills git with SIGPIPE (rc 141) under git
+# 2.17.1, 40 of 300 fills measured at load ~99.
+_cf '!f() { cat >/dev/null; echo username=u; echo password=CONTROL; }; f'
 ctrl_why="rc=$CF_RC stderr=[$CF_ERR] out=[${CF_OUT//$'\n'/ }]"
 if [[ "$CF_OUT" == *password=CONTROL* ]]; then
     _cf "$helper"; filled=$CF_OUT; via="git credential fill, rc=$CF_RC stderr=[$CF_ERR]"
@@ -336,6 +356,6 @@ $all}" "$(printf '%s' "$all" | grep -c . || true)" "0"
 exempt=$(cd "$REPO_ROOT" && _ac_population | tr '\n' '\0' | xargs -0 grep -lF 'argv-credential-ok:' 2>/dev/null | sort | tr '\n' ' ')
 assert_eq "exemptions are exactly the one synthetic redaction fixture" "$exempt" "monitor/watcher/test-force-push-check-credential-redaction.sh "
 echo
-EXPECTED=36
+EXPECTED=37
 if (( PASS + FAIL != EXPECTED )); then printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected.\n' "$(( PASS + FAIL ))" "$EXPECTED" >&2; _th_fail; fi
 th_summary_and_exit

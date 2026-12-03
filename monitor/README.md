@@ -279,11 +279,23 @@ Three pieces:
      (`host`, `boot_id`, `pid`, `sandbox`, `tmux`, `started_at`, …)
      and spells out both the normal resolution (use / close /
      `--replace` the other instance) and the false-positive resolution
-     (clear a stale lock). A same-host flock auto-releases on holder
-     death — even on SIGKILL — so same-host decisions need no
-     staleness logic at all, except after a *reboot*, detected by a
-     `boot_id` mismatch against the recorded holder; inspect a holder
-     before deciding with `monitor/watcher/launcher.sh
+     (clear a stale lock). A same-host flock is released when the LAST
+     fd on it closes, which is NOT always when its holder dies: an fd
+     the holder leaked to a survivor outside its process group, or an
+     NFS unlock still in flight (the state dir is on the filer), keeps
+     it held. Measured 2026-10-24 05:11: a `--replace` reaped the old
+     watcher's whole group, and the relaunch and a revive 15 s later
+     were refused, naming the dead pid as "a cockpit in another
+     sandbox"; the watcher stayed down until a hand restart. So when
+     the recorded holder is DEAD in this pid namespace (the metadata
+     records `pid_ns`), the verdict is `release-pending` and the
+     launcher and `main.sh` WAIT for the release, bounded by
+     `WATCHER_INSTANCE_RELEASE_WAIT` (120 s), re-assessing every
+     second; past the bound the refusal names the local processes
+     still holding the lock open. A holder in another namespace is
+     refused at once, as before. After a *reboot* the lock is stale,
+     detected by a `boot_id` mismatch against the recorded holder.
+     Inspect a holder before deciding with `monitor/watcher/launcher.sh
      --instance-status` or `ng watcher-status`.
    - A **cross-host heartbeat beacon** at
      `monitor/.state/nexus-instance.heartbeat`, because **flock does
@@ -1115,22 +1127,20 @@ measured one (<your-org>/nexus-code#881).
 
 ### Recursion
 
-A skeptic's findings can themselves warrant scrutiny, so recursion is
-bounded by `monitor.skeptic.max_depth` (default 3). A second-pass
-skeptic spawns only on substantive new issues — a `suspect` or
-`refuted` verdict, or findings count >= `monitor.skeptic.findings_threshold`
-(default 1). At the cap, the chain escalates to the operator rather
-than spawning again. Termination is guaranteed: depth strictly
-increments and is capped, so a review chain runs at most `max_depth+1`
-passes.
+Substantive issues (a `suspect` or `refuted` verdict, or findings >=
+`monitor.skeptic.findings_threshold`, default 1) mean the SAME skeptic's
+next pass: wrap-up records a delta owed on the reviewed window and spawns
+nobody. A skeptic of the skeptic is requested only on pushback
+(`--skeptic-contradicted`), bounded by `monitor.skeptic.max_depth`
+(default 3); at the cap the orchestrator decides (<your-org>/nexus-code#2039).
 
 ### Config and action-log
 
 Config knobs (under `monitor.skeptic.`):
 
-- `max_depth` (default 3) — recursion ceiling.
+- `max_depth` (default 3) — depth cap for skeptics of skeptics.
 - `findings_threshold` (default 1; floored at 1) — findings count that
-  justifies a second pass.
+  owes the skeptic's next pass.
 - `enforce_auto_decision` (default true) — `auto` mode refuses a wrap-up
   that records no decision + rationale (set false for advisory-only).
 - `await_timeout_seconds` (default 900) — per-call `await` timeout (the
@@ -1148,7 +1158,7 @@ surprised by the gate.
 
 Action-log events (`monitor/ng log-action`): `skeptic-request`,
 `skeptic-spawn`, `skeptic-verdict`, `skeptic-decision`,
-`skeptic-escalate`, `skeptic-nudge`.
+`skeptic-escalate`, `skeptic-nudge`, `skeptic-next-pass`.
 
 Tests: `monitor/watcher/test-skeptic-channel.sh` (119 assertions: the
 worker await→ack→answer→re-await loop, the DONE terminal exit, atomic-
@@ -1552,7 +1562,7 @@ instead of eight.
 | `ng reply <issue> [--repo <owner/name>] [--body-file <path>]` | Post a comment (body from `--body-file` or stdin). `--repo` overrides the cwd-derived target (useful when running from a worktree whose `origin` points at the code repo, not the issue repo). | comment URL |
 | `ng close <issue> [--comment <text>]` | Optional comment, then close. | `CLOSED` |
 | `ng issue <issue>` | One-line issue summary. | `#<n> state=<STATE> title=<title>` |
-| `ng upload <local-path> [--issue N] [--repo-path <path>] [--shape pin\|latest] [--message <msg>] [--replace]` | Thin shim over `monitor/upload-asset.sh` — commit a local file (image or report markdown) to the asset repo's `main` branch under `assets/...` and print a SHA-pinned URL suitable for embedding. `--issue N` routes under `assets/N/`; sources under `reports/` auto-cluster to `assets/reports/`; everything else lands at `assets/general/`. `.md`/`.ipynb` get a `blob/<sha>/` URL (renderable page); other extensions get `raw/<sha>/` (embed-friendly). The destination derives from the basename, so a destination that already holds a DIFFERENT asset at the asset repo's HEAD is **refused at exit 5** with no URL (<your-org>/nexus-code#1639): pass `--repo-path <unique path>` to keep both, or `--replace` to overwrite deliberately (SHA-pinned URLs to the old bytes keep resolving). Identical bytes are not a collision. | asset URL pinned to post-push SHA |
+| `ng upload <local-path> [--issue N] [--repo-path <path>] [--shape pin\|latest] [--message <msg>] [--replace]` | Thin shim over `monitor/upload-asset.sh` — commit a local file (image or report markdown) to the asset repo's `main` branch under `assets/...` and print a SHA-pinned URL suitable for embedding. `--issue N` is required and routes under `assets/N/`; without it the upload is refused at exit 8 (no `assets/general/` or `assets/reports/` fallback; project material belongs in its own repo, <your-org>/<your-nexus>#551). `.md`/`.ipynb` get a `blob/<sha>/` URL (renderable page); other extensions get `raw/<sha>/` (embed-friendly). The destination derives from the basename, so a destination that already holds a DIFFERENT asset at the asset repo's HEAD is **refused at exit 5** with no URL (<your-org>/nexus-code#1639): pass `--repo-path <unique path>` to keep both, or `--replace` to overwrite deliberately (SHA-pinned URLs to the old bytes keep resolving). Identical bytes are not a collision. | asset URL pinned to post-push SHA |
 | `ng wrap-up <issue> <report-path> [--trigger-comment <id>] [--repo <owner/name>] [--comment-body-file <path> \| --no-comment] [--retain <reason> \| --no-retain]` | The universal end-of-task hand-off, folded into one verb: (1) upload the report via `ng upload --issue N`; (2) post a comment on `<issue>` — templated body by default (title from H1, one-sentence summary from `## Summary` or first 200 chars), bespoke when `--comment-body-file` is set (substitutes `{{REPORT_URL}}` token, else appends `Full report: <URL>` footer), skipped when `--no-comment` is set. Post-once: a re-run for the same issue + report compares its body with the earlier wrap-up comment (ignoring only the asset-link move); identical posts nothing, different POSTs a NEW comment ending `Supersedes the earlier wrap-up comment: <url>` (`comment=posted-new`). An earlier comment is NEVER edited or re-pointed — it is a historical record whose SHA-pinned link already cites the report as it was (<your-org>/nexus-code#1637). Step (1) passes `--replace`, since a re-run legitimately re-uploads its own report (#1639); (3) rocket-react `--trigger-comment` if supplied; (4) `log-action monitor --event wrap-up`; (5) `log-action monitor --event window-retain` for the source tmux window so the watcher mutes the wrapped row for `monitor.retain_ttl_seconds` (default 24 h) — auto-tagged `wrap-up-<YYYY-MM-DD>` unless `--retain <reason>` overrides; `--no-retain` opts out (close-immediately). Step 5 is silently skipped off-tmux and its failure does not flip exit. (6) when the source window carries a live operator-engagement mark, prints the interactive-wrap clarification: staying engaged is the DEFAULT (follow-up inquiries expected); `ng engaged-done` is the explicit finished-signal. Exit 0 only when every attempted hand-off step (1–4) succeeds; on partial failure exits **1** and prints which steps ok/failed on stderr so the caller can retry. **Exit 3 (<your-org>/nexus-code#862) is NOT a partial failure and must not be retried**: every step succeeded and nothing was published — the report changed (its asset link moved) while the composed body, which quotes `## Summary` alone, is byte-identical to the comment already posted. Re-running reproduces it exactly; only the caller can resolve it (edit the opening of `## Summary` so the composed body differs and re-run — that posts a NEW comment and leaves the earlier one untouched — pass `--comment-body-file`, or post it manually). The action log records `comment=nothing-published` for this case. | per-step status lines on stdout |
 | `ng engaged-done [--window <name>]` | The interactive session's explicit FINISHED-signal (the <your-org>/<your-nexus>#205 state-machine follow-up). Appends an `engaged-done` action-log event for the calling pane's window (or `--window`); the watcher treats it as the engagement-mark invalidation, dropping the window back to the typical wrapped-window cleanup path. A later operator prompt re-engages — the release is never a lock-out. | confirmation line |
 | `ng dashboard get` | Fetch the overview issue body and emit only the content between `<!-- NEXUS_DASHBOARD_START -->` / `<!-- NEXUS_DASHBOARD_END -->`. Caches to `.state/dashboard.md`. | dashboard middle |
@@ -1693,17 +1703,17 @@ another repo's clone under the generic name (<your-org>/nexus-code#1694).
 | Source path | Flag | Asset destination | Printed URL |
 |-------------|------|-------------------|-------------|
 | `figure.png` | `--issue 104` | `assets/104/figure.png` | `.../raw/<sha>/assets/104/figure.png` |
-| `reports/foo.md` (or `*/reports/foo.md`) | (default) | `assets/reports/foo.md` | `.../blob/<sha>/assets/reports/foo.md` |
-| `figure.png` | (default, no `--issue`) | `assets/general/figure.png` | `.../raw/<sha>/assets/general/figure.png` |
+| `reports/foo.md` | `--issue 104` | `assets/104/foo.md` | `.../blob/<sha>/assets/104/foo.md` |
+| any file | (no `--issue`) | REFUSED, exit 8 | none |
 
 Three notable behaviours:
 
 - **`--issue N` routes to `assets/N/`.** Pass `--issue 104` for an
   asset belonging to issue `#104`; per-issue subtrees keep related
   artefacts together.
-- **Reports auto-cluster** at `assets/reports/<basename>` when no
-  `--issue` is given. Sources whose path contains `reports/` keep
-  that placement.
+- **There is no fallback placement.** No `--issue` (or a `--repo-path`
+  outside `assets/<N>/`) is refused with exit 8. 
+  **What may be committed:** only artefacts of ONE GitHub issue, under `assets/<issue-N>/` (figures, reports, rendered exports). No project code, run records, datasets, project docs or secrets: those belong in the project's own repo. `ng upload` without `--issue N` is REFUSED (exit 8). There is no size ceiling except GitHub's hard per-file limit (100 MiB = 104,857,600 bytes, measured at a symlink's target): a larger file is REFUSED (exit 9) before anything is staged; publish it as a release asset instead (`gh release create <tag> <file> --repo <asset repo> --latest=false`; ask the orchestrator first). See <your-org>/<your-nexus>#551.
 - **SHA-pinned by default.** Use `--shape latest` to emit a
   `main`-branch URL when you want "current head" semantics instead
   of a permalink.
@@ -1912,7 +1922,7 @@ run" section + [`BOT_SETUP.md`](BOT_SETUP.md). The skeleton:
      relay. Pick whatever SMTP accepts your cluster's mail without
      auth.
 5. Verify the wiring per `BOT_SETUP.md`'s "Verify" section
-   (`ng issue 1`, `ng preflight`, `ng upload README.md`).
+   (`ng issue 1`, `ng preflight`, `ng upload README.md --repo-path 0/preflight-README.md`).
 
 Every helper (`monitor/watcher/main.sh`, `monitor/mint-token.sh`,
 `monitor/notify.sh`, `monitor/upload-asset.sh`) reads values via
@@ -2533,8 +2543,34 @@ monitor/svc.sh stop   <name>     # TERM the supervisor's process group;
                                  #   records a stop request: no auto-restart,
                                  #   row reads STOPPED until start/restart
 monitor/svc.sh restart <name>    # restart watcher == launcher.sh --replace
+monitor/svc.sh hold   <name> --reason "<why>"
+                                 # freeze as-is (stops nothing): no automatic
+                                 #   start/restart; start/restart exit 77
+                                 #   without --force; row pinned, HELD
+monitor/svc.sh release <name>    # end a hold (starts nothing)
+monitor/svc.sh lint              # rows with relative workdir/logfile/launch
 monitor/svc.sh logs   <name>     # tail -F the service's log(s)
 ```
+
+**Probes never block the screen** (<your-org>/nexus-code#1938). Measured
+2026-10-23 at load ~91: one serial `status` render took 82.7 s over 22
+services (healthchecks 31 s, detached-cwd tree walks 33 s), and the
+cockpit, which read one key between renders, looked frozen. Every probe now
+runs as a job writing a record to node-local tmp (`XDG_RUNTIME_DIR`, else
+`TMPDIR`, else `/tmp`; never the project tree). `status` runs them in
+parallel (`SVC_PROBE_JOBS`, default 6) under one total deadline
+(`SVC_STATUS_DEADLINE`, default the per-row healthcheck bound + 25 s); a row
+whose probe did not finish reads `UNKNOWN`, never `DOWN` (22 services: 21.8 s
+at load ~87). The cockpit's background prober re-probes each service every
+`SVC_PROBE_INTERVAL` (30 s) and the fs/core rows every `SVC_REFRESH`; the
+foreground repaints from the records once a second, answers a key at once,
+and runs with cwd `/`. A record older than `SVC_RESULT_STALE_SECONDS`
+(default 2 x interval + healthcheck bound; core rows `SVC_CORE_STALE_SECONDS`,
+30) renders `STALE` with its age and last verdict; a row with no record yet
+reads `PENDING`. `r` re-probes everything now. The prober takes keys
+round-robin, and a probe older than `SVC_PROBE_HUNG_SECONDS` (2 x the
+healthcheck bound + 20) stops holding a slot, so neither a hung check nor
+the fs/core rows can starve the others (#1947).
 
 `up` delegates to `bootstrap-recover.sh` (watcher + services +
 last-snapshot workers) and
@@ -2607,6 +2643,31 @@ inside `work/<project>` reach the root server through
 `labsh-root.sh notebook attach nb.ipynb --kernel-name proj-<project>`,
 then `labsh-root.sh kernel exec -n nb.ipynb 'CODE'`.
 
+**Scratch working directory (<your-org>/<your-nexus>#560).** The root
+session runs in `/shared-scratch/<lab>/<user>/nexus-jupyter-<nexus>-<hash>`
+(`monitor/jupyter-root-dir.sh path`), a mode-0555 directory holding only
+symlinks: `.jupyter -> work/.jupyter`, `work`, `reports`, `data`,
+`figures` (each `-> $NEXUS_ROOT/<same name>`, only if the target exists;
+never `secrets/` or `monitor/`). It is the registry workdir, so neither
+the supervisor nor the server sits on the nexus mount that goes
+read-only. All state (token, kernelspecs, server pin, runtime, logs)
+stays in `work/.jupyter`, so a /shared-scratch purge (30 days from creation)
+loses nothing: `jupyter-root-dir.sh ensure` re-creates the directory and
+its links at activation, on every supervisor tick and before recovery
+launches it. The server runs with `ServerApp.root_dir=$NEXUS_ROOT`
+(labsh maps notebook paths against it, after resolving symlinks) and
+`FileContentsManager.root_dir=<scratch dir>` (the browser view); because
+link names mirror `$NEXUS_ROOT`, both give a notebook the same API path,
+so `labsh-root.sh` attach/exec and saves through `work/` hit the real
+files. `NEXUS_JUPYTER_ROOT_DIR=none` keeps the old layout (rooted at
+`work/`); re-running `jupyter-up.sh --root` migrates the row either way.
+Upgrade path: a clone already running the old layout is not touched at
+pull (a still-serving server is adopted in place). The next launch with no
+live server (`svc.sh restart jupyterlab`, watcher revival, boot) moves the
+row via `_recover_jupyter_root_layout` in bootstrap-recover.sh; a scratch
+root that cannot be prepared keeps or returns it to `work/` with one
+WARNING.
+
 **Lifecycle.** Activation ensures a project kernel (`labsh kernel
 add`, reusing an existing `./.venv`), writes a `jupyter-<project>`
 row into `services.registry`, and launches
@@ -2674,6 +2735,7 @@ monitor/watcher/test-integration/test-jupyter-service-real.sh`
 | `services.registry.example`  | Annotated template for the operator-local `services.registry` (gitignored): one TAB-separated `name⇥workdir⇥launch-cmd⇥healthcheck` line (plus an optional 5th `⇥logfile` for the `svc.sh` cockpit) per infra service that `bootstrap-recover.sh` should bring back. Also the source of truth for which windows the idle-sweep exempts as infra (not dead workers) | yes |
 | `jupyter-up.sh`              | One-command activation of a labsh JupyterLab as a registry-managed service. Per-project: ensures kernel (`labsh kernel add` / `--venv` register), maintains the `jupyter-<project>` row. `--root`: the single work-root session `jupyterlab` with all project kernels via the crawl. Launches via `recover_service`, waits healthy, prints the URL with its token redacted (full URL in the 0600 `.state/services/<name>.url` file svc.sh also writes) + agent quickstart. `--down` deactivates (stop + deregister), `--status` one-liner. See "JupyterLab as a service" above + `skills/nexus.jupyter/SKILL.md` | yes |
 | `jupyter-kernel-crawl.sh`    | Shallow `work/*/` sweep for the root session: registers each project venv as kernelspec `proj-<dir>` (`labsh kernel register`), prunes `proj-*` specs whose interpreter is gone, refuses name collisions. Idempotent, flock-guarded, per-project failures never abort the sweep | yes |
+| `jupyter-root-dir.sh`        | The root session's scratch working directory (`path` / `ensure` / `is-managed`): a 0555 dir of symlinks (`.jupyter`, `work`, `reports`, `data`, `figures`) on /shared-scratch, re-created idempotently after a purge (<your-org>/<your-nexus>#560) | yes |
 | `labsh-root.sh`              | Project-agent door into the root session: exports `JUPYTER_CONFIG_DIR`/`JUPYTER_DATA_DIR` at the work root and execs labsh, so attach/exec/url work from inside any `work/<project>` | yes |
 | `labsh-supervised.sh`        | Foreground watchdog a `jupyter-*` registry row launches: probes `jupyter-health.sh` every `LABSH_SVC_INTERVAL` s, bounces the labsh server after `LABSH_SVC_FAILS` consecutive failures, persists actual port/scheme to `.jupyter/labsh-service.env`, adopts hand-started servers, runs the optional `.jupyter/labsh-service.periodic` hook async every `LABSH_SVC_PERIODIC_EVERY` intervals, TERM → `labsh stop`. Tests: `watcher/test-jupyter-service.sh` | yes |
 | `jupyter-health.sh`          | Authenticated healthcheck for a project's JupyterLab: curls `/api/status` with the project's `.jupyter/token` at the port recorded in `.jupyter/labsh-service.env`. Registry healthcheck AND the watchdog's probe — one implementation | yes |
@@ -2698,6 +2760,7 @@ monitor/watcher/test-integration/test-jupyter-service-real.sh`
 | `watcher/test-unstick.sh`    | Mock-tmux unit tests for `_unstick.sh` (run: `bash monitor/watcher/test-unstick.sh`) | yes |
 | `watcher/test-snapshot-github.sh` | Mock-gh unit tests for `_github.sh` (run: `bash monitor/watcher/test-snapshot-github.sh`) | yes |
 | `watcher/test-snapshot-github-failure.sh` | Mock-gh unit tests for the detect-and-react path in `_github.sh` (rate-limit sentinel, backoff, expiry) (run: `bash monitor/watcher/test-snapshot-github-failure.sh`) | yes |
+| `watcher/test-hb-rmw.sh` | The worker heartbeat's ONE locked read-modify-rename (`_hb_rmw.sh`, #1935): the four real writers (launch hook, `worker-heartbeat.sh busy`, `declare-wait.sh`, `declare-no-wait.sh`) driven concurrently in the shapes measured losing rows, plus the lock's location, re-entrancy, a SIGKILLed holder, and the loud compare-and-swap fallback on a lock timeout (run: `bash monitor/watcher/test-hb-rmw.sh`) | yes |
 | `watcher/test-deliveries-race.sh` | Mock-curl unit tests for the deliveries durable queue (`_append_to_deliveries_queue` / `_drain_deliveries_queue` in `_deliveries.sh`). Covers the multi-tick overwrite race, cumulative-emit semantics, drain idempotency, and the drain-then-new-event interleaving (run: `bash monitor/watcher/test-deliveries-race.sh`) | yes |
 | `watcher/test-cc-version.sh` | Unit tests for the effective-version resolver `_cc-version.sh` (floor-plus-local-pin, #226): floor extraction, local-pin path resolution / trim / blank-handling, `effective = local-pin else floor`, atomic write round-trip, and gate-baseline wiring (the gate fires against the effective version, not the lagging floor) (run: `bash monitor/watcher/test-cc-version.sh`) | yes |
 | `_cc-version.sh`             | Shared resolver for the EFFECTIVE Claude Code version (floor-plus-local-pin, #226). `effective = local-pin (monitor/.state/cc-version-local) else package.json floor`. Read by `install-claude-local.sh` (install + verify) and the watcher gate baseline (`_v2_task_cc_version_check`). Atomic local-pin write. | yes |
@@ -2733,6 +2796,7 @@ monitor/watcher/test-integration/test-jupyter-service-real.sh`
 | `.state/cold-boot-dropped-workers.delivered` | Delivery marker for the manifest above. Delivery is gated on the manifest being strictly NEWER than this marker, so a later cold boot re-arms it with no bookkeeping to reset. | no |
 | `.state/engagement-log.tsv`  | One row per worker window the watcher has ever observed in `busy` / `user-typing` state: `<window>\t<last-engagement-epoch>`. Consulted by `_idle_probe.sh` for both the idle-pool entry gate (`now - engagement_epoch` is the worker's idle age when a row exists; otherwise fall back to `now - #{window_activity}`) and the retain-consume gate (engagement past `retain.ts` consumes the retain). Replaces direct comparisons against `tmux #{window_activity}` in both places; see issue #111. Append-mostly; at-most-one row per window. | no |
 | `.state/user-prompt/`        | Per-window "last user-prompt submitted" stamp `<window>` (`<epoch>\t<session-id>`), written by `worker-heartbeat.sh` from the worker's `UserPromptSubmit` hook. THE operator-engagement trigger (issues #196, #201): `_idle_probe.sh` attributes each new stamp to the operator or the orchestrator via the machine-input rule — no pane content involved. Pruned with the window by the per-cycle disappearance pruner. | no |
+| `.state/hb-lock-fallback.tsv` | One row per heartbeat write that could NOT take its lock (`<epoch>\t<writer>\t<file>\t<reason>\t<outcome>`), written by `_hb_rmw.sh` (#1935). Every writer of `.state/heartbeat/<window>.json` (the launch hook, `worker-heartbeat.sh`, `declare-wait.sh`, `declare-no-wait.sh`) serialises on an flock on host-local tmpfs (`/dev/shm/nexus-hb-locks-<uid>/`, else `/tmp/…`; `NEXUS_HB_LOCK_DIR` overrides). On a timeout (`NEXUS_HB_LOCK_WAIT`, 15 s) it falls back to compare-and-swap with a read-back, and records the outcome here; `UNVERIFIED` means the update may be lost. An empty or absent file is the healthy state. | no |
 | `.state/paste-verdicts/`     | Per-paste sidecar `<window>.<paste-epoch>` (`rc=`/`window=`/`epoch=`/`outcome=`), written by `paste-followup.sh` step 3b and read by `_idle_probe.sh`'s `paste-unconfirmed` detector (issue #665). Carries the SENDER's own confirmation verdict forward — `rc=0` submitted (a transcript submission was OBSERVED at paste time), `rc=3` could not establish either (text plausibly QUEUED behind an in-flight turn), `rc=4` established non-submission (the #507 defect, the true positive). Keyed by the SAME epoch stamped into `machine-input.tsv`, so sender and watcher cannot disagree about which paste a verdict belongs to; a sidecar rather than a fourth TSV column because that ledger is positional and its >200-line compaction keeps one row per window. Without it the watcher re-derived consumption minutes later through a session-id that may have rotated, and told the operator "no submission found in the transcript" about pastes the sender had watched submit — 11 false positives / 0 true positives on 2026-08-02. Only `rc=0` suppresses the flag; `rc=3` and a missing sidecar degrade to `unknown` (never `no`), so a genuinely lost paste stays catchable. Pruned with the window by the per-cycle disappearance pruner, plus a 7-day age sweep. | no |
 | `.state/watcher-unstick.log` | Auto-unstick action log (one line per detection / send-Enter / backoff / cascade / heads-up / ack) | no |
 | `.state/unstick/`            | Per-window-per-case fingerprint + retry counters + pre-action pane captures (audit trail) AND case-B session state: `ratelimit.reset.epoch`, `ratelimit.cascade.epoch`, `ratelimit.last-wait.epoch` | no |
@@ -2923,3 +2987,5 @@ bash -c "grep -ohE '\"\\\$_cfg\" [a-z][a-z0-9_.]+' monitor/watcher/_config.sh | 
 | `NEXUS_EMAIL_TO`              | `notifications.email.address`             | narrowing only: the same address or empty (never redirects) |
 | `NEXUS_SMTP_HOST` / `NEXUS_SMTP_PORT` | `notifications.email.smtp_host` / `.smtp_port` | outbound SMTP relay  |
 | `NEXUS_ASSET_REPO`            | (upload-asset.sh only)                    | repo for `upload-asset.sh` commits     |
+| `NEXUS_AGENT_SHELL`           | (agent launchers only)                    | `inherit` = keep Claude Code's own shell detection; a path = try that bash first. Default: first bash >= 4 exported as `CLAUDE_CODE_SHELL` (`shellenv/agent-shell.sh`, #1949) |
+| `NEXUS_AGENT_SEARCH_TOOLS`    | (agent launchers only)                    | `shell` = do not pass `--allowedTools=Grep,Glob`, keeping the harness's embedded ugrep/bfs `grep`/`find` (#1949) |

@@ -69,7 +69,7 @@ _close_inherited_locks() { :; }
 OUT=$(mktemp)
 # BOTH outcomes are reachable and the choice between them is a RACE — measured
 # over 8 identical trials (3 s render, 1 s budget): rc 124 every time, 2 runs
-# left 0 bytes and 6 left the final line, because `_run_bounded` issues
+# left 0 bytes and 6 left the final line, because `_run_bounded` used to issue
 # `pkill -P` first (killing the render's child) and the render's own shell can
 # reach its next write before the following `kill` arrives. So this asserts the
 # two outcomes SEPARATELY with renders that make each deterministic, rather than
@@ -109,6 +109,28 @@ _control() { printf 'busy | idle | retained\n'; }
 _run_bounded 6 "$OUT" _control; rc=$?
 [[ "$rc" == "0" && -s "$OUT" ]] && ok "the control completes: rc 0, output present" \
                                || bad "control failed: rc=$rc out=[$(cat "$OUT")]"
+
+# Payload stderr reaches the watcher log, not /dev/null (#1995); a timeout kill
+# takes the whole process group, grandchildren included (#2081). Mutation: put
+# `2>/dev/null` back or `pkill -P` alone, and these two go red.
+_LF=$(mktemp); LOGFILE=$_LF
+_noisy()  { echo 'prelude: 2 unprobed of 9 (budget)' >&2; printf 'x'; }
+_run_bounded 6 "$OUT" _noisy; rc=$?
+grep -q 'prelude: 2 unprobed' "$_LF" && [[ "$(cat "$OUT")" == x ]] \
+    && ok "payload stderr lands in LOGFILE, stdout stays in the outfile" \
+    || bad "stderr/stdout split wrong: log=[$(cat "$_LF")] out=[$(cat "$OUT")]"
+_PIDF=$(mktemp)
+_PGF=$(mktemp)
+_deep() { ( ( sleep 31.4159 & echo $! > "$_PIDF"; wait ) & ps -o pgid= -p "$BASHPID" > "$_PGF"; wait ) & wait; }
+_run_bounded 1 "$OUT" _deep; rc=$?
+sleep 0.3; _gp=$(cat "$_PIDF" 2>/dev/null)
+[[ "$rc" == 124 && -n "$_gp" ]] && ! kill -0 "$_gp" 2>/dev/null \
+    && ok "a timeout kills the grandchild too (rc 124)" \
+    || { bad "grandchild $_gp survived or rc=$rc"; kill "$_gp" 2>/dev/null; }
+[[ "$(tr -d ' ' < "$_PGF")" == "$(ps -o pgid= -p $$ | tr -d ' ')" ]] \
+    && ok "the payload never leaves the caller's process group" \
+    || bad "payload pgid [$(cat "$_PGF")] differs from the caller's"
+unset LOGFILE; rm -f "$_LF" "$_PIDF" "$_PGF"
 rm -f "$OUT"
 
 echo "=== A2. an emit whose prelude was killed SAYS SO where the line would be ==="
@@ -585,7 +607,7 @@ else bad "row survived: [$(cat "$sf")] — the tracker DOES need a reaper; revis
 # This is the same protection this branch relied on elsewhere, and it is not
 # decoration: `test-summary-honesty-manifest` flagged this very file as
 # `ledger=no::count=none` when it was first written.
-_EXPECTED_ASSERTIONS=122
+_EXPECTED_ASSERTIONS=125
 _ran=$(( PASS + FAIL ))
 if (( _ran == _EXPECTED_ASSERTIONS )); then
     printf '  PASS: every declared assertion executed (%d)\n' "$_EXPECTED_ASSERTIONS"; _th_pass

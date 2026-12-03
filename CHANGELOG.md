@@ -10,6 +10,178 @@ for the current release convention.
 
 ## [Unreleased]
 
+### Added — `ng scan-print`, opt-in upload scan gate (#2143 #1992 #2132 #2006 #1990)
+
+- **`ng scan-print <patterns> <file> [range]` counts matches before printing; `github.upload_scan_patterns` (unset by default) makes `ng upload` and `ng wrap-up` refuse a matching text file.** Floor token sentence, close-reason rule and corrected cc-harness reasons ride along.
+
+### Fixed — job-new: a `$?` capture must read its step; `--end-verdict` matches `REHASH END` at line start (#2051, #2146)
+
+- `--check` refuses `$?` captures that read an `&&` / `||` list or a pipeline without `set -o pipefail` (rules LIST and PIPE); `--end-verdict` counts only lines that START with `REHASH END `, so a payload sentence quoting the words no longer turns a clean run INVALID.
+
+### Fixed — watcher and services: loud, bounded, no wrong restart (#2081 #2070 #2031 #1995 #1993 #1985 #2055 #2065 #2037 #2028 #2054 #2053 #2030; part of #2049)
+
+- **`_run_bounded` kills the payload's process tree (it stays in the watcher's own group)** and sends its stderr to `watcher.log` (the `prelude: N unprobed` line now lands). rc semantics and stdout capture are unchanged.
+- **compose_emit logs each after-paste step with its elapsed seconds** (`compose_emit step <name>: +Ns`).
+- **The prelude's `awaiting-input` count ignores `idle_prompt` rows.** `test-probe-prefetch` S2 reads UNMEASURED when it observes no probe span.
+- **`bootstrap-recover.sh` swaps the orchestrator into its home index** when another window holds it (nothing killed).
+- **Service health:** a supervisor in another pid namespace is healthy when its check passes and is escalated, never restarted, when it fails; a harness I/O error on the check's own stderr file reads UNKNOWN, not DOWN.
+- **`jupyter-kernel-crawl.sh` registers only venvs that already contain ipykernel and never installs.** `uv-builds-gc.sh` header states NO-PRUNE; `nexus.services` §4 says the supervisor loop must tick.
+
+### Changed — job-new floor v4: regenerate v3 jobs (#2066 #2123 #2133 #2120 #2080 #2089 #2078 #2130 #2023 #2040 #2033)
+
+- **`--check` refuses a v3 job: regenerate it with `ng job-new new`.** v4: the outer shell hashes the script against argv 1 before the re-exec; one `fin` prints the rc check, the NETFB count and `END rc=` on every exit (a STEPS `exit` included); the planted `$OUT/netfb-plant.log` is gone; `NEXUS_BOT_PRIVATE_KEY_PATH` is unset by default (the sandbox injects it) and `--unset NAME` adds more, no default `--allow`; `--check` no longer compares `--exclude` with the config; `--check` lists pins over 1 GiB as `pins=NOT-CHECKED` instead of hashing them; a job dir directly under `work/` and a script over 120 KiB are refused.
+
+### Added — pane-state side-by-side log: the hook view next to the screen view (<your-org>/<your-nexus>#559, weak point 5)
+
+- **`monitor/pane-state.sh` writes every verdict, with the state the hook records give and the state the screen gives, to `monitor/.state/pane-state-shadow/<day>.tsv`.** The hook view comes from the new `monitor/_hook_view.sh`: the newest of the heartbeat, pending-tool, turn-failure and over-limit records decides (`busy`, `idle`, `blocked`, `failed`, `over-limit`). A detached child writes the row, so no caller waits; stdout, stderr, rc and every verdict are unchanged (pinned over the whole fixture manifest). `NEXUS_PS_SHADOW=0` turns it off; `run-tests.sh` sets that so suites never log into a live state dir. Files older than 14 days are pruned.
+- **`monitor/pane-state-shadow-report.sh`** prints agreement per hook state, the hook x screen matrix, and each disagreement kind with its window count and hook-event age.
+- **`docs/reference/pane-state-sources.md`** names the seven cases that stay screen reads (dialogs before any hook, menus and overlays, the input box, queued input, the Esc interrupt, busy sub-conditions, a logged-out session) and the rule for switching a state's primary source to the hooks. No source is switched by this change.
+
+### Added — per-window READ ALLOW-LIST fence: `spawn-worker.sh --read-allowlist <file>` (<your-org>/<your-nexus>#557)
+
+- **A PreToolUse hook (`monitor/hooks/read-allowlist-guard.sh`, checker `.py`) refuses `Read`, `Grep`, `Glob`, `Bash` and `Monitor` calls whose path lies outside a per-window list of absolute path prefixes.** Off by default: it acts only where `NEXUS_READ_ALLOWLIST` is set, which `spawn-worker.sh --read-allowlist <file>` exports into that window's launcher (and re-exports on `--resume` from `monitor/.state/read-allowlist/<window>`). A window spawned without the flag gets a launcher with no fence text. Claude Code harness only (`--harness codex` with the flag exits 33; an unreadable or empty list exits 32).
+- **Mechanical fence against ACCIDENTAL reads, not a security boundary.** Bash analysis is best effort (no shell parse); the header of the hook and `test-read-allowlist-guard.sh` section E list what it cannot see. Fail-closed once fenced (unreadable list, no python3).
+- **Tamper-evident, not tamper-proof.** Spawn pins the list's sha256 (`NEXUS_READ_ALLOWLIST_SHA256`, also in `monitor/.state/read-allowlist/<window>`); a changed list refuses every call and `--resume` refuses (exit 34). Edit/Write/NotebookEdit and Bash writes (redirections, `tee`/`cp`/`mv`/`rm`/`sed -i`) to the list, its record, the refusal log, the hook and `worker-settings.json` are refused. Every refusal is appended to `monitor/.state/read-allowlist-refusals/<window>.log` (TSV: time, window, tool, path as written, path as resolved, reason), which the fenced window cannot read.
+- **Blast radius:** the hook is registered for every worker; with `NEXUS_READ_ALLOWLIST` unset its first statement drains stdin and exits 0 (no python, no file, no state dir touched), pinned by tests for missing python3, missing/unreadable checker and absent state dir.
+- Hooks fire for in-process sub-agent tool calls (measured against the real binary), so a sub-agent of a fenced window is fenced too.
+- **Narrowed implicit admission (<your-org>/nexus-code#2101).** The fence admits `monitor/` (never `monitor/.state/`, which needs an explicit list entry) and `skills/` implicitly; `$TMPDIR` and `locals/` are opt-in via `spawn-worker.sh --read-allow-tmp` / `--read-allow-locals` (with `--read-allowlist`; recorded on line 3 of the resume record, exported as `NEXUS_READ_ALLOW_TMP` / `NEXUS_READ_ALLOW_LOCALS`).
+- `monitor/watcher/test-read-allowlist-guard.sh`: planted reads per tool, ~50 bypass attempts, the known-undetected cases pinned, spawn-worker launcher cases.
+
+### Changed — `ng job-new` floor v3: no job python writes bytecode (BYTECODE r1)
+
+- **Every generated job exports `PYTHONDONTWRITEBYTECODE=1` (readonly) before its first step** (the desk's floor rule, 2026-11-12: a shared venv's `__pycache__` changed during an unrelated job). The floor's own watchdog calls run `python -B -I`.
+- **`--check` FAILs STEPS that undo it**: any mention of the name (assignment, prefix assignment, `unset`, `env -u`, a `python -c` that pops it), `env -i` / `env -` / `env -S`, a non-literal `env -u` target, and a python run with `-I` or `-E` (which ignore every `PYTHON*` variable) without `-B`.
+- **Lanes with `python -I` steps must use `-B -I` when they regenerate on floor v3** (orchestrator ruling, 2026-11-12): `-I` and `-E` ignore the exported variable, so `-I` alone still writes `__pycache__` into a shared venv, and `--check` refuses it.
+- **Floor v2 is refused by name** (`floor v2 does not export PYTHONDONTWRITEBYTECODE=1 … regenerate`); a floor version never changes once released.
+- `test-job-new.sh` group B: the floor cases, 13 refusals, a runtime import that writes no `__pycache__` (with its potency control), and five mutants of job-new (one per rule) that each accept what the subject refuses.
+
+### Added — `ng job-new new --rev`: rebuild a job without touching its run records (#2043)
+
+- **`--rev` writes the next free `<stem>-r<N>/`** beside the job dir (N one above the highest revision present, the plain dir being revision 1), created exclusively, and prints `JOB-NEW REV <dir>`. An existing dir is never touched. Not with `--force`, not for a family member.
+- **The "exists" refusal now names `--rev`**, so the safe route is the suggested one.
+- **`--force` refuses while the job dir holds any `out-*` entry** (a run's records): it never stands in for deleting them.
+- `test-job-new.sh` group V: the refusals, r2/r3/r8 numbering, an untouched-dir predicate (types + sha256 of every entry), and three mutants (no record guard, next = highest, no `--rev` in the message) that each do what the subject refuses.
+
+### Changed — worker floor: decide-then-tell, and tool mechanics on demand
+
+- **Workers decide routine choices themselves and tell the orchestrator after** (operator request, 2026-11-11). The floor lists what a worker decides alone and what still escalates (served/frozen stores, unauthorised pushes and merges, sealed material, secrets, scope, operator decisions, conflicting rulings), and says "before you ask, look". Deciding changes who chooses, not which gates run: a workspace's submit, push and serve gates and its CI budget still apply.
+- **Ship small, ship often** (operator request, 2026-11-11), in the floor and in `CLAUDE.md`: hosted resources update hourly to daily, deploys are small and independent, no serving freeze lasts over a few hours (own mirrors instead), and every served change is reversible with its own check. Review is scaled to risk. Served-store safety rules are unchanged.
+- **In-session interpreter calls run under a memory cap and a timeout; plain text tools and a bare `bash -n` on your own files need neither**, unless the file is served data or a protected path (orchestrator ruling, 2026-11-11).
+- **A Slurm job runs archived or pinned copies of its code**, never working-tree files an agent may edit mid-run (orchestrator ruling, 2026-11-11).
+- **Where the memory dir has a `topics.md`, a lesson is one line in `MEMORY.md`**, never a new memory file (operator ruling, 2026-11-11).
+- **A worker may ask a peer worker for facts by `SendMessage`, never re-task one** (supersedes "Upward only"; noted in `floor-long-form.md`).
+- **Tool and sandbox mechanics moved verbatim out of the floor** into `skills/nexus.worker-defaults/reference/on-demand.md`, by trigger: Slurm job-script traps, async-run and longjob detail, sub-agent briefs, `bash -c`, `| head` searches, `ng send UNKNOWN`, Artifacts on GitHub, tmux socket and mutation-gate, Codex. The floor names each section. Safety and shared-infrastructure rules stay in the floor. **Ship `on-demand.md` together with the floor**: any sync of skills into a nexus root must carry both in one step, or the floor points at a missing page.
+- **Floor: 123 → 124 lines, 8,290 → 8,277 characters.** About 3,600 characters of tool mechanics left; the requested rules came in.
+- `test-worker-floor-content.sh` and `test-worker-floor-synthetic-fixtures.sh` now pin moved rules in the page, check that every section the floor names exists, and refuse workspace vocabulary in the generic floor, page and `CLAUDE.md` paragraph.
+
+### Added — remote channel: file upload and channel-created bare git repos (#1963)
+
+- **New forced-command verbs**, OFF for every key until the sandbox operator grants one key (`ng remote transfer grant --principal P --fingerprint SHA256:…`):
+  - `file put <slug> < data`, `file list` and `file rm <slug>`;
+  - `repo init <name>` and `repo list`;
+  - `git-upload-pack` and `git-receive-pack` on repos the channel created.
+- **The grant is per key.** The forced command checks it against the key sshd reports for the session, so `remote-sshd-supervised.sh` now passes `ExposeAuthInfo=yes`. Restart `nexus-remote-ssh` once after upgrading; until then transfer refuses with exit 15.
+- **Confinement lives in `monitor/remote-transfer.py`**:
+  - It holds a per-client store, `<state>/remote/<principal>/{files,repos}`, and resolves everything by directory fd with `O_NOFOLLOW`.
+  - It refuses symlinks, including one swapped in mid-upload, FIFOs and special files. Uploads are `0600`.
+  - Repos are bare, with no hooks (`core.hooksPath=/dev/null`, no `hooks/`), `receive.fsckObjects` and `receive.maxInputSize`.
+  - Git runs only on a repo the channel registered, after its config and layout verify.
+  - There is a per-file limit and a per-client quota.
+- **Everything is audited** in `forced-command.log` and in a per-client ledger. Uploads are data: nothing executes them or acts on them by itself.
+- **Tests and docs:**
+  - `test-remote-transfer.sh` covers the attack cases. `test-remote-transfer-sshd.sh` is the real-sshd round trip (SLOW).
+  - `test-remote-forced-command.sh` covers the new bash arms.
+  - The verbs are documented in `nexus.remote-access` RUNBOOK §"File and repo transfer".
+
+### Changed — bundle 45: the slow filer, round 2 (#1953) and the #1951 skeptic follow-ups (#1952)
+
+- **The tmux shim stops paying a second round trip on read-only calls** (#1953 item 1).
+  - The `show -s command-alias` table is cached per server, for calls made only of read-only built-ins with no global flag.
+  - The cache is invalidated BEFORE the exec of every call that is not read-only, through any copy of the shim. An entry is trusted only after a settle window (5 s), and for at most `NEXUS_TMUX_ALIAS_CACHE_TTL` (30 s).
+  - A write that bypasses the shim (`/usr/bin/tmux`, `TMUX_UNWRAPPED=1`) is not seen for up to that TTL. This is stated in the shim's WHAT THIS DOES NOT GUARANTEE. `NEXUS_TMUX_ALIAS_CACHE=0` turns the cache off.
+  - Measured on the agent path, `list-windows`, n=60, load 101–143: p50 1115 → 545 ms.
+  - The five PATH-front shims run `/bin/bash` instead of `env bash`. That removes 22 failed execs per call on the agent PATH, and one fork is gone from the shim's hot path.
+- **A pane-state probe makes two tmux calls instead of four** (#1953 item 2).
+  - The scoped and cross-session window lists are one command list. The five fields and the capture are another.
+  - Any failure, or a reply the parse does not recognise, falls back to the separate calls exactly as before.
+  - The result is checked against a real tmux server, including a key that is ambiguous across sessions (`test-pane-state-combined-read.sh`), and pinned by count (`test-perf-fastpaths.sh`, #1953 item 4).
+- **idle_section records its own timing** (#1953 item 2). There is one line per sweep in `idle-section-timing.tsv`: probes, probe sum, p50 and max, wall and load1. A sweep the watchdog killed is recorded by the next one as `complete=0`.
+- **Instrumentation for the next measurement** (#1953 item 6):
+  - a `preflight-start` row on retire-preflight, paired with its gate rows by `run=`;
+  - the comment's `created_at` in `emit-history/*.meta`, carried in a per-comment sidecar, with no new API call;
+  - `load1` on every scheduler `async-done` row.
+- **#1952**
+  - F1: the instance-lock replace test pins the NEW holder's pid.
+  - F2: the detached-cwd walk also walks the labsh server adopted after a REPLACE hand-off.
+  - F3: a bounded settle in the mcp-helper M0 fixture.
+  - F4: the survivor sweep signals only a pid whose start time still matches its snapshot.
+
+### Changed — #1949: agents run bash with real `grep`/`find`; always-loaded instructions cut by about 70%
+
+- **Every launched agent runs its Bash tool under bash.** Orchestrator, workers and bootstrap get it via `CLAUDE_CODE_SHELL` from `monitor/shellenv/agent-shell.sh` (first bash >= 4; `NEXUS_AGENT_SHELL=inherit` opts out). An operator's zsh and `~/.zshrc` no longer leak into agents.
+- **Grep and Glob are named at launch** (`--allowedTools=Grep,Glob`). Claude Code then stops shadowing `grep`/`find` with its embedded ugrep/bfs, so the shell gets GNU `grep` and `find` again (measured on 2.1.309). `NEXUS_AGENT_SEARCH_TOOLS=shell` opts out.
+- **The footgun hook skips its zsh-only rows** (`zsh-word-split`, `nullcmd-redirect`) for a bash agent, and its bfs row (`find-newer-time`) when the tools are restored.
+- **`CLAUDE.md`: 1,473 → 202 lines** (~23k → ~2.7k tokens), as one-line rules. The full entries, all 29 executed blocks included, moved verbatim to `docs/reference/agent-traps.md`. Their suites and manifests now read that file.
+  - `test-claude-md-entry-budget.sh` now budgets the whole file (`file_lines_ceiling=230`).
+- **Worker floor: ~7.3k → ~1.8k tokens.** The long form is kept in `skills/nexus.worker-defaults/reference/floor-long-form.md`.
+- **Skills.**
+  - Rationale and history sections of seven skills moved verbatim into `reference/` files one level deep: window-cleanup, skeptic, tmux-spawn, worker-defaults, agent-delivery, self-fix, bot.
+  - The `codex` and `remote-access` descriptions were over Claude's documented 1,024-character limit and are rewritten. The `agent-delivery` description is tightened.
+- **Running sessions** keep the shell they started with. The change reaches each agent at its next spawn, `--resume` or respawn through a launcher.
+
+### Changed — bundle 44: supervision is the supervisor's session; watcher replace waits out a released-but-held lock; the #1938, #1946 and #1948 follow-ups
+
+- **A watcher replace no longer leaves the watcher DOWN.** On 2026-10-24 at 05:11, `launcher.sh --replace` reaped the old watcher's whole group. The relaunch, and a revive 15 s later, were then refused: the instance lock was still held, and the refusal named the dead pid as "a cockpit in another sandbox".
+  - A held lock whose recorded holder is dead **in this pid namespace** now reads `release-pending`.
+  - The launcher and `main.sh` wait for it to be released, bounded by `WATCHER_INSTANCE_RELEASE_WAIT` (120 s).
+  - Past the bound, the refusal names the local processes still holding the lock open.
+  - A holder in a foreign namespace is still refused at once.
+- **The service is the supervisor's session** (#1926, #1947).
+  - `svc.sh stop` also stops a daemonized child that left the process group.
+  - `restart` re-supervises the service. If something outside the group and the session still serves, `restart` reports UNSUPERVISED (rc 1) instead of "healthy".
+  - `status` reads such a row as DEGRADED / `none`.
+  - The detached-cwd walk now sees reparented session members.
+  - Orphan reconcile matches an absolute launch path, so it works for supervisors at cwd `/`.
+- **The cockpit prober cannot starve** (#1947 item 3). A hung probe stops holding a slot after `SVC_PROBE_HUNG_SECONDS`, and keys are taken round-robin.
+- **A hold is honoured by `jupyter-up.sh` and `remote-up.sh`** (rc 77). A single launch outside a recovery run no longer leaves a read-only-wait marker behind.
+- **#1946**
+  - `NEXUS_HB_CAS_TRIES` is validated. At 0 the update aborted its caller, and a crafted value was evaluated as arithmetic, which could run a command.
+  - The async-launch hook's rc-75 arm is now tested.
+  - `fd -x` / `fdfind -x` are treated as re-parsers.
+  - The re-parser gate's whole-command false positive is declared.
+- **`ng report-check` cites what `ng wrap-up` accepts.** It used to print the outstanding skeptic arm, which no verdict names, so `wrap-up` refused it every time.
+- **#1948 follow-ups**
+  - A 0x1f inside an obligations field no longer drops a live edge.
+  - The four fast paths now say so when they fall back, and each has a fork-count test (`test-perf-fastpaths.sh`).
+  - A comment correction.
+- **Dev red fixed:** #1948 added `test-longjob-cfg-batch.sh` to the guard-population index without a positive-control row. It now has one.
+
+### Changed — services and the cockpit survive a project-mount repair; recovery honours an explicit hold (#1938)
+
+- **The cockpit never waits on a probe.** One serial `svc.sh status` render
+  measured 82.7 s over 22 services at load ~91 (2026-10-23), and the cockpit
+  read one key per render. Probes now run as jobs writing records to
+  node-local tmp: `status` runs them in parallel under one total deadline
+  (`SVC_STATUS_DEADLINE`; an unfinished row reads `UNKNOWN`, never `DOWN`;
+  21.8 s at load ~87), and the cockpit's background prober refreshes them while
+  the foreground repaints every second, answers keys at once, and runs with
+  cwd `/`. A record past its bound renders `STALE` with its age and last
+  verdict. New knobs: `SVC_STATUS_DEADLINE`, `SVC_PROBE_JOBS`,
+  `SVC_PROBE_INTERVAL`, `SVC_RESULT_STALE_SECONDS`, `SVC_CORE_STALE_SECONDS`.
+- **`svc.sh hold <name> --reason …` / `svc.sh release <name>`.** A hold stops
+  nothing and keeps every automatic path from starting or restarting the
+  service: recovery skips the row, the watcher escalates instead of
+  restarting, version-restart waits, and `start`/`restart` exit 77 unless
+  `--force`. `emit-only` keeps its meaning (no auto-restart after a failure)
+  and recovery still starts emit-only rows, which the tmpfs-guard reporter and
+  nexus-remote-ssh rely on.
+- **Recovery does not launch into a read-only fall-through.** While the project
+  tree refuses a fresh write (a mount repair in progress), a launch waits, once
+  per run and bounded by `NEXUS_RECOVER_LAUNCH_RO_WAIT` (30 s), so a supervisor
+  does not start on the read-only parent mount.
+- **`svc.sh lint`** lists registry rows with a relative workdir, logfile or
+  launch path; `jupyter-up.sh` and `remote-up.sh` refuse to write one.
+
 ### Changed — cc-auto-update deployment gate: the board arms are gone; the board is recorded, not gated on (w239 D13)
 
 `monitor/cc-auto-update-apply.sh` `_deployment_gate` no longer defers on the

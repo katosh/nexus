@@ -137,26 +137,35 @@ tmp="$dest_dir/.$window.$fp.$$.tmp"
 # is a string holding the embedded pending-tool JSON, not a nested
 # object (avoids escaping headaches downstream and keeps the file
 # stable across jq versions).
-if jq -nc \
-    --arg ts             "$ts" \
-    --arg window         "$window" \
-    --arg session_id     "$session_id" \
-    --arg kind           "$kind" \
-    --arg prompt_excerpt "$prompt_excerpt" \
-    --arg tool_context   "$tool_context" \
-    --arg fingerprint    "$fp" \
-    '{
-        ts: $ts,
-        window: $window,
-        session_id: $session_id,
-        kind: $kind,
-        prompt_excerpt: $prompt_excerpt,
-        tool_context: $tool_context,
-        fingerprint: $fingerprint
-     }' > "$tmp" 2>/dev/null; then
-    mv -f "$tmp" "$dest" 2>/dev/null || rm -f "$tmp"
-else
-    rm -f "$tmp"
+# Build + rename as ONE unit, retried through a short read-only blip
+# (your-org/nexus-code#1905): a lost decision is a permission prompt nobody
+# sees. rc 3 = jq could not build it (not retried: not a filesystem failure).
+_de_write() {
+    jq -nc \
+        --arg ts             "$ts" \
+        --arg window         "$window" \
+        --arg session_id     "$session_id" \
+        --arg kind           "$kind" \
+        --arg prompt_excerpt "$prompt_excerpt" \
+        --arg tool_context   "$tool_context" \
+        --arg fingerprint    "$fp" \
+        '{
+            ts: $ts,
+            window: $window,
+            session_id: $session_id,
+            kind: $kind,
+            prompt_excerpt: $prompt_excerpt,
+            tool_context: $tool_context,
+            fingerprint: $fingerprint
+         }' > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 3; }
+    mv -f "$tmp" "$dest" 2>/dev/null || { rm -f "$tmp"; return 1; }
+}
+[[ -r "$root/monitor/_ro_retry.sh" ]] && . "$root/monitor/_ro_retry.sh"
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
+_de_rc=0
+nexus_ro_retry --label decision-emit "$dest_dir" _de_write || _de_rc=$?
+if (( _de_rc == 3 )); then
     echo "decision-emit: jq failed to build $dest" >&2
 fi
 exit 0

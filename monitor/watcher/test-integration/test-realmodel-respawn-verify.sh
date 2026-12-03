@@ -208,6 +208,23 @@ boot_orch() {   # boot_orch <arm>
     cch_control '{"mode":"text","text":"brief acknowledged one two three four five six","drip_ms":500}'
 }
 cur_win() { cch_tmux list-windows -t "$CCH_SESSION" -F '#{window_name} #{window_index}' | awk '$1=="orchestrator"{print $2; exit}'; }
+idle_or_ghost() { local s; s=$(cch_state "$1"); [[ "$s" == idle || "$s" == autosuggest-only ]]; }   # 2.1.328+ paints a "Resend your message" hint after a dead turn (#2093)
+# The `load` arm's settle check. The oversized resume can kill its turn before
+# the mock (see the load arm), and on a 7 GB CI runner 2.1.333 kills it with
+# "API Error: Out of memory · Critical memory usage (2.9GB)": the box then
+# holds the same dead-turn hint as #2093, but pane-state reads it `user-typing
+# input=typed` (MEASURED, CI run 46986820306, both TUI modes; 2.1.317 green on
+# the same runner, job 143021314122). Accept `user-typing` ONLY when the
+# prompt row is that hint and nothing else, so a real draft or a stuck brief
+# still fails. The ctl/drop arms keep the strict idle_or_ghost.
+load_settled() {
+    idle_or_ghost "$1" && return 0
+    [[ "$(cch_state "$1")" == user-typing ]] || return 1
+    # The mark and the hint are separated by a NO-BREAK SPACE (U+00A0, measured
+    # in CI run 46989754929), which [[:space:]] does not match in any locale.
+    grep -q -E '^❯[^[:alnum:]]*Resend your message to try again[[:space:]]*$' <<<"$(cch_capture "$1")"
+}
+CCH_WAIT_WIN_PREDICATES="idle_or_ghost load_settled"   # wait_for prints the observed state + rows for these on a timeout (#2158)
 close_orch() { local w; w=$(cur_win); [[ -n "$w" ]] && cch_tmux kill-window -t "$CCH_SESSION:$w" 2>/dev/null; sleep 1; }
 
 # Per-arm readout of the trace. `verify` = every reading after the readiness
@@ -248,7 +265,7 @@ rv_brief "$CCH_DIR/b-ctl" ctl
 echo "0 none" > "$CCH_DIR/fault"
 r0=$(nreq); s0=$(nrec)
 cch_with_tmux_env _drive "$SID" "$CCH_DIR/b-ctl"; rc=$?
-wait_for "ctl: the respawned pane returns to idle" 40 -- cch_state_is "$(cur_win)" idle
+wait_for "ctl: the respawned pane returns to idle" 40 -- idle_or_ghost "$(cur_win)"
 sleep 1
 TR="$CCH_DIR/trace-ctl"
 report_arm ctl "$TR"
@@ -268,7 +285,7 @@ rv_brief "$CCH_DIR/b-drop" drop
 echo "1 none" > "$CCH_DIR/fault"
 r0=$(nreq); s0=$(nrec)
 cch_with_tmux_env _drive "$SID" "$CCH_DIR/b-drop"; rc=$?
-wait_for "drop: the respawned pane returns to idle" 40 -- cch_state_is "$(cur_win)" idle
+wait_for "drop: the respawned pane returns to idle" 40 -- idle_or_ghost "$(cur_win)"
 sleep 1
 TR="$CCH_DIR/trace-drop"
 report_arm drop "$TR"
@@ -362,7 +379,7 @@ rv_brief "$CCH_DIR/b-load" load
 echo "0 none" > "$CCH_DIR/fault"
 r0=$(nreq); s0=$(nrec)
 FRESH_SPAWN_READINESS_BUDGET_SECONDS=0 FRESH_SPAWN_POST_PASTE_VERIFY_SECONDS=1 cch_with_tmux_env _drive "$SID" "$CCH_DIR/b-load"; rc=$?
-wait_for "load: the respawned pane returns to idle" 90 -- cch_state_is "$(cur_win)" idle
+wait_for "load: the respawned pane returns to idle (or to the dead-turn hint)" 90 -- load_settled "$(cur_win)"
 sleep 1
 TR="$CCH_DIR/trace-load"
 report_arm load "$TR"

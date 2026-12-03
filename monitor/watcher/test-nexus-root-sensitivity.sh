@@ -730,6 +730,23 @@ echo "=== the static spelling view is labelled a diagnostic, not a gate ==="
 out=$("$TOOL" spellings 2>&1 | head -2)
 assert_contains "spellings output declares itself DIAGNOSTIC ONLY" "$out" "DIAGNOSTIC ONLY"
 
+# ---------------------------------------------------------------------------
+echo "=== the band's per-suite timeout is RAISED by ceiling-overrides.tsv, never lowered (your-org/nexus-code#2147 soak) ==="
+# The decoy gate ran every suite under one flat --timeout and never read the
+# ceiling file, so a suite with a measured row (test-cc-auto-update: ~505 s
+# against 300) TIMED OUT in CI while its row sat inert.
+slow=$(mk_target zz-slow 'sleep 4' 'exit 0')
+ovr="$WORK/ceil.tsv"
+printf 'zz-slow.sh\t30\t4\tfixture row\n' > "$ovr"
+out=$(NRS_CEILING_FILE="$ovr" "$TOOL" band --timeout 2 "$slow" 2>&1); rc=$?
+assert_contains "a row above --timeout lets the suite finish (not TIMEOUT)" "$out" "verdict=hermetic"
+assert_not_contains "...and it is not reported TIMEOUT" "$out" "verdict=TIMEOUT"
+printf 'zz-slow.sh\t1\t4\tlowering row\n' > "$ovr"
+out=$(NRS_CEILING_FILE="$ovr" "$TOOL" band --timeout 2 "$slow" 2>&1); rc=$?
+assert_contains "a row BELOW --timeout never lowers it (still 2 s, so TIMEOUT)" "$out" "verdict=TIMEOUT"
+out=$(NRS_CEILING_FILE="$WORK/no-such.tsv" "$TOOL" band --timeout 2 "$slow" 2>&1); rc=$?
+assert_contains "no readable file: the flat --timeout applies" "$out" "verdict=TIMEOUT"
+
 # ---- summary --------------------------------------------------------------
 
 echo

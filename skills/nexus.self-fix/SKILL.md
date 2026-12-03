@@ -1,5 +1,5 @@
 ---
-description: "Fixing the nexus itself — orchestrator, watcher, monitor scripts, skills, BOT_ADMIN_GUIDE. Pre-flight gate (freshness + substantiation + scope + docs + a by-PATH tracker search across issues, open PRs and unmerged branches) before filing on <your-org>/nexus-code. Covers cross-fork ping discovery and (future) `ng propagate` for fork-fan-out. Also: writing or changing a guard or test suite here (fixture-repo preconditions, exit 97), adding a value to an existing field in monitor/ state (a field that SELECTS is not a label), and what each `ng guards-for-diff` exit code does and does not clear before you push under monitor/."
+description: "Fixing the nexus itself (watcher, monitor scripts, skills): the gate before filing an issue or PR on <your-org>/nexus-code, writing or changing a guard or test suite, adding a state-field value, and `ng guards-for-diff` exit codes."
 ---
 
 # nexus.self-fix — bug-fixing the nexus and propagating across forks
@@ -23,6 +23,16 @@ discovery and propagation are nexus-bug-fix concerns, not general
 GitHub-write concerns.
 
 ## Before filing an issue or proposing a fix
+
+Read `docs/PRINCIPLES.md` (40 lines) first: it ranks what a change must serve.
+
+**First: does this need code at all?** (operator instruction,
+2026-11-19.) Take the cheapest durable fix: the agent changes its
+behaviour; or one sentence of instruction is added or corrected; or,
+for a rare or complicated case, the orchestrator handles it. File an
+issue only for a reproduced defect that will recur. Propose a new
+guard, lint, hook or suite only when a stated rule has failed more
+than once, and say where in the issue.
 
 Self-improvement is high-leverage but easy to misfire — a
 mis-scoped issue or a stale-checkout repro burns the operator's
@@ -172,6 +182,19 @@ Each check is a verifiable action (run the command, paste the
 SHA, name the file, cite the search). Pass all five before
 opening the issue or the PR — not posture, output.
 
+**`<your-org>/nexus-code` issues carry verdicts about OTHER operators'
+clones.** Read `author.login` and diff the tree it describes before
+inheriting its conclusion; a blanket title ("blocked: X") is scoped to
+its author's tree. Record your cross-operator measurement in your own
+report; do not post on their thread.
+
+## Code comments: the rule, not the story
+
+A comment says what the code must do and why, in one line, with the issue
+(`# why: #N`). The incident, the measurements and the rejected alternatives go
+in the commit message. When you touch a function whose comment is a story,
+shorten it to that line in the same commit; no bulk rewrites.
+
 ## Opening the self-fix PR — base `dev`, gated merge
 
 Once the five checks pass and you have a fix, open the PR
@@ -179,6 +202,9 @@ against **`dev`** (`--base dev`), never `main`. `dev` is the
 integration branch where self-fixes soak; `main` is promoted
 from `dev` separately, on an operator-gated soak, so a self-fix
 that targets `main` directly jumps the integration step.
+No CI runs on a PR to `dev`: your evidence is a local test run, and the
+merge passes it as `ng pr merge <n> --no-verify-ci "<job id and result>"`
+([reference/merge-and-ci-policy.md](reference/merge-and-ci-policy.md)).
 
 **Do NOT merge your own self-fix PR.** The merge is gated, not
 autonomous. After opening the PR (base `dev`), wait for an
@@ -191,6 +217,10 @@ out. Open it, link it, and stop; the code owner or operator
 pulls the trigger.
 
 ### Merge-time gotchas
+
+Contributing policy (issue ledger, CI budget, one push per PR, when to
+merge), seam defects of a clean merge, and ratchets:
+[reference/merge-and-ci-policy.md](reference/merge-and-ci-policy.md).
 
 - **CI red because of infra, not code, is an operator-override case —
   not a self-merge license.** When the `dev → main` (or PR) CI is red
@@ -247,73 +277,11 @@ the upstream/host fix.
 
 ## Cross-fork pings (`nexus-fork` topic) — legacy
 
-> **Heads-up — partly obsolete after the asset-repo cutover.** With
-> the canonical implementation living at `<your-org>/nexus-code` (every
-> operator clones the same repo; `git pull` fans out updates), most
-> "propagate this fix to sibling forks" cases now collapse to a
-> single PR on `<your-org>/nexus-code`. The topic-discovery path below
-> applies to legacy forks that still hold their own copy of the
-> implementation, and to per-operator asset+issue repos when an
-> operator-specific fix needs sibling-operator awareness.
-
-When a fix in one nexus fork should be propagated to siblings (a bug
-that affects every fork's watcher, a doc correction in a shared
-skill), enumerate live forks via the `nexus-fork` GitHub topic that
-each fork maintainer tags their repo with:
-
-```bash
-gh search repos topic:nexus-fork org:<your-org> --json fullName,description
-```
-
-This uses **bare `gh`** under the caller's user PAT, not the bot
-token: bot installation tokens are scoped per-fork and don't see
-sibling forks they aren't installed on. Topic search is read-only
-metadata and works for any logged-in user.
-
-For each fork the fix applies to, ping the maintainer in the PR or
-issue body:
-
-```
-cc @<maintainer> (`<owner>/<repo>`)
-```
-
-Listing the repo in backticks alongside the mention disambiguates
-multi-fork pings and avoids GitHub's `#N` auto-link surprises if a
-number ever creeps in. New forks must run
-`gh repo edit <your-org>/<user>-nexus --add-topic nexus-fork` once to
-appear in the lookup; see `monitor/BOT_ADMIN_GUIDE.md` step 14.
+Moved to [reference/detail.md](reference/detail.md#cross-fork-pings-nexus-fork-topic--legacy) (<your-org>/nexus-code#1949).
 
 ## Cross-fork PR body convention (for the future `ng propagate` verb)
 
-When opening a cross-fork PR via `ng propagate <PR>`, the PR body on
-each target fork should differ from the upstream PR's body. Lead with
-a simple, non-technical explanation aimed at the fork's maintainer
-(who may not be deep in nexus internals):
-
-```
-## What this does for your fork
-
-[1-2 plain-English sentences: this PR brings <fix> from upstream nexus.
- Merging it means <user-visible consequence>. No action required after
- merge beyond the standard `git pull` — the version-aware watcher
- self-restarts onto the new code.]
-
-## Upstream PR
-
-Full technical detail and discussion: <upstream PR URL>.
-
-## What changed (one-line summary per file)
-
-[terse table of file paths + change kind, no implementation depth]
-```
-
-Tone: "what merging this does for you" first; "how it works" linked,
-not embedded. The upstream PR body is for nexus developers; the
-cross-fork PR body is for fork maintainers who want the fix without
-becoming nexus-internals experts.
-
-The `ng propagate` verb does not exist yet — this convention is
-documented now so the eventual implementation has a target.
+Moved to [reference/detail.md](reference/detail.md#cross-fork-pr-body-convention-for-the-future-ng-propagate-verb) (<your-org>/nexus-code#1949).
 
 ## Adding a value to an existing field in `monitor/` state
 
@@ -374,6 +342,11 @@ someone adds a member — so every existing caller is correct, every test passes
 and **the trap is armed only for code not yet written**. "It would pass review"
 is not a lapse here; it is the predicted outcome.
 
+When a CLOSED issue's symptom recurs, check the INTERFACE before the
+implementation: grep the script's argument loop (`--*)` arms) and header,
+not only its usage line. A remedy parsed but absent from the usage string
+is undiscoverable, and "the fix never landed" is then the wrong report.
+
 Companion rule from the same investigation: **order any two-part operation so
 the failure mode is the OBSERVABLE one.** `paste-followup.sh` stamps BEFORE it
 sends (`#665`) because stamp→send fails LOUD and send→stamp fails SILENT.
@@ -400,6 +373,16 @@ same walk-up as a silent-hook hazard (`#1174`). All three now ask
 `monitor/repo-root.sh`, and
 `monitor/watcher/test-repo-root-provenance.sh` reverts each caller to its
 pre-fix form and requires the assertion to flip.
+
+**A fixture that patches another fixture's generated output by literal
+text makes that text an interface.** Renaming a string in a positive broke
+a later mutate keyed on it. Before editing a fixture's steps, grep the
+whole suite for each removed or renamed string; only the full suite run
+proves it.
+
+Mutation-test evidence (recording the mutant diff, classifying every kill,
+parsing pytest logs for a kill table):
+[nexus.skeptic/reference/controls-and-mutants.md](../nexus.skeptic/reference/controls-and-mutants.md).
 
 ### Fixture CONTENT: synthetic stand-ins, never the incident's real values
 
@@ -430,77 +413,7 @@ licence to paste.
 
 ## The axis your harness cannot reach — a guard can be INERT and green
 
-**A guard whose answer depends on a property of the ENVIRONMENT that no test
-harness reproduces does not fail as a red test. It fails as a confident, allowed,
-EMPTY answer, in production only** (<your-org>/nexus-code#1497, #1498).
-
-The measured instance. `monitor/assert-shims-wrapped.sh` probes shim
-reachability by spawning `$SHELL -lic` under `timeout`. GNU `timeout` puts the
-child in a new — therefore **background** — process group, and an interactive
-shell in a background pgrp cannot make progress against the controlling
-terminal. That needs a **controlling tty**, and a tmux pane always has one.
-
-**THE FORM OF THE FAILURE IS SHELL-DEPENDENT, and that decides whether the
-bound works at all.** Read from `/proc/<pid>/status` rather than inferred:
-
-| `$SHELL` | what happens | does the bound end it? |
-|---|---|---|
-| zsh 5.4.2 | **SPINS** — `stat=R`, `pcpu=100` for the whole bound. `SigBlk` `0x380000` blocks TSTP/TTIN/TTOU, so `tcsetpgrp` errors instead of stopping and zsh retries | yes — no handlers, so SIGTERM kills it. 40 s, empty surface, **one core pinned per spawn** |
-| bash 4.4 | **STOPS** — `SigIgn` `0x280004` **ignores SIGTTOU**, so the stop is **SIGTTIN** | **NO. Never returns.** |
-
-**The bash row is why `-k` is load-bearing rather than tidy.** bash *catches*
-SIGTERM (`SigCgt` bit 14), and a caught signal cannot be delivered to a stopped
-process. Measured directly: after `kill -TERM` the child is still `T` with
-`ShdPnd: 0000000000004000` — the TERM **pending and undelivered**; `kill -CONT`
-only lets it re-stop; **only SIGKILL ends it**. So a bare `timeout` has *no
-bound at all* on a bash host — one such pair was observed here at **4909 s
-against a 10 s bound, 491x** — and `$SHELL` is what selects which mode a given
-operator gets. `setsid` cures both by removing the controlling terminal.
-
-**Do not write this class up as "SIGTTOU".** That was the first account, it was
-published, and bash's own `SigIgn` refutes it. Read the dispositions.
-
-Measured 2026-09-10 on <cluster>k87, the guard run inside a real tmux pane:
-
-| | dev `b87192b9` | with the #1498 fix |
-|---|---|---|
-| orchestrator launcher shape | 42149 ms, **5** `did not resolve at all (empty)` | 3135 ms, 0 |
-| worker launcher shape | 44092 ms, **5** | 3064 ms, 0 |
-
-**`rc 0` in every cell.** The guard degraded to allow — correctly, by design —
-so nothing downstream disagreed. **The failure is not the 13x; it is the 5 → 0.**
-For weeks the guard burned 42 s on every spawn and vouched for a surface it had
-never resolved. That is worse than a guard that refuses and worse than no guard,
-because both of those are visible.
-
-**Why no suite caught it.** Swept `git ls-files` (903 files) for pty creation —
-`openpty|forkpty|posix_openpt|command -v script|SCRIPT_BIN|socat…pty`: **0 hits
-at `b87192b9`, 6 at the fix.** No harness in this repo could create a controlling
-tty, so the axis was unreachable by construction. Not overlooked — unreachable.
-
-**What to do when you write or review a guard here:**
-
-- **Name the environment properties your probe's answer depends on** — a
-  controlling tty, an interactive shell, a real `$HOME`, network, a writable
-  tree, a process-group placement — and say for each whether your suite
-  reproduces it. An axis you cannot reach is an axis to DECLARE, not to assume
-  benign.
-- **A degrade-to-allow arm needs a test that pins the ALLOW, not just the
-  return.** #1498's own kill-path case asserted `rc != 124` (came back fast) and
-  not `rc == 0` (came back permissive) — and the guard exits `1` and `79` on its
-  refusal paths, so the case passed on a refusal. The property that makes a
-  bounded probe safe is *which verdict* it degrades to.
-- **A latency is an observable.** If a guard's cost is documented anywhere, the
-  figure is a claim: `_lib.sh` carried "a ~1.7 s window … dominated by
-  `assert-shims-wrapped.sh` (~2.2 s)" — a whole smaller than the part said to
-  dominate it, ~25x off, and visible as wrong without measuring anything. A
-  budget sized against a stale figure fires on healthy runs
-  (`NEXUS_SPAWN_TRUST_VERIFY_SECONDS=20` against a 42 s guard), and an alarm that
-  always fires is an instrument with no signal.
-- **Give the sweep a positive control before you believe its zero.** The sweep
-  above returned 0 on BOTH trees on the first attempt, because it keyed on a
-  literal `script -qfc` and the fixture uses `$SCRIPT_BIN`. A "no test does X"
-  claim needs a tree that DOES X to prove the instrument can see it.
+Moved to [reference/detail.md](reference/detail.md#the-axis-your-harness-cannot-reach--a-guard-can-be-inert-and-green) (<your-org>/nexus-code#1949).
 
 ## `ng guards-for-diff` — the exit codes, worked
 
@@ -524,6 +437,15 @@ light.
 **`2` = REFUSED** — a guard's population probe errored. Fail-closed on purpose,
 because an index that silently drops a guard it could not ask looks exactly
 like one that had nothing to say.
+
+A refusal is a third verdict, never retry-until-green: under load the
+probe that times out differs run to run. Report UNAVAILABLE with the load,
+re-run the named probe alone, run the affected suites directly. **When
+supervising, a refusal BLOCKS the step it gates** (a "flag and move on" PR
+merged with three red ratchets). **If the diff ADDS or REMOVES a suite, only
+a completed `--run` will do**: census suites read the directory listing. A
+refusal in ONE tree and never in a clean clone is tree shape (a population
+walk over a large untracked `work/`), not load.
 
 **`4` = green but UNVERIFIED**, and it is the code that looks most like
 success (`<your-org>/nexus-code#1054`). SELECTION counts your full working set —
@@ -565,58 +487,35 @@ enrolled-vs-tracked ratio anywhere: the figure moved within a single day while
 `#834` was open, so a pinned number is wrong before it is read. Read the count
 the tool prints on the run you actually did.
 
-## Editing the workspace `CLAUDE.md` itself
+A `0` also never covers the repo-wide construct ratchets a bundle moves
+(new suite, reader, `| head`, `ng` flag): run the full unit band on the
+merged tree before merging
+([reference/merge-and-ci-policy.md](reference/merge-and-ci-policy.md#ratchets-fire-on-exactly-the-change-a-bundle-makes)).
 
-**Your branch's `CLAUDE.md` edit is NOT auto-loaded into your own session.**
-A worker in a nexus-code clone under `work/` runs with `claudeMdExcludes` for
-`<root>/work/**` (<your-org>/nexus-code#1779), so the PRIMARY's contract is
-loaded and your clone's copy is not. When a test or a behaviour depends on the
-edited text, read the file deliberately.
+## Editing the workspace `CLAUDE.md` and `docs/reference/agent-traps.md`
 
-Three conventions are enforced by guards, so getting them wrong is a red rather
-than a review comment.
+**`CLAUDE.md` is always-loaded context for every agent, so it holds one-line
+rules only** (<your-org>/nexus-code#1949; Anthropic's guidance is under 200
+lines). The measurement, the remedy and the incident behind each rule live in
+`docs/reference/agent-traps.md`, a skill, or the issue. A new trap gets one
+imperative line in `CLAUDE.md` (only if every agent needs it) and its long form
+in `agent-traps.md`. `test-claude-md-entry-budget.sh` holds the line count.
 
-**A `BEGIN`/`END` marker pair is a PROMISE that a suite executes the fenced
-block.** Every pair needs a row in
-`monitor/watcher/claude-md-markers.manifest`, and set-equality runs BOTH
-directions — a marker added without a row and a row left behind by a deleted
-marker are each RED
-(`monitor/watcher/test-claude-md-marker-ownership.sh`, `<your-org>/nexus-code#1264`).
-`test-claude-md-block-coverage.sh` additionally requires every pair to have a
-non-comment CODE reference outside the document.
+**Your branch's edit is NOT auto-loaded into your own session.** A worker in a
+nexus-code clone under `work/` runs with `claudeMdExcludes` for `<root>/work/**`
+(<your-org>/nexus-code#1779). When a test or a behaviour depends on the edited
+text, read the file deliberately.
 
-Two consequences that are easy to trip:
-
-- **Do not write the literal marker text in prose.** The extractor matches
-  the BEGIN comment against `[A-Z0-9-]*`, so an illustrative pair written out
-  in full inside a sentence registers as a real extra marker whose name is
-  whatever placeholder you used, with no `END` and no owner, and reddens three
-  ratchets. Write it as `` `BEGIN`/`END` marker pair `` instead. (The file's own convention paragraph is written that way for exactly
-  this reason.)
-- **A block cannot currently MOVE to a skill.** Both the manifest and the
-  coverage ratchet read `$_repo_root/CLAUDE.md` as a hardcoded single document,
-  so relocating a block needs a schema change (a `doc` column, or a declared
-  document list) before it is possible at all. Until then a block KEEPs where
-  it is — which is the binding constraint on shrinking the file, since 27
-  blocks anchor 27 entries in place.
-
-**Do not put a stated COUNT beside an inline or bulleted list.**
-`monitor/watcher/test-claude-md-count-vs-list.sh` (`#1464`) pairs the two and
-reddens on a MISMATCH — and the failure it exists to prevent is worse than the
-red: a hand-maintained list beside a hand-maintained count is two things to keep
-in sync, and when they drift **the document's own number is what stops a reader
-from recounting**. That is how `unknown` went missing from the pane-state list
-while the prose said twelve. Check your edit with
-`bash monitor/watcher/test-claude-md-count-vs-list.sh --scan` (rc 0, every row
-`MATCH`).
-
-**Some entries are pinned by their PROSE, not only by their block.** A suite may
-assert that an exact sentence is present, absent, or unique — the "no SAFE arm
-may precede a DENY arm" phrase, `th_require_fixture_repo`, the
-`state=<…>` vocabulary line, the escape table before "are CONSUMED", and the
-absence of an `N of M` literal inside the `guards-for-diff` bullet are all live
-examples. Before rewording an entry, `git grep` its distinctive phrases under
-`monitor/watcher/` and run `run-tests.sh --filter claude-md`.
+The executable blocks live in `docs/reference/agent-traps.md`. No suite pins
+that page's wording (#2108); a wrong sentence is fixed when found. Two
+`BEGIN`/`END` marker pairs remain (GREP-BRE-DIALECT, DASH-PATTERN-OPTION) because
+`test-grep-delegation-arms.sh` reads them: leave them in place, and do not write
+the literal marker text in prose. Before rewording a phrase elsewhere, `git grep`
+it under `monitor/watcher/`: a few suites still pin prose.
+- Guard-authoring entries that moved out of `CLAUDE.md` (arm order before a
+  default-deny arm, `shopt` dynamic scope and its `BASH_ENV` carriers, the
+  `git -C ""` no-op) are in `agent-traps.md`. Read them before writing a
+  classifier or a population predicate.
 
 ## See Also
 

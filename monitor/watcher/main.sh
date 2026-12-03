@@ -834,6 +834,20 @@ acquire_instance_lock() {
         INSTANCE_LOCK_FD=""
         return 0
     fi
+    # A held lock whose recorded holder is DEAD in this pid namespace is a
+    # release in flight, not a peer (`release-pending`, see _lib.sh and the
+    # launcher's probe; bundle 44): wait for it, bounded, then try again.
+    if ! flock -n "$INSTANCE_LOCK_FD" \
+       && [[ "$(_nexus_instance_lock_assess "$(cat "$INSTANCE_LOCK" 2>/dev/null)")" == release-pending ]]; then
+        local _rw="${WATCHER_INSTANCE_RELEASE_WAIT:-120}" _rt=0
+        [[ "$_rw" =~ ^[0-9]+$ ]] || _rw=120
+        log "instance lock held by a DEAD holder in this pid namespace — waiting up to ${_rw}s for its release"
+        while (( _rt < _rw )); do
+            sleep 1; _rt=$(( _rt + 1 ))
+            flock -n "$INSTANCE_LOCK_FD" && { log "instance lock released after ${_rt}s"; break; }
+            [[ "$(_nexus_instance_lock_assess "$(cat "$INSTANCE_LOCK" 2>/dev/null)")" == release-pending ]] || break
+        done
+    fi
     if ! flock -n "$INSTANCE_LOCK_FD"; then
         local holder _l
         holder=$(cat "$INSTANCE_LOCK" 2>/dev/null)
@@ -1348,11 +1362,24 @@ _watcher_self_heal_restart() {
 # at most 20 wakeups per budget-second on a path that already forks a subshell.
 MONITOR_RUN_BOUNDED_POLL_SECONDS="${MONITOR_RUN_BOUNDED_POLL_SECONDS:-0.05}"
 
+# _rb_fallback_log <why> — say ONCE per process that _run_bounded fell back to
+# forking `sleep` (see the fd-sleep comment inside it).
+_RB_FALLBACK_SAID=0
+_rb_fallback_log() {
+    (( _RB_FALLBACK_SAID )) && return 0
+    _RB_FALLBACK_SAID=1
+    log "_run_bounded: $1; polling with a forked sleep, the slow path (your-org/nexus-code#1924)"
+}
+
 _run_bounded() {
     local budget="$1" outfile="$2"; shift 2
     [[ "$budget" =~ ^[0-9]+$ ]] || budget=20
     : > "$outfile" 2>/dev/null || true
-    ( _close_inherited_locks; "$@" > "$outfile" 2>/dev/null ) &
+    # The payload stays in the watcher's own process group (a second group
+    # naming main.sh reads as a duplicate watcher); the timeout kill walks its
+    # process TREE instead (#2081). Its stderr goes to the watcher log, where
+    # `log` lines land (#1995); stdout is the captured result.
+    ( _close_inherited_locks; "$@" < /dev/null > "$outfile" 2>>"${LOGFILE:-/dev/null}" ) &
     local pid=$!
     # Deadline in whole seconds — identical semantics to the old
     # `waited < budget` counter, just measured against the clock instead of
@@ -1360,25 +1387,103 @@ _run_bounded() {
     # `EPOCHSECONDS` (bash 5) keeps the poll FORK-FREE — at 20 wakeups per
     # second a `date` fork per iteration would trade the sleep floor for a fork
     # storm on a loaded node, which is the wrong bargain in this codebase.
-    local _now
-    if [[ -n "${EPOCHSECONDS:-}" ]]; then _now=$EPOCHSECONDS; else _now=$(date +%s); fi
+    #
+    # BUT EPOCHSECONDS IS BASH 5, and this host runs bash 4.4.20, where it is
+    # unset (your-org/nexus-code#1924). So every poll forked `date` AND `sleep`:
+    # ~40 forks a second for as long as the payload ran, ~2,600 for one 66 s
+    # prelude render, on the node this comment says cannot afford them. Both
+    # are now builtins on bash 4.2+: the clock is `printf '%(%s)T'`, and the
+    # sleep is a `read -t` on a pipe this shell holds both ends of, so it can
+    # only time out. The pipe is opened AFTER the payload is forked, so the
+    # payload never inherits it. `sleep` stays as the fallback, and taking it
+    # is LOGGED, once per process (skeptic F2 on #1948): it gives the right
+    # bound at the old fork cost, so nothing else would show the switch.
+    local _now _rb_fd=""
+    _rb_clock() {
+        if [[ -n "${EPOCHSECONDS:-}" ]]; then _now=$EPOCHSECONDS
+        else printf -v _now '%(%s)T' -1 2>/dev/null || _now=$(date +%s); fi
+    }
+    _rb_clock
     local deadline=$(( _now + budget ))
     local poll="${MONITOR_RUN_BOUNDED_POLL_SECONDS:-0.05}"
     [[ "$poll" =~ ^[0-9]*\.?[0-9]+$ ]] || poll=0.05
+    { exec {_rb_fd}<> <(:); } 2>/dev/null || _rb_fd=""
+    [[ -n "$_rb_fd" ]] || _rb_fallback_log "no fd for the read -t sleep"
     # `sleep` accepting a fractional argument is a GNU/coreutils extension.
     # Probe once, cheaply, and fall back to whole seconds where it is absent —
     # a POSIX-only host degrades to the previous behaviour, never to a spin.
-    if ! sleep 0 2>/dev/null || ! sleep "$poll" 2>/dev/null; then
+    if [[ -z "$_rb_fd" ]] && { ! sleep 0 2>/dev/null || ! sleep "$poll" 2>/dev/null; }; then
         poll=1
     fi
     while kill -0 "$pid" 2>/dev/null; do
-        if [[ -n "${EPOCHSECONDS:-}" ]]; then _now=$EPOCHSECONDS; else _now=$(date +%s); fi
+        _rb_clock
         (( _now < deadline )) || break
-        sleep "$poll"
+        if [[ -n "$_rb_fd" ]]; then
+            # Only a TIMEOUT (rc > 128) is a sleep. Anything else — data, EOF,
+            # a closed fd — would make this loop spin, so it ends the fd path.
+            if read -r -t "$poll" -u "$_rb_fd" _ 2>/dev/null || (( $? <= 128 )); then
+                { exec {_rb_fd}<&-; } 2>/dev/null; _rb_fd=""
+                _rb_fallback_log "the read -t sleep returned without timing out"
+                sleep "$poll" 2>/dev/null || sleep 1
+            fi
+        else
+            sleep "$poll"
+        fi
     done
+    [[ -n "$_rb_fd" ]] && { exec {_rb_fd}<&-; } 2>/dev/null
+    unset -f _rb_clock
     if kill -0 "$pid" 2>/dev/null; then
-        pkill -P "$pid" 2>/dev/null || true
-        kill "$pid" 2>/dev/null || true
+        # Kill the payload TREE (descendants found from /proc; no forks), in
+        # the watcher's own group. Out of scope: orphans the payload detached
+        # on purpose (`( cmd & )`, setsid). pid_max is small, so every signal
+        # to a scanned pid first re-checks its starttime (stat field 22); the
+        # payload pid is our unreaped child and needs none. STOP the tree and
+        # rescan once (a fork race), TERM children first, CONT so handlers run,
+        # poll <= 1 s, KILL what is left.
+        local -A _rb_stt=()
+        local -a _rb_order=()
+        local _rb_i _rb_p _rb_left
+        _rb_scan() {   # append unseen descendants of $pid to _rb_order (preorder)
+            local -A _kids=() _seen=()
+            local f st q pp stack=("$pid") cur c n=0
+            for f in /proc/[0-9]*/stat; do
+                st=""; { read -r st < "$f"; } 2>/dev/null || continue
+                q=${f#/proc/}; q=${q%/stat}
+                st=${st##*") "}; set -- $st
+                pp="${2:-}"; [[ "$pp" =~ ^[0-9]+$ ]] || continue
+                _kids[$pp]+="$q "
+                [[ -n "${_rb_stt[$q]:-}" ]] || _rb_stt[$q]="${20:-}"
+            done
+            for q in "${_rb_order[@]}"; do _seen[$q]=1; done
+            while (( ${#stack[@]} && n++ < 4096 )); do
+                cur="${stack[${#stack[@]}-1]}"; unset "stack[${#stack[@]}-1]"
+                [[ -n "${_seen[$cur]:-}" ]] || { _rb_order+=("$cur"); _seen[$cur]=1; }
+                for c in ${_kids[$cur]:-}; do stack+=("$c"); done
+            done
+        }
+        _rb_same() {   # is <pid> still the process we scanned?
+            [[ "$1" == "$pid" ]] && { kill -0 "$1" 2>/dev/null; return; }
+            local st=""; { read -r st < "/proc/$1/stat"; } 2>/dev/null || return 1
+            st=${st##*") "}; set -- $1 $st
+            [[ "${21:-}" == "${_rb_stt[$1]:-x}" ]]
+        }
+        _rb_sig() { local sig="$1" q; shift; for q in "$@"; do _rb_same "$q" && kill -"$sig" "$q" 2>/dev/null; done; return 0; }
+        _rb_scan
+        _rb_sig STOP "${_rb_order[@]}"
+        _rb_scan
+        _rb_sig STOP "${_rb_order[@]}"
+        local -a _rb_rev=()
+        for (( _rb_i=${#_rb_order[@]}-1; _rb_i>=0; _rb_i-- )); do _rb_rev+=("${_rb_order[_rb_i]}"); done
+        _rb_sig TERM "${_rb_rev[@]}"
+        _rb_sig CONT "${_rb_rev[@]}"
+        for _rb_i in 1 2 3 4 5 6 7 8 9 10; do
+            _rb_left=0
+            for _rb_p in "${_rb_rev[@]}"; do _rb_same "$_rb_p" && _rb_left=1; done
+            (( _rb_left )) || break
+            sleep 0.1
+        done
+        _rb_sig KILL "${_rb_rev[@]}"
+        unset -f _rb_scan _rb_same _rb_sig
         wait "$pid" 2>/dev/null || true
         return 124
     fi
@@ -1405,17 +1510,34 @@ _run_bounded() {
 # count must never SHRINK the budget below the constant it replaces.
 _render_budget_seconds() {
     local base="${MONITOR_STARTUP_RENDER_TIMEOUT_SECONDS:-20}"
-    local per="${MONITOR_RENDER_SECONDS_PER_WINDOW:-2}"
+    local per="${MONITOR_RENDER_SECONDS_PER_WINDOW:-5}"
     [[ "$base" =~ ^[0-9]+$ ]] || base=20
-    [[ "$per"  =~ ^[0-9]+$ ]] || per=2
+    [[ "$per"  =~ ^[0-9]+$ ]] || per=5
     local n=0
     if (( per > 0 )) && declare -F _idle_list_worker_windows >/dev/null 2>&1; then
         n=$(_idle_list_worker_windows 2>/dev/null | grep -c . || true)
         [[ "$n" =~ ^[0-9]+$ ]] || n=0
     fi
-    local budget=$(( base + n * per ))
+    local budget=$(( base + n * per )) _rb_note=""
+    # ONE POOL PER FIRE (your-org/nexus-code#1987, skeptic F3). Inside a
+    # compose_emit fire `_RENDER_FIRE_DEADLINE` (dynamic scope) is the epoch at
+    # which that fire's render time runs out: every render in the fire is
+    # given at most what is LEFT of it, so the renders together cannot exceed
+    # MONITOR_RENDER_BUDGET_MAX_SECONDS however many of them run. Outside a
+    # fire the same ceiling caps a single render. Floor 1 s: a render that
+    # gets nothing degrades to its marked PARTIAL/STALE line, not a hang.
+    local cap="${MONITOR_RENDER_BUDGET_MAX_SECONDS:-80}"
+    [[ "$cap" =~ ^[0-9]+$ ]] || cap=80
+    if (( cap > 0 && budget > cap )); then budget=$cap; _rb_note=" capped at ${cap}s"; fi
+    if [[ "${_RENDER_FIRE_DEADLINE:-}" =~ ^[0-9]+$ ]]; then
+        local _rb_now _rb_left
+        printf -v _rb_now '%(%s)T' -1
+        _rb_left=$(( _RENDER_FIRE_DEADLINE - _rb_now ))
+        (( _rb_left >= 1 )) || _rb_left=1
+        if (( budget > _rb_left )); then budget=$_rb_left; _rb_note=" limited to the fire's remaining ${_rb_left}s"; fi
+    fi
     if (( n > 0 )) && declare -F log >/dev/null 2>&1; then
-        log "render budget: ${base}s base + ${n} windows × ${per}s = ${budget}s (your-org/nexus-code#1406)"
+        log "render budget: ${base}s base + ${n} windows × ${per}s = $(( base + n * per ))s${_rb_note:+${_rb_note} → ${budget}s} (your-org/nexus-code#1406, #1987)"
     fi
     printf '%s' "$budget"
 }
@@ -2210,7 +2332,26 @@ _compose_report_body() {
     # the same 37%; this replaces an absence with a constant line rather than
     # introducing a new axis of change.
     local prelude="" _pr_degraded=0 _pr_mode=""
-    if declare -F _run_bounded >/dev/null 2>&1 && [[ -n "${tmp_dir:-}" ]]; then
+    if [[ -n "${_COMPOSE_PRELUDE_REUSE:-}" ]]; then
+        # This compose_emit fire already rendered the prelude to completion
+        # (dry run, for its dedup canonical): use it, and advance the
+        # awaiting-input scope the way a non-dry render would have. Stamping
+        # the render's START errs toward counting an event twice, never
+        # toward dropping one (#1698, render once per fire).
+        prelude="$_COMPOSE_PRELUDE_REUSE"
+        if declare -F _notifications_stamp_write >/dev/null 2>&1 && [[ -n "${_COMPOSE_PRELUDE_REUSE_T0:-}" ]]; then
+            _notifications_stamp_write "$_COMPOSE_PRELUDE_REUSE_T0"
+        fi
+    elif [[ "${_COMPOSE_PRELUDE_FAILED_RC:-}" =~ ^[0-9]+$ ]]; then
+        # This fire's inline render already ran and did not complete: take its
+        # partial output and rc, and do NOT render a second time (#1987 F3).
+        # Its failure is already in watcher.log; say only that it was reused.
+        _pr_degraded=1
+        if (( _COMPOSE_PRELUDE_FAILED_RC == 124 )); then _pr_mode=timeout; else _pr_mode=failed; fi
+        prelude="${_COMPOSE_PRELUDE_PARTIAL:-}"
+        declare -F log >/dev/null 2>&1 \
+            && log "compose_report: prelude NOT re-rendered — this fire's inline render ended rc=${_COMPOSE_PRELUDE_FAILED_RC} (${_pr_mode}); using its partial output (your-org/nexus-code#1987)"
+    elif declare -F _run_bounded >/dev/null 2>&1 && [[ -n "${tmp_dir:-}" ]]; then
         _ensure_watcher_tmp_dir
         local _pr_to
         _pr_to=$(_render_budget_seconds)
@@ -2245,7 +2386,7 @@ _compose_report_body() {
         prelude=$(cat "$_pr_tmp" 2>/dev/null || true)
         rm -f "$_pr_tmp" 2>/dev/null || true
     else
-        prelude=$(render_idle_prelude 2>/dev/null || true)
+        prelude=$(render_idle_prelude 2>>"${LOGFILE:-/dev/null}" || true)
     fi
     # The two degraded markers below stay CONSTANT per failure mode — no rc, no
     # counts, no timestamp — preserving #1044's no-dedup-churn property. The rc
@@ -2273,7 +2414,7 @@ _compose_report_body() {
         printf 'workspace: %s\n' "$prelude"
         # Constant text (no count), so it adds no dedup churn of its own.
         if [[ "$prelude" =~ [0-9]+\ unprobed ]]; then
-            printf 'workspace: ^ UNPROBED — that many windows had no reusable recording (none, too old, recorder not cycling, or their hook heartbeat changed activity class since it was taken) and could not be probed inside this render'"'"'s wall-clock budget. They are counted as NEITHER busy NOR idle. Every other count is a fresh probe or the recorder'"'"'s latest sweep (at most MONITOR_PANE_CACHE_SWEEP_MAX_AGE_SECONDS, default 300 s, old). The per-window idle section is computed separately by the recorder and is unaffected. (your-org/nexus-code#1698)\n'
+            printf 'workspace: ^ UNPROBED — that many windows were not classified inside this render'"'"'s wall-clock budget: either the per-window classification ran out of time before reaching them (`loop`, usually with a usable recording), or they had no reusable recording and their probe could not be afforded (`budget`/`timeout`). The reason counts are in watcher.log: grep `prelude:`. They are counted as NEITHER busy NOR idle. Every other count is a fresh probe or the recorder'"'"'s latest sweep (at most MONITOR_PANE_CACHE_SWEEP_MAX_AGE_SECONDS, default 300 s, old). The per-window idle section is computed separately by the recorder and is unaffected. (your-org/nexus-code#1698)\n'
         fi
         if (( _pr_degraded )); then
             if [[ "$_pr_mode" == timeout ]]; then
@@ -2643,8 +2784,14 @@ _paste_to_target_unlocked() {
     if [[ "$target" == "${TARGET:-}" ]] && declare -F _respawn_read_pin_sid >/dev/null 2>&1; then
         _pt_sid=$(_respawn_read_pin_sid)
     fi
+    # PASTE_SID_STATE_DIR: a caller that points STATE_DIR at a PRIVATE dir for
+    # this paste's own writes (fs-guard's _fs_note_deliver, on a read-only
+    # tree) still has the worker heartbeats in the REAL state dir. Looking the
+    # session id up in the private dir found nothing, so every pane ran the
+    # full unverifiable confirm path: 26-60 s per pane at load ~80, which is
+    # why a 20-pane RESUME went out 1-2 panes per tick (your-org/nexus-code#1906).
     if [[ -z "$_pt_sid" ]] && declare -F se_session_id_for_window >/dev/null 2>&1; then
-        _pt_sid=$(se_session_id_for_window "$target" "${STATE_DIR:-}" 2>/dev/null) || _pt_sid=""
+        _pt_sid=$(se_session_id_for_window "$target" "${PASTE_SID_STATE_DIR:-${STATE_DIR:-}}" 2>/dev/null) || _pt_sid=""
     fi
     # Normalise -> baseline -> VI-safe bracketed paste (bytes from a FILE,
     # never argv) -> Enter -> confirm -> Enter again only on positive `held`.
@@ -3966,6 +4113,76 @@ missing_target_since=0
 # the newly-spawned claude a clean grace window to write its first pin.
 WATCHER_START_TS=$(date +%s)
 
+# ---- startup target guard (your-org/nexus-code#1931) ----------------------
+# `target_window` is registered with the scheduler AFTER the startup sweep
+# (see the one-shot note above), so for the whole sweep NOTHING probed the
+# orchestrator. On 2026-10-23 a cc update restarted the watcher and killed the
+# orchestrator a minute later for this watcher to revive; the sweep ran 616 s
+# at load ~90, and the orchestrator was down 19 minutes.
+#
+# The guard runs the SAME probe and the SAME decision tree the scheduler's
+# 2 s `target_window` task runs (`_watcher_handle_target_absent_observation`:
+# streak, slow-grind, crash-loop and the pre-launch re-verify, all unchanged)
+# from here until the scheduler takes over. It adds no decision of its own.
+# The async respawn's in-flight state is on disk (`respawn-bg/`), so the
+# scheduler sees a launch the guard made and refuses a second one.
+#
+# It is an in-group subshell on purpose. A process group of its own would
+# carry main.sh's argv and read as a SECOND live watcher group to
+# `_watcher_list_live_groups`, and a re-exec could not reach `respawn_agent`.
+# The cost, stated: its probes keep the group's fork-freshness fresh, so
+# during the sweep a wedge is caught by the cycle arm of `_watcher_wedged`
+# (it caps the cycle age at this instance's own age) rather than the progress
+# arm. It stops COOPERATIVELY, between iterations, never mid-launch; it exits
+# by itself within one tick if this watcher dies. MONITOR_STARTUP_TARGET_GUARD=0
+# disables it.
+_STARTUP_TARGET_GUARD_PID=0
+_STARTUP_TARGET_GUARD_STOP="$STATE_DIR/startup-target-guard.$$.stop"
+_STARTUP_TARGET_GUARD_TICK="${MONITOR_STARTUP_TARGET_GUARD_TICK:-2}"
+[[ "$_STARTUP_TARGET_GUARD_TICK" =~ ^[0-9]+$ ]] && (( _STARTUP_TARGET_GUARD_TICK >= 1 )) || _STARTUP_TARGET_GUARD_TICK=2
+_startup_target_guard_loop() {   # <watcher pid>
+    _close_inherited_locks
+    local parent="$1" rc
+    missing_target_polls=0
+    missing_target_since=0
+    while [[ ! -e "$_STARTUP_TARGET_GUARD_STOP" ]] && kill -0 "$parent" 2>/dev/null; do
+        _target_window_present "$TARGET"
+        rc=$?
+        case "$rc" in
+            0|1) missing_target_polls=0 ;;
+            2)   _watcher_handle_target_absent_observation ;;
+        esac
+        sleep "$_STARTUP_TARGET_GUARD_TICK"
+    done
+    return 0
+}
+_start_startup_target_guard() {
+    [[ "${MONITOR_STARTUP_TARGET_GUARD:-1}" == "0" ]] && return 0
+    rm -f "$_STARTUP_TARGET_GUARD_STOP" 2>/dev/null
+    _startup_target_guard_loop "$$" </dev/null &
+    _STARTUP_TARGET_GUARD_PID=$!
+    log "startup target guard: probing '${TARGET}' every ${_STARTUP_TARGET_GUARD_TICK}s until the scheduler takes over (pid ${_STARTUP_TARGET_GUARD_PID}, #1931)"
+}
+_stop_startup_target_guard() {
+    (( _STARTUP_TARGET_GUARD_PID > 0 )) || return 0
+    : > "$_STARTUP_TARGET_GUARD_STOP" 2>/dev/null
+    local i limit="${MONITOR_STARTUP_TARGET_GUARD_STOP_WAIT:-60}"
+    [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
+    for (( i = 0; i < limit; i++ )); do
+        kill -0 "$_STARTUP_TARGET_GUARD_PID" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$_STARTUP_TARGET_GUARD_PID" 2>/dev/null; then
+        log "WARN startup target guard (pid ${_STARTUP_TARGET_GUARD_PID}) did not stop within ${limit}s; killing it"
+        kill "$_STARTUP_TARGET_GUARD_PID" 2>/dev/null
+    fi
+    wait "$_STARTUP_TARGET_GUARD_PID" 2>/dev/null
+    rm -f "$_STARTUP_TARGET_GUARD_STOP" 2>/dev/null
+    log "startup target guard stopped; the scheduler's target_window task owns the probe"
+    _STARTUP_TARGET_GUARD_PID=0
+}
+_start_startup_target_guard
+
 # Startup sweep: honour any eligible comments, standing bells, or
 # idle-worker transitions present at launch. Always signal (no
 # local diff to classify), so it pastes unconditionally. The idle
@@ -4151,7 +4368,7 @@ if [[ -n "$startup_full_state" ]]; then
     # the pane shows motion (issue #162).
     log "startup-sweep canonical-check"
     _progress_bump startup:canonical-check
-    startup_canonical_prelude=$(MONITOR_PRELUDE_DRY_RUN=1 render_idle_prelude 2>/dev/null || true)
+    startup_canonical_prelude=$(MONITOR_PRELUDE_DRY_RUN=1 render_idle_prelude 2>>"${LOGFILE:-/dev/null}" || true)
     # Canonical form = the SHARED volatile strip (_emit_dedup.sh).
     # The old inline `sed 's/idle Ns/idle/'` only knew one age token;
     # renderers later grew `operator away Ns` / `interrupted NhNNm`
@@ -4396,7 +4613,10 @@ _v2_task_idle_section() {
     # never advertised as complete.
     local _sweep_start
     _sweep_start=$(date +%s)
+    # Per-probe walls into $STATE_DIR/idle-section-timing.tsv (#1953 item 2).
+    _idle_timing_begin 2>/dev/null || true
     MONITOR_PANE_CACHE_MODE=record render_idle_section 2>/dev/null || true
+    _idle_timing_end 2>/dev/null || true
     _pane_cache_sweep_mark "$_sweep_start" 2>/dev/null || true
 }
 # Event-fetch split (issue #181). The two sources ride different
@@ -5283,6 +5503,20 @@ _v2_task_decision_surface() {
 
 _v2_task_compose_emit() {
     local stage_dir="$V2_STAGE_DIR"
+    # Set below only by a COMPLETED inline prelude render; read by
+    # compose_report (dynamic scope) so one fire renders the prelude once.
+    local _COMPOSE_PRELUDE_REUSE="" _COMPOSE_PRELUDE_REUSE_T0=""
+    # Set when the inline render RAN but did not complete: compose_report
+    # takes its partial output and rc instead of rendering again (#1987 F3).
+    local _COMPOSE_PRELUDE_FAILED_RC="" _COMPOSE_PRELUDE_PARTIAL=""
+    # The fire's render pool (see `_render_budget_seconds`): every render
+    # below draws on what is left of it.
+    local _RENDER_FIRE_DEADLINE="" _rfd_now _rfd_cap="${MONITOR_RENDER_BUDGET_MAX_SECONDS:-80}"
+    [[ "$_rfd_cap" =~ ^[0-9]+$ ]] || _rfd_cap=80
+    if (( _rfd_cap > 0 )); then
+        printf -v _rfd_now '%(%s)T' -1
+        _RENDER_FIRE_DEADLINE=$(( _rfd_now + _rfd_cap ))
+    fi
     local local_snapshot="$stage_dir/snapshot_local.out"
     # Self-heal a reaped scratch dir BEFORE any path under it is used
     # (nexus-code#236). Without this the cp below would fail and the
@@ -5415,9 +5649,26 @@ _v2_task_compose_emit() {
             _ce_rc=0
             # The render is told its own budget so it can degrade INSIDE it,
             # counting what it could not afford as `unprobed` (#1698).
+            local _ce_pr_t0
+            _ce_pr_t0=$(date +%s.%N 2>/dev/null || date +%s)
             MONITOR_PRELUDE_DRY_RUN=1 MONITOR_RENDER_BUDGET_SECONDS="$_ce_to" \
                 _run_bounded "$_ce_to" "$_ce_tmp" render_idle_prelude || _ce_rc=$?
             canonical_prelude=$(cat "$_ce_tmp" 2>/dev/null || true)
+            # RENDER ONCE PER FIRE (#1698): when this fire goes on to compose
+            # a body, compose_report would render the same prelude a second
+            # time (2 of 134 fires on 2026-11-03). A render that COMPLETED is
+            # handed over. One that was killed or failed is handed over TOO, as
+            # a failure: rendering it again is the path that took a fire past
+            # its watchdog (≥ 2 × budget + the rest; skeptic F3 on #1987), and a
+            # second attempt under the same load rarely does better.
+            # compose_report degrades exactly as its own failed render would.
+            if (( _ce_rc == 0 )) && [[ -n "$canonical_prelude" ]]; then
+                _COMPOSE_PRELUDE_REUSE="$canonical_prelude"
+                _COMPOSE_PRELUDE_REUSE_T0="$_ce_pr_t0"
+            elif (( _ce_rc != 0 )); then
+                _COMPOSE_PRELUDE_FAILED_RC="$_ce_rc"
+                _COMPOSE_PRELUDE_PARTIAL="$canonical_prelude"
+            fi
             _bounded_failure_log "$_ce_rc" "$_ce_to" compose_emit "inline prelude render" "cycle NOT blocked"
             rm -f "$_ce_tmp" 2>/dev/null || true
             # Canonical form = the SHARED volatile strip
@@ -5713,6 +5964,8 @@ _v2_task_compose_emit() {
             local archive_path
             archive_path=$(archive_emit "$emit_body" "$archive_tag")
             log "emit archive=$(basename "$archive_path") reason=${reason}"
+            # One log line per after-phase step, seconds since the previous one (#1993).
+            local _ce_t0=$SECONDS
             # Content-hash dedup gate. The emit-decision tree above
             # already filters down to "this is signal"; suppress
             # when the body's stable hash matches a recently-emitted
@@ -5780,10 +6033,12 @@ _v2_task_compose_emit() {
                 fi
             elif paste_with_retry "$TARGET" "$emit_body"; then
                 log "pasted to ${TARGET}"
+                log "compose_emit step paste: +$(( SECONDS - _ce_t0 ))s"; _ce_t0=$SECONDS
                 # A paste landed: the hold (if any) is over (#1770).
                 rm -f "$_fs_held_cache" 2>/dev/null || true
                 _emit_delivery_ok
                 _compose_emit_record_emit "$emit_body"
+                log "compose_emit step record: +$(( SECONDS - _ce_t0 ))s"; _ce_t0=$SECONDS
                 # Delivery-stamp the request ids this paste actually
                 # carried (stamp-on-paste, your-org/nexus-code#483) —
                 # same post-paste-only discipline as the emit-dedup
@@ -5807,6 +6062,7 @@ _v2_task_compose_emit() {
                 # and nowhere else, so a suppressed or failed paste leaves them
                 # on disk to re-surface next cycle.
                 _oneshot_commit
+                log "compose_emit step commit: +$(( SECONDS - _ce_t0 ))s"; _ce_t0=$SECONDS
                 _respawn_loop_reset "$RESPAWN_HISTORY"
                 rm -f "$RESPAWN_TRIPPED"
                 _respawn_consec_reset "$RESPAWN_CONSEC_COUNTER"
@@ -5852,6 +6108,7 @@ _v2_task_compose_emit() {
                 # heartbeat near base for as long as the item stood. Rationale
                 # and failure direction: `_full_state_delivery_new_keys`. A
                 # missing or failing helper snaps, as before.
+                log "compose_emit step full-state-cache: +$(( SECONDS - _ce_t0 ))s"; _ce_t0=$SECONDS
                 if [[ -n "$requests_now" || -n "$pending_now" || -n "$service_health_now" ]]; then
                     local _fs_dk_new="snap"
                     if declare -F _full_state_delivery_new_keys >/dev/null; then
@@ -5866,6 +6123,7 @@ _v2_task_compose_emit() {
                         log "full-state: delivered request/decision/service-health items unchanged since they last snapped the backoff; anchor kept (#1738 F3)"
                     fi
                 fi
+                log "compose_emit step anchor: +$(( SECONDS - _ce_t0 ))s"; _ce_t0=$SECONDS
             else
                 local rc=$?
                 case $rc in
@@ -5888,6 +6146,7 @@ _v2_task_compose_emit() {
                 # subshell-local refresh is cheap relative to
                 # bell-clear frequency.
                 snapshot_local > "$current_tmp" 2>/dev/null || true
+                log "compose_emit step bells: +$(( SECONDS - _ce_t0 ))s"; _ce_t0=$SECONDS
             fi
         else
             log "suppressed emit: ${noise_summary:-noise-only}"
@@ -5917,6 +6176,10 @@ _v2_task_compose_emit() {
     bump_heartbeat
     return 0
 }
+
+# The startup target guard hands the probe to the scheduler task below
+# (your-org/nexus-code#1931).
+_stop_startup_target_guard
 
 # ---- task registration --------------------------------------
 # NB: still NO `heartbeat` scheduler task. The liveness heartbeat is a

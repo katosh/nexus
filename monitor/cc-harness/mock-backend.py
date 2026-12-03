@@ -81,7 +81,10 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
-MOCK_DIR = os.environ.get("MOCK_DIR", os.getcwd())
+# `or`, not a get() default: a default argument is evaluated EAGERLY, so a
+# detached cwd (a project-mount blip) killed the mock with ENOENT even though
+# MOCK_DIR was set and the cwd was never needed (your-org/nexus-code#1966).
+MOCK_DIR = os.environ.get("MOCK_DIR") or os.getcwd()
 LOG_PATH = os.environ.get("MOCK_LOG", os.path.join(MOCK_DIR, "requests.log"))
 CONTROL_PATH = os.environ.get("MOCK_CONTROL", os.path.join(MOCK_DIR, "control.json"))
 DEFAULT_TEXT = os.environ.get("MOCK_TEXT", "MOCK_OK_HELLO")
@@ -102,7 +105,7 @@ def read_control():
     """Re-read the control file fresh on every request. Missing or
     malformed -> default single-shot text directive."""
     try:
-        with open(CONTROL_PATH) as fh:
+        with open(CONTROL_PATH, "rb") as fh:
             ctl = json.load(fh)
         if isinstance(ctl, dict):
             return ctl
@@ -150,11 +153,11 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             try:
                 obj = json.loads(body)
-                # Keep the log readable: model + last user turn only.
+                # model + the whole last message (a wake notice sits past any short cut: #1990).
                 last = ""
                 msgs = obj.get("messages", [])
                 if msgs:
-                    last = json.dumps(msgs[-1])[:400]
+                    last = json.dumps(msgs[-1])
                 log("  REQ model={} n_messages={} last={}".format(
                     obj.get("model"), len(msgs), last))
             except ValueError:

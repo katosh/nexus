@@ -184,6 +184,9 @@ exist to catch is stated once, in
 [Design guidelines](design-guidelines.md); read that first if you are
 writing a guard rather than a unit test.
 
+Tests pin behaviour and mechanical contracts, not documentation wording; a
+wrong sentence is fixed when found.
+
 ### Mocks on `PATH`
 
 The dominant pattern: shadow `gh`, `curl`, `tmux`, or `date`
@@ -279,6 +282,18 @@ live log — 33.7% of it, measured on #1369.
 The gate's decoy plants a `config/nexus.yml` naming itself, so an
 arm-3 fall-through is observable there (before #1349 it fell into a
 placeholder path and the probe read hermetic).
+
+**A sourced helper that re-derives the state dir diverges from a caller that
+resolved one**: a longjob log helper wrote 21 fixture rows into the live
+`arming.log`. Give state-writing helpers a `[<state-dir>]` argument every
+resolving caller passes, and new `.state` files a producer column
+(`NEXUS_TEST_SUITE`), or `attribute` prints them UNATTRIBUTED.
+
+**A third leak: config knobs.** `config/load.sh` reads `config/nexus.yml`
+under `$NEXUS_ROOT`, so a suite in any clone inherits the operator's LIVE
+`monitor.*` values (17/74 locally, green in CI, which has no
+`config/nexus.yml`). Pin `NEXUS_CONFIG` at a fixture (an exported EMPTY value
+reads as unset), and run both with `NEXUS_ROOT` set and `env -u NEXUS_ROOT`.
 
 ### Failure output
 
@@ -383,12 +398,9 @@ reversion is silent, well-intentioned, and invisible at review. Both fail
 toward a **confident wrong answer** rather than an error — this repo's dominant
 defect class, reached through maintenance rather than through authorship.
 
-**Why this lives here and not in `CLAUDE.md`.** That file's gotchas are a
-specific genre — *a tool lies to you*, each entry carrying a checked,
-executable block under `monitor/watcher/test-claude-md-*.sh`. This rule is
-about the CONTENT OF A COMMENT: nothing can assert it, and putting an
-unassertable prose rule among assertable ones dilutes the property that makes
-that section trustworthy, which is that every claim in it has been run.
+**Why this lives here and not in `CLAUDE.md`.** That file carries one-line
+rules, not comment hygiene. This rule is about the CONTENT OF A COMMENT:
+nothing can assert it.
 
 ### A differential MUST NOT share anything with its arms except the input
 
@@ -517,6 +529,66 @@ than taking it on trust — it is the difference between "my new test
 catches this" and "my new test catches this and the old ones
 demonstrably do not".
 
+Whether a control, a kill count or a green suite is evidence at all is in
+[`skills/nexus.skeptic/reference/controls-and-mutants.md`](https://github.com/<your-org>/nexus-code/blob/main/skills/nexus.skeptic/reference/controls-and-mutants.md).
+
+### `assert_*` inside a `( … )` subshell cannot fail the suite
+
+The `_test_helpers.sh` asserts count by global mutation, so a subshell's FAIL
+bump is discarded and the summary reads `FAIL=0` (11 of 28 asserts in
+`#637`). Keep asserts at top level; check the summary's assertion count
+equals the number you wrote.
+
+### A green summary can hide a SHRUNKEN run
+
+A port derived as `BASE + ($$ % N)` on 127.0.0.1 collides with other users'
+listeners (loopback is host-global in the sandbox); the case is skipped as
+"fixture unavailable" and `ALL TESTS PASSED` prints without the decisive
+control (66/0 vs 78/0). Bind port 0; a suite that may skip asserts its
+expected assertion count. Run the `test-realmodel-*` suites ONE AT A TIME in
+the sandbox: in parallel they exceed `RLIMIT_NPROC` and die exit 144.
+
+### Fixtures certify only what they reproduce
+
+A fixture tests the subject against its author's MODEL of the world. Each
+item is a green suite over a live defect; the fix is always to make one arm
+see the real thing.
+
+- **One arm runs the REAL producer.** A fake REPL rendered a placeholder the
+  binary never emits (106/106 green, `#1595`).
+- **The seam that supplies the input hides how the code SELECTS it.** A
+  planted snapshot proved the judgement; the outage was `ls -t` picking
+  another session's file (`#1477`). Add one arm that lets the code pick, and
+  a hostile-env arm when the harness scrubs the env.
+- **Through the production caller and its streams.** A `log()` to stderr
+  whose only caller runs `"$@" 2>/dev/null` could never land; a classifier
+  reading stdout only turned every stderr FAIL into "ERROR".
+- **Literals and expected values come from the real tool** (`"FCHDIR"` vs
+  `fchdir`; a job writing `> f 2>&1`; a dir count that included the root).
+  Copy evidence to a kept place BEFORE the first assert.
+- **A disk-reading checker is reproduced WITH its disk state**: write "not
+  reproduced with <inputs>", never a bare "not reproduced".
+- **Cover every cell of the real population**: a one-label fixture hid the
+  second label's 58,423 failures. Cover index 0, the LAST index, a hold, and
+  the identity case of any "subset of a recorded list" check. Never name a
+  synthetic target after a real sample (`SYNTH_T`). Assert the test window
+  holds the feature (count > 0) before any gate.
+- **Fixture trees carry the LIVE tree's MODES** (0550/0444): a payload that
+  chmodded its destination before `cp -al` into it failed every create
+  after 17/17 green. Set a destination's final mode LAST.
+- **Equivalence arms share source and state** (one RNG feeding two cases
+  gives two datasets).
+- **Directories never keep their inode** under `cp -al`: prove dirs by path
+  set, non-dirs by inode AND type, on a tiny real tree first.
+- **A guard over shared config fires in every consumer**: one broke 195
+  fixture-site tests while its unit tests passed. Count the blast radius.
+- **A green subset says nothing about lines it does not execute**: name the
+  test per changed function, else run a static check (a `symtable` scan for
+  unresolved globals); after a rename, sweep string anchors.
+- **Signal fixes: test parent-only, group, and repeated signals.** `svc.sh
+  stop` TERMs the whole group, so a child got TERM twice and leaked a lease.
+  An "every exit path" claim needs a forced unexpected exception.
+
 ## Adding a new test
 
 The trigger is usually one of two patterns:
@@ -574,10 +646,7 @@ The `paths:` filter — identical on both triggers — is:
 - 'monitor/**'
 - 'config/**'
 - '.github/workflows/**'   # the suite EXECUTES the workflow corpus
-- 'CLAUDE.md'              # 30 test-claude-md-*.sh suites read it; 26 of its
-                           # 27 marker blocks are EXECUTED as fixtures. The
-                           # 27th, WINDOW-KEY-VOCABULARY, carries no fence at
-                           # all — mode `drives` in claude-md-markers.manifest
+- 'CLAUDE.md'              # test-claude-md-entry-budget.sh holds its size
 - 'skills/**'              # test-spawn-worker.sh executes the worker floor
 ```
 
@@ -647,12 +716,12 @@ carries **two** jobs, split by cost (<your-org>/nexus-code#737):
   `SLOW_TESTS=1`-gated scenario on disk (the job enumerates them with
   `grep -l SLOW_TESTS monitor/watcher/test-*.sh`; 13 at `a3177ef6`),
   no integration suite, ~7 min. Runs on
-  every PR and push touching `monitor/**` / `config/**`, and it
+  every PR to `main` and push to `main` touching `monitor/**` / `config/**`, and it
   **blocks**. This is the band `#729`'s three broken assertions
   lived in, and the one the fast gate is silent about.
-- **`SLOW + integration band (scheduled)`** — the **full** suite
-  with both gates on (`SLOW_TESTS=1 RUN_INTEGRATION=1`), nightly
-  (`cron: '0 7 * * *'`) plus `workflow_dispatch`. Deliberately not
+- **`SLOW + integration band (dispatch)`** — the **full** suite
+  with both gates on (`SLOW_TESTS=1 RUN_INTEGRATION=1`), on
+  `workflow_dispatch` only (nightly removed 2026-11-19, CI budget). Deliberately not
   a per-PR gate: dozens of multi-minute tests plus per-scenario
   tmux bring-up, order 30-60 min wall.
 

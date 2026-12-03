@@ -88,6 +88,7 @@ echo '=== Case 2: cited file paths resolve in the repo ==='
 # paths that are template placeholders for user-supplied values.
 declare -A ALLOWLIST=(
     ["config/nexus.yml"]=1            # written by Phase 3
+    ["0/preflight-README.md"]=1       # asset-repo path of the preflight smoke upload (--repo-path), not a local file
 )
 
 # Match relative paths to source-y files mentioned in the prompt.

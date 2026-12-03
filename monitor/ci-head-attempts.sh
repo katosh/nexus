@@ -19,6 +19,27 @@
 # Usage:
 #   ng ci-attempts <sha|branch|PR-number> [--repo OWNER/NAME]
 #                                         [--audit|--no-audit]
+#                                         [--require-workflow FILE|none]...
+#
+# A PR BODY EDIT SHADOWS THE REAL RUN, AND `gh pr checks` READS THE SHADOW
+# (#1885 item 11, measured on #1883: `gh pr checks` rc 0 while tests run
+# 39199217393 was in_progress at the same head). `tests.yml` takes `edited`
+# (#604), every job is gated off for a body edit, and the resulting
+# fully-SKIPPED run is the newest at the sha. This verb reads EVERY run at the
+# head sha, so the in-flight run is pending (exit 3), and a `skipped` run is
+# never counted as a verdict. Two rules close what remained:
+#   * REQUIRED WORKFLOW. Without the audit (a bare sha or a branch) nothing says
+#     whether `tests` should have run, and a head whose ONLY `tests.yml` run is
+#     the skipped shadow used to clear at rc 0. So at least one `success` run of
+#     each required workflow must exist, or the verdict is 4. Default
+#     `tests.yml`; `--require-workflow none` drops the rule, and the audit's
+#     expected set replaces it when the audit ran (a docs-only PR legitimately
+#     has no `tests` run, and the audit knows that).
+#   * NO UNSUPERSEDED NON-VERDICT. A run that is not `skipped` and concluded
+#     neither `success` nor `failure` withholds the clearance unless a NEWER run
+#     (higher run id) of the same workflow at this head concluded `success` —
+#     the shape `cancel-in-progress` concurrency leaves when a body edit cancels
+#     ci-signal and its successor passes.
 #
 # Exit codes mirror the surface they describe, so a script can branch on them:
 #   0  every run at this head has CONCLUDED and is `success` on attempt 1 (and,
@@ -35,7 +56,12 @@
 #      `failure` at this same sha, or its provenance could not be read
 #   4  a band that SHOULD have gated this change carries no verdict — it did
 #      not run, or it ran to a non-verdict conclusion. The absence of a
-#      verdict is RED (your-org/nexus-code#628).
+#      verdict is RED (your-org/nexus-code#628). Also, on the clearance path
+#      (#1885 item 11): a REQUIRED workflow (`--require-workflow`, default
+#      `tests.yml`) has no `success` run at this head and the expected-band
+#      audit did not run to say whether it should have; or a run that is not
+#      `skipped` concluded neither success nor failure (cancelled, timed_out,
+#      …) and no NEWER run of the same workflow at this head succeeded.
 #   7  the PR is CONFLICTED (`mergeable_state: dirty`), so no Actions run can
 #      exist at this head by construction — the merge ref `refs/pull/N/merge`
 #      is uncomputable and `push:` is scoped to [main, dev]
@@ -137,6 +163,10 @@ REF=""
 # auto: audit when a PR context is available, skip when it is not. Explicit
 # --audit turns "no PR context" into a REFUSAL rather than a silent skip.
 AUDIT="auto"
+# #1885 item 11: the workflows whose `success` the clearance path requires when
+# the expected-band audit did not run. `--require-workflow` replaces the default.
+REQUIRED_WFS=(tests.yml)
+REQUIRED_SET=0
 
 die() { printf 'ci-attempts: %s\n' "$*" >&2; exit 2; }
 
@@ -144,6 +174,11 @@ _argloop_prev_1=-1; while (( $# )); do (( $# != _argloop_prev_1 )) || _argloop_s
     case "$1" in
         --repo) REPO="${2:-}"; shift 2 ;;
         --audit)    AUDIT=yes; shift ;;
+        --require-workflow)
+            [[ $# -ge 2 && -n "${2:-}" ]] || die "--require-workflow needs a workflow file name (e.g. tests.yml) or 'none'"
+            if [[ "$2" == none ]]; then REQUIRED_WFS=(); REQUIRED_SET=1
+            else (( REQUIRED_SET )) || REQUIRED_WFS=(); REQUIRED_SET=1; REQUIRED_WFS+=("$2"); fi
+            shift 2 ;;
         --no-audit) AUDIT=no;  shift ;;
         # DERIVED, not a line range. `sed -n '2,62p'` was correct exactly once:
         # the header grew by six lines for #762 and the hardcoded bound would
@@ -551,6 +586,8 @@ nonverdict_names=""
 pending_n=0
 concluded_n=0
 pending_names=""
+# Every row, for the two clearance rules at the bottom (#1885 item 11).
+_rows_wf=(); _rows_status=(); _rows_concl=(); _rows_id=()
 # NOT `IFS=$'\t' read -r path status conclusion ...`. TAB is an IFS WHITESPACE
 # character, so bash collapses runs of it and DROPS empty fields: an in-flight
 # run has an empty conclusion, and
@@ -587,6 +624,9 @@ while IFS= read -r line; do
     exec_detail=$(_field 8 "$line")
     [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=1
     wf="${path##*/}"
+    _rows_wf+=("$wf"); _rows_status+=("$status"); _rows_concl+=("$conclusion")
+    _rid=$(_field 5 "$line"); [[ "$_rid" =~ ^[0-9]+$ ]] || _rid=0
+    _rows_id+=("$_rid")
     mark="ok"
     note=""
     if [[ "$status" != "completed" ]]; then
@@ -1144,6 +1184,52 @@ else
         # disclosure added at the end of the function can never reach it.
         _excluded_note independent
         exit 9
+    fi
+    # THE TWO CLEARANCE RULES (#1885 item 11; see the header). Placed after the
+    # merge-ref withholding so every verdict that already outranked a clearance
+    # keeps its code, and before the clearance sentence, which they withhold.
+    _req_missing=""
+    if [[ "$AUDIT_RAN" != yes ]]; then
+        for _rq in ${REQUIRED_WFS[@]+"${REQUIRED_WFS[@]}"}; do
+            _seen=0
+            for (( _i = 0; _i < ${#_rows_wf[@]}; _i++ )); do
+                [[ "${_rows_wf[$_i]}" == "$_rq" && "${_rows_status[$_i]}" == completed \
+                   && "${_rows_concl[$_i]}" == success ]] && { _seen=1; break; }
+            done
+            (( _seen )) || _req_missing="${_req_missing:+$_req_missing, }$_rq"
+        done
+    fi
+    _unsup=""
+    for (( _i = 0; _i < ${#_rows_wf[@]}; _i++ )); do
+        [[ "${_rows_status[$_i]}" == completed ]] || continue
+        case "${_rows_concl[$_i]}" in success|failure|skipped) continue ;; esac
+        _sup=0
+        for (( _j = 0; _j < ${#_rows_wf[@]}; _j++ )); do
+            [[ "${_rows_wf[$_j]}" == "${_rows_wf[$_i]}" && "${_rows_status[$_j]}" == completed \
+               && "${_rows_concl[$_j]}" == success && "${_rows_id[$_j]}" -gt "${_rows_id[$_i]}" ]] && { _sup=1; break; }
+        done
+        (( _sup )) || _unsup="${_unsup:+$_unsup, }${_rows_wf[$_i]} (${_rows_concl[$_i]}, run ${_rows_id[$_i]})"
+    done
+    if [[ -n "$_req_missing" ]]; then
+        printf 'VERDICT: this head is NOT CLEARED — no run of the required workflow(s)\n'
+        printf '%s at this head concluded `success`.\n' "$_req_missing"
+        printf 'A fully-SKIPPED run (what a PR body or title edit produces, #1885) is\n'
+        printf 'not a verdict, and without the expected-band audit nothing here says\n'
+        printf 'whether the workflow should have run at all. So the absence is RED.\n'
+        printf 'REMEDY: re-run this verb with the PR NUMBER, so the audit decides whether\n'
+        printf 'it was expected; or, if this head genuinely needs no such run, pass\n'
+        printf '`--require-workflow none` and say so where you merge.\n'
+        _excluded_note independent
+        exit 4
+    fi
+    if [[ -n "$_unsup" ]]; then
+        printf 'VERDICT: this head is NOT CLEARED — a run that was not skipped concluded\n'
+        printf 'neither success nor failure, and no newer run of that workflow at this\n'
+        printf 'head succeeded: %s.\n' "$_unsup"
+        printf 'A cancelled or timed-out run has not spoken. Re-run it (or push) so a run\n'
+        printf 'of that workflow concludes, then re-run this verb (#1885).\n'
+        _excluded_note independent
+        exit 4
     fi
     # Reachable with `unexecuted > 0`: audit rc 0 (the GATING set is clean) with
     # a non-gating run still pending routes here, and the sentence below is

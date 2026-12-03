@@ -989,6 +989,22 @@ for s in .assertions .caseskipped .ceilingadj .err .failed .nocount .out .timedo
 done
 assert_eq "the repo root carries none of the runner's sidecar names" "$repo_stray" "0"
 
+# ── rerun-once (#2027): a suite red once then green is FLAKY (exit 0), but under
+# --require-run a red stays red with no rerun.
+mkdir -p "$WORK/rr"
+cat >"$WORK/rr/test-flaky-fixture.sh" <<FX
+#!/usr/bin/env bash
+if [ ! -e "$WORK/rr/seen" ]; then touch "$WORK/rr/seen"; echo "  FAIL: first run"; exit 1; fi
+echo "  PASS: second run"; echo "ALL TESTS PASSED (1 assertions)"
+FX
+run_probe 0 2 "$WORK/rr/test-flaky-fixture.sh"
+assert_eq "rerun-once: red then green exits 0" "$RC" "0"
+assert_contains "rerun-once: the FLAKY suite is named" "$OUT" "FLAKY $WORK/rr/test-flaky-fixture.sh"
+rm -f "$WORK/rr/seen"
+run_probe 0 2 --require-run "$WORK/rr/test-flaky-fixture.sh"
+assert_eq "rerun-once: --require-run keeps a red RED (no rerun)" "$RC" "1"
+EXPECTED=$(( EXPECTED + 3 ))
+
 # THE SUITE'S OWN COUNT, checked rather than assumed — the same rule this file
 # exists to enforce on the runner. A suite that silently ran fewer assertions
 # than it contains is a green that covers less than it appears to.

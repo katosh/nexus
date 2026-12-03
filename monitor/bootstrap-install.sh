@@ -332,4 +332,6 @@ cd "$_nexus_root"
 
 # $CLAUDE_BIN was resolved (and, if needed, installed) in the
 # "ensure a claude binary" section above, before prompt composition.
-exec "$CLAUDE_BIN" --dangerously-skip-permissions "$prompt_text"
+# bash + Grep/Glob for the bootstrap agent too (your-org/nexus-code#1949).
+[ -f "$_nexus_root/monitor/shellenv/agent-shell.sh" ] && . "$_nexus_root/monitor/shellenv/agent-shell.sh"
+exec "$CLAUDE_BIN" --dangerously-skip-permissions ${NEXUS_AGENT_TOOLS_ARG:+"$NEXUS_AGENT_TOOLS_ARG"} "$prompt_text"

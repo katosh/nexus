@@ -100,6 +100,15 @@ source "$SCRIPT_DIR/_log-mode.sh"
 export LABSH_WITH="${LABSH_WITH:-jupyterlab-code-formatter black isort}"
 
 PROJECT_DIR="${1:-$PWD}"
+# The root session runs in a scratch directory of symlinks that /shared-scratch's
+# purge can delete under us (your-org/your-nexus#560). Re-create it BEFORE
+# entering it, and on every tick below; a no-op for any other project.
+ROOTDIR_BIN="$SCRIPT_DIR/jupyter-root-dir.sh"
+ROOTDIR_MANAGED=0
+if [[ -x "$ROOTDIR_BIN" ]] && "$ROOTDIR_BIN" is-managed "$PROJECT_DIR" 2>/dev/null; then
+    ROOTDIR_MANAGED=1
+    "$ROOTDIR_BIN" ensure >/dev/null
+fi
 PROJECT_DIR=$(cd "$PROJECT_DIR" 2>/dev/null && pwd) || {
     echo "[$(date -Is)] labsh-svc: FATAL: project dir not found: ${1:-$PWD}" >&2
     exit 1
@@ -574,18 +583,24 @@ _replacement_handoff_ok() {
 }
 
 on_term() {
+    # The hand-off decision runs inside svc.sh's wait; its duration is logged so
+    # a decision that outran that wait (and became a KILL) is visible (#1693).
+    local _ot_t0 _ot_dt
+    _ot_t0=$(date +%s)
     _reap_periodic_group
     if _replacement_handoff_ok; then
+        _ot_dt=$(( $(date +%s) - _ot_t0 ))
         local j
         # svc.sh signalled this pid only: our own jobs (the probe-loop sleep,
         # a finished hook's subshell) go with us. The server is not one.
         for j in $(jobs -p); do kill "$j" 2>/dev/null; done
         printf 'pid=%s\nserver=%s\nat=%s\n' "$$" "$HANDOFF_SERVER" "$(date +%s)" \
             > "$HANDOFF_ACK.tmp.$$" && mv -f "$HANDOFF_ACK.tmp.$$" "$HANDOFF_ACK"
-        log "being REPLACED — leaving the healthy server (pid $HANDOFF_SERVER) running for the successor supervisor to adopt (your-org/nexus-code#1693); exiting"
+        log "being REPLACED — leaving the healthy server (pid $HANDOFF_SERVER) running for the successor supervisor to adopt (your-org/nexus-code#1693); hand-off decided in ${_ot_dt}s; exiting"
         exit 0
     fi
-    log "signal received — stopping labsh server, exiting"
+    _ot_dt=$(( $(date +%s) - _ot_t0 ))
+    log "signal received — stopping labsh server (decision took ${_ot_dt}s), exiting"
     labsh stop >/dev/null 2>&1 || true
     exit 0
 }
@@ -1258,6 +1273,32 @@ while true; do
     # Interruptible sleep: TERM during the nap must run the trap now,
     # not after INTERVAL elapses.
     sleep "$INTERVAL" & wait $! 2>/dev/null
+    # Heal the scratch root (#560) before the cwd heal re-enters it by path.
+    if (( ROOTDIR_MANAGED )); then
+        _rd_rc=0; _rd_msg=$("$ROOTDIR_BIN" ensure 2>&1 >/dev/null) || _rd_rc=$?
+        # A repair is logged each time; a persisting failure once, until it changes.
+        if (( _rd_rc == 0 )); then
+            [[ -n "$_rd_msg" ]] && log "root dir heal: ${_rd_msg//$'\n'/; }"
+            _rd_last=''
+        elif [[ "$_rd_msg" != "${_rd_last:-}" ]]; then
+            log "root dir heal FAILED (rc=$_rd_rc; the server keeps running; logged once until it changes): ${_rd_msg//$'\n'/; }"
+            _rd_last="$_rd_msg"
+        fi
+    fi
+    # Re-resolve our cwd BY PATH every tick (your-org/nexus-code#1904): after a
+    # sandbox mount repair it sits on the detached old mount, where getcwd()
+    # fails for this loop and every child it starts. A no-op when healthy.
+    # >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+    if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+        _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+        [[ -w . ]] && _nx_hw=1
+        builtin cd -- "$PWD" >/dev/null 2>&1
+        [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+        if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+        { exec {_nx_hfd}<&-; } 2>/dev/null
+        unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+    fi
+    # <<< nexus cwd heal <<<
     ticks=$(( ticks + 1 ))
     (( ticks % PERIODIC_EVERY == 0 )) && run_periodic
     if "$HEALTH" "$PROJECT_DIR" >/dev/null 2>&1; then

@@ -220,24 +220,24 @@ post_sha2=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 show_stat2=$("$REAL_GIT" --git-dir="$BARE" show --stat "$post_sha2")
 assert_contains "clean upload lands in commit"           "$show_stat2" "assets/2/clean.png"
 
-# ---- Test 3: .gitignore rule matches a sub-path (e.g. /assets/general/)
+# ---- Test 3: .gitignore rule matches a sub-path (e.g. /assets/7/)
 #
 # Edge case: ignore rule narrower than `/assets/`. The fix should still
 # detect it and force-add past it.
 
-echo '=== .gitignore=/assets/general/ → file lands when --issue routes elsewhere too ==='
-setup_fake_nexus "/assets/general/"
+echo '=== .gitignore=/assets/7/ → file lands when --issue routes elsewhere too ==='
+setup_fake_nexus "/assets/7/"
 
 PAYLOAD3="$WORK/in-general.txt"
 printf 'general-bucket\n' > "$PAYLOAD3"
 
-# No --issue, no --repo-path: defaults to assets/general/.
-run_upload "$PAYLOAD3"
-assert_eq "exit 0 on /assets/general/ ignore"            "$rc" "0"
-assert_contains "breadcrumb fires for narrow ignore"     "$stderr" "assets/general/in-general.txt"
+# --issue 7 routes to assets/7/ (the old assets/general/ default is refused, #551).
+run_upload "$PAYLOAD3" --issue 7
+assert_eq "exit 0 on /assets/7/ ignore"            "$rc" "0"
+assert_contains "breadcrumb fires for narrow ignore"     "$stderr" "assets/7/in-general.txt"
 post_sha3=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 show_stat3=$("$REAL_GIT" --git-dir="$BARE" show --stat "$post_sha3")
-assert_contains "narrow-ignore file lands in commit"     "$show_stat3" "assets/general/in-general.txt"
+assert_contains "narrow-ignore file lands in commit"     "$show_stat3" "assets/7/in-general.txt"
 
 # ---- summary ------------------------------------------------------------
 

@@ -64,9 +64,8 @@
 #       resumes.
 #  21.  Idempotency: an already-alive orchestrator window is NEVER
 #       killed/respawned (spawn-orch not called) — only re-pinned.
-#  22.  Pin never clobbers: when the canonical index is held by a
-#       DIFFERENT window, the orchestrator is left where it is and the
-#       refusal is logged.
+#  22.  Pin swaps, never kills: when the canonical index is held by a
+#       DIFFERENT window, the two swap places and the swap is logged.
 #  23.  Operator-engaged worker inclusion (#202): a wrapped-but-operator-
 #       engaged window IS respawned (valid `_openg_marked` mark whose
 #       `since` post-dates the wrap); a wrapped-and-abandoned window is
@@ -448,6 +447,18 @@ case "$cmd" in
     [ -n "$occ" ] && exit 1
     tmp="$TW.tmp"
     awk -F'\t' -v s="$sidx" -v d="$didx" 'BEGIN{OFS="\t"} $1==s{$1=d} {print}' "$TW" > "$tmp" && mv "$tmp" "$TW" ;;
+  swap-window)
+    src=""; dst=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -s) src="$2"; shift 2 ;;
+        -t) dst="$2"; shift 2 ;;
+        *)  shift ;;
+      esac
+    done
+    sidx="${src##*:}"; didx="${dst##*:}"
+    tmp="$TW.tmp"
+    awk -F'\t' -v s="$sidx" -v d="$didx" 'BEGIN{OFS="\t"} $1==s{$1=d; print; next} $1==d{$1=s; print; next} {print}' "$TW" > "$tmp" && mv "$tmp" "$TW" ;;
   kill-window)
     nm=""
     while [ $# -gt 0 ]; do [ "$1" = "-t" ] && nm="$2"; shift; done
@@ -1076,6 +1087,13 @@ if [[ -f "$ORCH_CALLS" ]] && grep -q -- "--target orchestrator" "$ORCH_CALLS"; t
 else
     fail "spawn-orch not called: $(cat "$ORCH_CALLS" 2>/dev/null) err=$(cat "$ROOT/err")"
 fi
+# your-org/nexus-code#1937 F4: step 1b's premise is ABSENCE, so it must not
+# force-replace a window the watcher's startup target guard spawned meanwhile.
+if [[ -f "$ORCH_CALLS" ]] && grep -q -- "--if-absent" "$ORCH_CALLS"; then
+    pass "orchestrator spawn passes --if-absent (re-verify under the shared spawn lock, #1937)"
+else
+    fail "spawn-orch called without --if-absent: $(cat "$ORCH_CALLS" 2>/dev/null)"
+fi
 orch_line=$(grep -n ORCH "$ROOT/order.log" | head -1 | cut -d: -f1)
 worker_line=$(grep -n WORKER "$ROOT/order.log" | head -1 | cut -d: -f1)
 if [[ -n "$orch_line" && -n "$worker_line" ]] && (( orch_line < worker_line )); then
@@ -1092,6 +1110,26 @@ if [[ -f "$SPAWN_CALLS" ]] && [[ "$(cat "$SPAWN_CALLS")" == "--resume w-active" 
     pass "worker w-active still resumed after orchestrator-first"
 else
     fail "worker not resumed: $(cat "$SPAWN_CALLS" 2>/dev/null)"
+fi
+cleanup_case
+
+# --- Case 20b (your-org/nexus-code#1937 F4): another spawner got there first.
+# spawn-fresh --if-absent exits 5 when the watcher's startup target guard (or
+# any spawner under the shared lock) brought the window up between step 1b's
+# window check and its own spawn. That is the right outcome, not a failure the
+# backstop has to cover, and the log must say which.
+echo '=== case 20b: spawn-fresh --if-absent rc 5 → logged as "another spawner", not as a failure ==='
+build_case 20b
+seed_healthy_watcher
+install_indexed_tmux
+printf '1\tservices\n' > "$BIN/wins"
+echo 5 > "$ROOT/spawn-orch.rc"
+run_recover --no-workers
+if grep -q "another spawner brought 'orchestrator' up first" "$ROOT/err" \
+   && ! grep -q "exited nonzero" "$ROOT/err"; then
+    pass "rc 5 from spawn-fresh --if-absent is logged as another spawner winning (#1937)"
+else
+    fail "rc 5 not distinguished: err=$(grep orchestrator "$ROOT/err")"
 fi
 cleanup_case
 
@@ -1115,21 +1153,21 @@ fi
 cleanup_case
 
 # --- Case 22: pin refuses to clobber a different window in the slot
-echo '=== case 22: canonical index held by a different window → pin refuses (no clobber) ==='
+echo '=== case 22: canonical index held by a different window → swapped, nothing killed (#2055) ==='
 build_case 22
 seed_healthy_watcher
 install_indexed_tmux
 printf '1\tservices\n2\tsomeworker\n4\torchestrator\n' > "$BIN/wins"
 run_recover --no-workers
-if grep -q "canonical index 2 held by 'someworker' — NOT moving" "$ROOT/err"; then
-    pass "pin refuses when slot occupied by a different window (logged loudly)"
+if grep -q "pinned to canonical window index 2 by swapping with 'someworker'" "$ROOT/err"; then
+    pass "pin swaps with the occupant (logged)"
 else
-    fail "no refusal logged: $(grep orchestrator "$ROOT/err")"
+    fail "no swap logged: $(grep orchestrator "$ROOT/err")"
 fi
-if grep -qP '^4\torchestrator$' "$BIN/wins" && grep -qP '^2\tsomeworker$' "$BIN/wins"; then
-    pass "no clobber: orchestrator left at 4, someworker untouched at 2"
+if grep -qP '^2\torchestrator$' "$BIN/wins" && grep -qP '^4\tsomeworker$' "$BIN/wins" && [[ $(wc -l < "$BIN/wins") == 3 ]]; then
+    pass "orchestrator at 2, someworker moved to 4, no window killed"
 else
-    fail "windows mutated: $(cat "$BIN/wins")"
+    fail "windows wrong: $(cat "$BIN/wins")"
 fi
 cleanup_case
 
@@ -2185,6 +2223,164 @@ if [[ "$(cat "$SPAWN_CALLS" 2>/dev/null)" == $'--resume w-m\n--resume w-z\n--res
 else
     fail "order: calls=[$(cat "$SPAWN_CALLS" 2>/dev/null)]"
 fi
+cleanup_case
+
+# --- Case hold-r1: an operator HOLD keeps recovery from starting a row ------
+# your-org/nexus-code#1938: on 2026-10-23 18:40 a full-stack restart started a
+# service that had been set `emit-only` to keep it out of a data-safety
+# window, because recovery never read that column (and must not: it means
+# "no auto-restart after a failure"). A hold is the explicit state. The unheld
+# twin in the SAME run is the potency control: the sweep does launch a down
+# row, so the held row's absence is the hold, not a broken launcher.
+echo '=== case hold-r1: a HELD down row is never started by recovery; its unheld twin is ==='
+build_case holdr1
+mkdir -p "$ROOT/svcH" "$ROOT/svcC" "$ROOT/monitor/.state/services"
+make_fake_wrapper "$ROOT/svcH" run.sh "$ROOT/svcH/started"
+make_fake_wrapper "$ROOT/svcC" run.sh "$ROOT/svcC/started"
+{
+    reg_line svcH "$ROOT/svcH" './run.sh' 'false'
+    reg_line svcC "$ROOT/svcC" './run.sh' 'false'
+} > "$REG"
+printf 'at=1\niso=2026-10-23T18:00:00-07:00\nby=w1\nreason=step-12 window\n' \
+    > "$ROOT/monitor/.state/services/svcH.hold"
+run_recover --services-only
+sleep 0.4
+[[ ! -e "$ROOT/svcH/started" && ! -e "$(svc_pidfile svcH)" ]] \
+    && pass "hold-r1: the HELD row was not launched (no marker, no pidfile)" \
+    || fail "hold-r1: a held row was started: $(grep svcH "$ROOT/err")"
+grep -qF "service 'svcH': HELD (since 2026-10-23T18:00:00-07:00 by w1: step-12 window) — NOT starting it" "$ROOT/err" \
+    && pass "hold-r1: the sweep says it is held, by whom and why" \
+    || fail "hold-r1: no HELD line: $(grep svcH "$ROOT/err")"
+[[ -e "$ROOT/svcC/started" ]] \
+    && pass "hold-r1: CONTROL — the unheld twin in the same sweep WAS launched" \
+    || fail "hold-r1: control twin not launched — the sweep launches nothing: $(cat "$ROOT/err")"
+grep -q 'services: 2 registered — 0 healthy, 1 relaunched, 1 left/skipped' "$ROOT/err" \
+    && pass "hold-r1: the summary counts the held row as left/skipped" \
+    || fail "hold-r1: summary: $(grep 'services:' "$ROOT/err")"
+[[ -e "$ROOT/monitor/.state/services/svcH.hold" ]] \
+    && pass "hold-r1: recovery never removes a hold" || fail "hold-r1: the hold file is gone"
+cleanup_case
+
+# --- Cases mnt-ro-*: never launch into a read-only fall-through ---------------
+# your-org/nexus-code#1938. During a mount repair a path under NEXUS_ROOT
+# resolves to the READ-ONLY parent, and a supervisor that `cd`s there keeps a
+# cwd whose relative writes fail for life. The launch waits (bounded, once per
+# run) for the tree to take a fresh write. A 0555 state dir is the stand-in for
+# the read-only mount, as in test-fs-guard.sh: _fs_probe.sh is errno-agnostic
+# by design. Its limit: it makes the PROBE fail; it does not move anything onto
+# a different mount, so it tests the wait, not the mount mechanics.
+echo '=== case mnt-ro-a: a launch waits for the tree to accept writes, then launches ==='
+build_case mntroa
+cp "$_real_test_dir/../_fs_probe.sh" "$ROOT/monitor/_fs_probe.sh"
+mkdir -p "$ROOT/svcR" "$ROOT/monitor/.state/services"
+make_fake_wrapper "$ROOT/svcR" run.sh "$ROOT/svcR/started"
+reg_line svcR "$ROOT/svcR" './run.sh' 'false' > "$REG"
+chmod 0555 "$ROOT/monitor/.state"
+# Restore write access only once recovery has SAID it saw the read-only tree
+# (then 1 s more, so it is really waiting). A fixed delay raced the load: at
+# load ~90 recovery reached the probe after a 2 s timer had already undone the
+# read-only state, and the case measured nothing. Bounded at 30 s, after which
+# it restores anyway (that is the no-guard case, which the assertions fail).
+( for _ in $(seq 300); do
+      grep -q 'the project tree is READ-ONLY right now' "$ROOT/err" 2>/dev/null && break
+      sleep 0.1
+  done
+  sleep 1; chmod 0755 "$ROOT/monitor/.state" ) &
+HELPER_PID=$!
+_t0=$SECONDS
+NEXUS_RECOVER_LAUNCH_RO_WAIT=20 run_recover --services-only
+_el=$(( SECONDS - _t0 ))
+wait "$HELPER_PID" 2>/dev/null; HELPER_PID=''
+chmod 0755 "$ROOT/monitor/.state" 2>/dev/null
+sleep 0.4
+grep -q "service 'svcR': the project tree is READ-ONLY right now" "$ROOT/err" \
+    && pass "mnt-ro-a: the launch noticed the read-only tree before launching" \
+    || fail "mnt-ro-a: no read-only notice — the guard was not reached: $(grep svcR "$ROOT/err")"
+grep -qE "service 'svcR': the project tree accepts writes again after [0-9]+s — launching" "$ROOT/err" \
+    && pass "mnt-ro-a: it waited for the tree to accept writes, then launched" \
+    || fail "mnt-ro-a: no recovered-and-launching line: $(grep svcR "$ROOT/err")"
+[[ -e "$ROOT/svcR/started" ]] \
+    && pass "mnt-ro-a: the service runs" || fail "mnt-ro-a: not launched: $(cat "$ROOT/err")"
+(( _el >= 1 && _el < 18 )) \
+    && pass "mnt-ro-a: the wait followed the tree (${_el}s), not the 20 s bound" \
+    || fail "mnt-ro-a: recovery took ${_el}s"
+cleanup_case
+
+echo '=== case mnt-ro-b: a tree that stays read-only — bounded, spent once, launched anyway ==='
+build_case mntrob
+cp "$_real_test_dir/../_fs_probe.sh" "$ROOT/monitor/_fs_probe.sh"
+mkdir -p "$ROOT/svcP" "$ROOT/svcQ" "$ROOT/monitor/.state/services"
+make_fake_wrapper "$ROOT/svcP" run.sh "$ROOT/svcP/started"
+make_fake_wrapper "$ROOT/svcQ" run.sh "$ROOT/svcQ/started"
+{
+    reg_line svcP "$ROOT/svcP" './run.sh' 'false'
+    reg_line svcQ "$ROOT/svcQ" './run.sh' 'false'
+} > "$REG"
+chmod 0555 "$ROOT/monitor/.state"
+_t0=$SECONDS
+NEXUS_RECOVER_LAUNCH_RO_WAIT=2 run_recover --services-only
+_el=$(( SECONDS - _t0 ))
+chmod 0755 "$ROOT/monitor/.state"
+sleep 0.4
+grep -q "service 'svcP': the project tree is still READ-ONLY after 2s — launching anyway" "$ROOT/err" \
+    && pass "mnt-ro-b: past the bound the first launch goes ahead and says so" \
+    || fail "mnt-ro-b: first row: $(grep svcP "$ROOT/err")"
+grep -q "service 'svcQ': the project tree is still READ-ONLY — launching without waiting again" "$ROOT/err" \
+    && pass "mnt-ro-b: the second launch does not wait again (spent once per run)" \
+    || fail "mnt-ro-b: second row: $(grep svcQ "$ROOT/err")"
+[[ -e "$ROOT/svcP/started" && -e "$ROOT/svcQ/started" ]] \
+    && pass "mnt-ro-b: both services run — a down service is worse than a degraded one" \
+    || fail "mnt-ro-b: not launched: $(cat "$ROOT/err")"
+(( _el < 2 + 10 )) \
+    && pass "mnt-ro-b: total wait bounded by ONE bound (${_el}s), not one per service" \
+    || fail "mnt-ro-b: recovery took ${_el}s"
+_left=''
+for _m in "${TMPDIR:-/tmp}"/.nexus-recover-ro-wait.*; do [[ -e "$_m" ]] && _left+=" $_m"; done
+[[ -z "$_left" ]] \
+    && pass "mnt-ro-b: the per-run wait marker is removed at the end of the run" \
+    || fail "mnt-ro-b: the run left its wait marker behind:$_left"
+cleanup_case
+
+echo '=== case mnt-ro-c: a workdir off the project tree is not gated; a writable tree is not delayed ==='
+build_case mntroc
+export NEXUS_ROOT="$ROOT"
+(
+    # shellcheck source=/dev/null
+    source "$RECOVER"
+    calls=0
+    nexus_path_writable() { calls=$(( calls + 1 )); return 1; }   # always read-only
+    NEXUS_RECOVER_LAUNCH_RO_WAIT=5
+    t0=$SECONDS; _recover_wait_tree_writable svcOff "/elsewhere/svcOff"; rc=$?
+    echo "off rc=$rc calls=$calls el=$(( SECONDS - t0 ))"
+    nexus_path_writable() { calls=$(( calls + 1 )); return 0; }   # writable
+    calls=0; t0=$SECONDS; _recover_wait_tree_writable svcOn "$ROOT/svcOn"; rc=$?
+    echo "on rc=$rc calls=$calls el=$(( SECONDS - t0 ))"
+) > "$ROOT/out" 2> "$ROOT/err"
+grep -qxE 'off rc=0 calls=0 el=[01]' "$ROOT/out" \
+    && pass "mnt-ro-c: a workdir outside NEXUS_ROOT is launched at once, unprobed" \
+    || fail "mnt-ro-c: off-tree: $(cat "$ROOT/out")"
+grep -qxE 'on rc=0 calls=1 el=[01]' "$ROOT/out" \
+    && pass "mnt-ro-c: a writable tree costs one probe and no wait" \
+    || fail "mnt-ro-c: writable: $(cat "$ROOT/out")"
+unset NEXUS_ROOT
+cleanup_case
+
+echo '=== case mnt-ro-d: a single launch OUTSIDE a recovery run leaves no RO-wait marker (#1947 item 5) ==='
+build_case mntrod
+export NEXUS_ROOT="$ROOT"
+(
+    # shellcheck source=/dev/null
+    source "$RECOVER"
+    nexus_path_writable() { return 1; }        # the tree stays read-only
+    NEXUS_RECOVER_LAUNCH_RO_WAIT=1
+    _recover_wait_tree_writable svcX "$ROOT/svcX"; echo "rc=$?"
+    [[ -e "$(_recover_ro_wait_marker)" ]] && echo "marker=present" || echo "marker=absent"
+    rm -f "$(_recover_ro_wait_marker)" 2>/dev/null
+) > "$ROOT/out" 2> "$ROOT/err"
+grep -qx 'rc=1' "$ROOT/out" && grep -qx 'marker=absent' "$ROOT/out" \
+    && pass "mnt-ro-d: the bounded wait still runs (rc 1), and no marker is left (it leaked from svc.sh start)" \
+    || fail "mnt-ro-d: $(cat "$ROOT/out") err=$(head -c 200 "$ROOT/err")"
+unset NEXUS_ROOT
 cleanup_case
 
 # --- summary ----------------------------------------------------------------

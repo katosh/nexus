@@ -127,17 +127,16 @@ entries out of it rather than trusting your table:
 
     mkdir -p {{STATE_DIR}}/cc-auto-update
     GH_TOKEN=$({{NEXUS_ROOT}}/monitor/mint-token.sh) gh api \
-        repos/anthropics/claude-code/contents/CHANGELOG.md --jq '.content' \
-      | tr -d '\n' | base64 -d \
+        -H 'Accept: application/vnd.github.raw' \
+        repos/anthropics/claude-code/contents/CHANGELOG.md \
       > {{STATE_DIR}}/cc-auto-update/changelog-{{CANDIDATE}}.md
 
-(the `tr -d '\n'` is portability insurance, not a fix for a measured
-failure: the API returns WRAPPED base64, and a bare `base64 -d` decodes
-that fine at rc 0 on this host — measured, GNU coreutils 8.28. Whether
-any `base64` you might meet rejects it is UNVERIFIED here. Keep the `tr`
-— it costs nothing — and do not "fix" a working pipeline elsewhere on
-the strength of this note.) Then write the per-entry ledger as you read,
-one line per entry, quote verbatim + disposition.
+(the RAW media type, not `--jq '.content' | base64 -d`: the contents API
+inlines base64 only up to 1 MB, and upstream's CHANGELOG.md is past that
+— the old form wrote an EMPTY file at rc 0, <your-org>/nexus-code#1900. If
+the saved file is empty or lacks `## {{CANDIDATE}}`, stop: that is a
+fetch failure, not a release with no entries.) Then write the per-entry
+ledger as you read, one line per entry, quote verbatim + disposition.
 
     {{NEXUS_ROOT}}/monitor/cc-harness/gate.sh --version {{CANDIDATE}} \
         2>&1 | tee {{STATE_DIR}}/cc-auto-update/gate-{{CANDIDATE}}.log

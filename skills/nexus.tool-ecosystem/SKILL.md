@@ -1,5 +1,5 @@
 ---
-description: "The <your-lab> software-tool ecosystem and the bug-routing protocol for lab agents. When an agent hits a bug or rough edge in a lab-authored tool (kompot, Mellon, Palantir, …), route the report FAST to the tool's code owner — open an issue on the owner's nexus asset repo (fall back to the tool's own repo) and @-ping the owner — rather than silently working around it. Carries the tool → owner → routing table and the first-line-tester rationale."
+description: "A bug or rough edge in a <your-lab> tool (kompot, Mellon, Palantir, ...): route the report to the tool's owner fast instead of silently working around it. Tool, owner and routing table."
 ---
 
 # nexus.tool-ecosystem — lab tools, their owners, and where to file a bug
@@ -72,6 +72,12 @@ When you hit a bug or rough edge in a lab-authored tool:
    literal bytes, tool version / commit SHA, and the smallest input
    that triggers it. A vague "kompot seems off" wastes the owner's
    triage budget; a copy-pasteable repro gets fixed.
+
+5. **Filing from an old report? Check the CURRENT release first.** An
+   issue filed from numbers measured three versions back was already
+   fixed in the live release. Run `git log <current-tag> -- <file>`, grep
+   the release notes for the subject, and re-measure on the deployed
+   version (or say it was not re-measured and the fix may exist).
 
 ### Worked example
 

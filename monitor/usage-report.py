@@ -131,6 +131,7 @@ EVENT_TO_VERB = {
     "wrap-up": "wrap-up", "window-retain": "wrap-up", "window-close": "retire-preflight",
     "skeptic-request": "skeptic", "skeptic-spawn": "skeptic", "skeptic-decision": "skeptic",
     "skeptic-verdict": "skeptic", "skeptic-nudge": "skeptic", "skeptic-escalate": "skeptic",
+    "skeptic-next-pass": "skeptic",
     "paste-followup": "paste-followup", "engaged-done": "engaged-done",
     "dashboard-update": "dashboard", "service-incident": "service-incident",
     "infra-incident": "service-incident", "respawn": "respawn",

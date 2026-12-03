@@ -315,6 +315,7 @@ assert_eq "the jq population is non-empty (a zero here would vacuously green eve
 # LOUD — the gate refuses outright. Verified mechanically below.
 jq_loud=(
     monitor/cc-floor.sh
+    monitor/hooks/read-allowlist-guard.sh
     monitor/ci-run-execution.sh
     monitor/declare-no-wait.sh
     monitor/declare-wait.sh
@@ -326,6 +327,9 @@ jq_loud=(
     monitor/watcher/_gh_stub.sh
     monitor/worker-health.sh
 )
+# `monitor/hooks/read-allowlist-guard.sh` (your-nexus#557) — LOUD, and only when
+# FENCED: with NEXUS_READ_ALLOWLIST unset it exits 0 before the jq gate (the blast
+# radius rule); once set, a missing jq REFUSES the call (exit 2, fail-closed).
 # `monitor/cc-floor.sh` — a NEW jq dependency, recorded as a DECISION
 # (your-org/nexus-code#1657). `propose` parses the GitHub API's JSON; without jq
 # it `die`s ("jq required", rc 1) before any API write, so nothing degrades and
@@ -508,6 +512,14 @@ expected_jq=(
     # its format changes, which is the direction that runs one session twice.
     # The auto-continue plan half (exit 27) is jq-free and unaffected.
     monitor/_autocontinue_plan.sh
+    # your-nexus#559. A DECISION (`_h` sorts between `_au` and `_p`).
+    # `hook_view` reads the per-window hook records with ONE jq call; without
+    # jq it sets HV_STATE=unknown. Its only consumer is pane-state.sh's
+    # side-by-side log, which records that row as `not comparable`: no verdict,
+    # paste or kill reads it. Not LOUD (a log must never refuse a probe) and
+    # not FALLBACK (no jq-free parse of the records is written), so the absence
+    # of jq is observable only as unknown rows in the log.
+    monitor/_hook_view.sh
     monitor/_paste-deliver.sh
     monitor/_submit_evidence.sh
     monitor/cc-auto-update-apply.sh

@@ -142,10 +142,6 @@ monitor/watcher/test-cc-update.sh::ledger=no::count=none
 monitor/watcher/test-cc-version.sh::ledger=no::count=none
 monitor/watcher/test-ci-diag-budget.sh::ledger=yes::count=none
 monitor/watcher/test-claude-loop.sh::ledger=no::count=none
-monitor/watcher/test-claude-md-618-remedies.sh::ledger=no::count=exact
-monitor/watcher/test-claude-md-block-coverage.sh::ledger=no::count=exact
-monitor/watcher/test-claude-md-lstree-pathspec.sh::ledger=no::count=none
-monitor/watcher/test-claude-md-window-key-vocabulary.sh::ledger=no::count=exact
 monitor/watcher/test-clone-drift.sh::ledger=yes::count=none
 monitor/watcher/test-cold-boot-manifest.sh::ledger=no::count=none
 monitor/watcher/test-comment-surface.sh::ledger=no::count=none
@@ -315,6 +311,8 @@ monitor/watcher/test-remote-service-log.sh::ledger=yes::count=none
 monitor/watcher/test-remote-service.sh::ledger=yes::count=none
 monitor/watcher/test-remote-source-enforcement.sh::ledger=yes::count=none
 monitor/watcher/test-remote-sshd-keys-gone.sh::ledger=yes::count=none
+monitor/watcher/test-remote-transfer-sshd.sh::ledger=yes::count=none
+monitor/watcher/test-remote-transfer.sh::ledger=yes::count=none
 monitor/watcher/test-reports-autoroll.sh::ledger=no::count=none
 monitor/watcher/test-reports-cache-stable.sh::ledger=no::count=none
 monitor/watcher/test-reports-roll.sh::ledger=no::count=none

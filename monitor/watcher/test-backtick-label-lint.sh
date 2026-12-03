@@ -54,7 +54,7 @@ while IFS= read -r f; do
     [[ -n "$f" && -f "$REPO_ROOT/$f" ]] || continue
     # This suite's own planted fixture (a heredoc below) is the positive
     # control and is excluded from the corpus for the same reason
-    # test-claude-md-block-coverage.sh excludes its own source.
+    # any corpus lint excludes its own source.
     [[ "$f" == monitor/watcher/test-backtick-label-lint.sh ]] && continue
     n=$((n+1))
     h=$(cd "$REPO_ROOT" && _bt_lint "$f"); [[ -n "$h" ]] && all+="$h"$'\n'

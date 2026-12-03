@@ -868,6 +868,59 @@ assert_contains "12 CONTROL …and the live edge is untouched" "$OUT" "state=liv
 run_gate OUT RC skQ
 assert_eq "12 CONTROL …so the debtor still BLOCKS" "$RC" "1"
 
+# ── 13. the one-awk batch read (#1924): a 0x1f value, and the fast path ──
+# `_ol_load` joins the filter fields with 0x1f, and `_obl_flatten` folds only
+# `\n` and `\t`. A hand-written value holding 0x1f shifted every later column
+# (skeptic F1 on #1948): the plant below read as creditor `I`, kind
+# `aws-backup`, and dropped out of `list --creditor aws-backup`, which is what
+# `skeptic-channel.sh` `_creditor_edges_pending` asks. Dropping a LIVE edge is
+# the release-permitting direction. The batch now skips such a record and its
+# caller reads it per field, and says so on stderr.
+echo "## 13. the batch read: a 0x1f value stays listed; the fast path is taken"
+reset_state
+export OBL_TMUX_WINDOWS=$'aws-backup\nskN'
+obl open --debtor skN --creditor aws-backup --round 1 >/dev/null
+printf 'id\tplant__aws-backup__skeptic-verdict\ndebtor\tplant\037I\ncreditor\taws-backup\nkind\tskeptic-verdict\nround\t1\nopened_at\t1700000000\nsettled_at\t\n' \
+    > "$STATE_DIR/obligations/plant__aws-backup__skeptic-verdict.rec"
+echo 1 > "$STATE_DIR/skeptic/pending/aws-backup"
+ERRF="$WORK/13.err"
+OUT=$(obl list --tsv --creditor aws-backup 2>"$ERRF")
+ROW=$(printf '%s\n' "$OUT" | awk -F'\t' '$5 == "plant__aws-backup__skeptic-verdict" { print $1 "|" $3 "|" $4 }')
+assert_eq "13 F1 the 0x1f-valued edge is still listed under --creditor, live" "$ROW" "live|aws-backup|skeptic-verdict"
+ROWN=$(printf '%s\n' "$OUT" | awk -F'\t' '$2 == "skN" { print $1 "|" $3 }')
+assert_eq "13 F1 CONTROL the batch-read edge beside it is listed too" "$ROWN" "live|aws-backup"
+assert_contains "13 F2 the per-field fallback for it is SAID on stderr" "$(cat "$ERRF")" "record plant__aws-backup__skeptic-verdict is not in the batch read"
+
+# THE FAST PATH IS COUNTED, NOT ASSUMED (skeptic F2 on #1948). A batch that
+# silently answers nothing gives every value right at the old cost, so only a
+# count of `obl_get` awks can see it (the #1917 lesson, test-longjob-cfg-batch.sh).
+# An awk on PATH that logs each call whose program is `obl_get`'s, then execs
+# the real one. `list` reads debtor, creditor and kind of EVERY record before
+# it filters, so a creditor nobody has scans the whole ledger and never reaches
+# `obl_state` (which reads through obl_get for its own reasons): 3 x 5 = 15
+# obl_get calls on the slow path, 0 on the batch.
+reset_state
+export OBL_TMUX_WINDOWS=$'cT\nd1\nd2\nd3\nd4\nd5'
+for i in 1 2 3 4 5; do obl open --debtor "d$i" --creditor cT --round 1 >/dev/null; done
+AWKBIN="$WORK/awkbin"; mkdir -p "$AWKBIN"; GETLOG="$WORK/13.gets"; : > "$GETLOG"
+cat > "$AWKBIN/awk" <<AWKSTUB
+#!/usr/bin/env bash
+for a in "\$@"; do [[ "\$a" == *'{ v = \$2 } END'* ]] && { printf 'x\n' >> "$GETLOG"; break; }; done
+exec "$(type -P awk)" "\$@"
+AWKSTUB
+chmod +x "$AWKBIN/awk"
+OUT=$(obl list --creditor cT 2>/dev/null)
+assert_contains "13 F2 CONTROL the five edges are listed" "$OUT" "(5 row(s);"
+OUT=$(PATH="$AWKBIN:$PATH" obl list --creditor nobody 2>"$ERRF")
+assert_eq "13 F2 list reads its filter fields from the batch: ZERO obl_get awks (slow path: 15)" "$(grep -c . "$GETLOG")" "0"
+assert_eq "13 F2 …and says nothing on stderr when the batch answered" "$(cat "$ERRF")" ""
+# POSITIVE CONTROL for the counter itself: obl_get through the same PATH must
+# count, or the zero above could be a counter that never counts.
+: > "$GETLOG"
+( PATH="$AWKBIN:$PATH"; source "$_test_dir/_obligations.sh"; obl_get "$STATE_DIR" d1__cT__skeptic-verdict debtor >/dev/null )
+assert_eq "13 F2 CONTROL the counter sees one obl_get awk" "$(grep -c . "$GETLOG")" "1"
+unset OBL_TMUX_WINDOWS
+
 # ---- summary -------------------------------------------------------------
 #
 # EXACT count guard. The ledger certifies that SOMETHING was asserted and
@@ -886,7 +939,7 @@ assert_eq "12 CONTROL …so the debtor still BLOCKS" "$RC" "1"
 # backslash continuation splits those two facts across two lines and the
 # guard reads as `count=none` — a suite under-crediting its own protection,
 # which is the declared limit that file records about itself.
-EXPECTED_ASSERTIONS=114
+EXPECTED_ASSERTIONS=121
 assert_eq "assertion-count guard: every assertion above actually ran" "$(( PASS + FAIL ))" "$EXPECTED_ASSERTIONS"
 
 th_summary_and_exit

@@ -67,6 +67,29 @@
 #      .state/services/<name>.stop-requested; status reads STOPPED; an
 #      automated restart (SVC_RESTART_ACTOR=watcher) is refused rc 76 and
 #      the `up` sweep skips it; an explicit start/restart clears it.
+# hold-1. operator HOLD (#1938) — stops nothing; automated and plain operator
+#      start/restart refused rc 77; recovery leaves a held row down; --force
+#      overrides once; release ends it (control: the same restart proceeds).
+# lint-1. `svc.sh lint` flags relative workdir/logfile/launch paths only.
+# mnt-s. one hung probe costs its own row; `status` honours its total
+#      deadline (control: one probe slot does not finish the fast rows).
+# mnt-st. a record past its bound renders STALE with its age and last verdict
+#      (control: the same record inside the bound renders as current).
+# mnt-c. the live cockpit under a pty: q answered while a probe hangs; cwd /
+#      for the cockpit and its prober; no prober outlives its cockpit.
+# sess-1. a child that left the supervisor's GROUP but not its SESSION is
+#      stopped by restart, which then re-supervises (#1926).
+# sess-2. a child that left the SESSION too: restart says UNSUPERVISED rc 1,
+#      and status reads DEGRADED/none, not UP with '-' (#1926).
+# orphan-abs. an orphan at cwd / with an ABSOLUTE launch is located by its
+#      argv path and reconciled (#1947 item 1).
+# walk. a REPARENTED session member on a deleted cwd makes the row DEGRADED,
+#      named as a session member (#1947 item 2).
+# starve. a hung probe stops holding a slot: with one slot, the row behind a
+#      hung one is still probed (#1947 item 3).
+# ident. the session sweep signals a pid only while its start time matches the
+#      snapshot taken at listing time; a reused or unreadable pid is never
+#      signalled (#1952 F4).
 #
 # Run: bash monitor/watcher/test-svc.sh
 # Expected: ALL TESTS PASSED, exit 0.
@@ -1342,6 +1365,577 @@ run_svc restart svc-s; sleep 1
 SVC_RESTART_ACTOR=watcher run_svc restart svc-s; sleep 1
 [[ $RC == 0 ]] && sup_live && pass "stopreq: CONTROL — an automated restart with no request proceeds" \
     || fail "stopreq: automated restart without a request: rc=$RC err=$(cat "$ROOT/err")"
+cleanup_case
+
+# --- Case hold-1: an operator HOLD (your-org/nexus-code#1938) ------------------
+# A hold stops nothing and keeps every automatic path from starting or
+# restarting the service; an operator start/restart needs --force; only
+# `release` ends it. The controls are the same verbs once released.
+echo '=== case hold-1: hold keeps a running service as it is; automation and plain start/restart refuse ==='
+build_case hold
+mkdir -p "$ROOT/wd-h"
+make_fake_wrapper "$ROOT/wd-h" wrapper.sh "$ROOT/wd-h/marker"
+hc="kill -0 \$(awk '{print \$2}' marker 2>/dev/null)"
+reg_line5 svc-h "$ROOT/wd-h" './wrapper.sh' "$hc" "$ROOT/wd-h/h.log" > "$REG"
+HOLDF="$ROOT/monitor/.state/services/svc-h.hold"
+pf=$(svc_pidfile svc-h)
+sup_pid() { local p=''; [[ -f "$pf" ]] && read -r p < "$pf"; [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && printf '%s' "$p"; }
+
+run_svc start svc-h; sleep 1
+p0=$(sup_pid); [[ -n "$p0" ]] && pass "hold: PRECONDITION service running (pid $p0)" || fail "hold: start failed: $(cat "$ROOT/err")"
+run_svc hold svc-h
+[[ $RC != 0 && ! -e "$HOLDF" ]] && grep -q 'a --reason is required' "$ROOT/err" \
+    && pass "hold: refused without a --reason, nothing recorded" \
+    || fail "hold without reason: rc=$RC file=$([[ -e "$HOLDF" ]] && echo yes) err=$(cat "$ROOT/err")"
+NEXUS_WORKER_WINDOW=w1 run_svc hold svc-h --reason "step-12 window"
+[[ $RC == 0 ]] && grep -qx 'reason=step-12 window' "$HOLDF" && grep -qx 'by=w1' "$HOLDF" && grep -q '^iso=.' "$HOLDF" \
+    && pass "hold: recorded with reason, actor and time" \
+    || fail "hold: rc=$RC body=$(cat "$HOLDF" 2>/dev/null) err=$(cat "$ROOT/err")"
+[[ "$(sup_pid)" == "$p0" ]] && pass "hold: stops nothing — the same supervisor still runs" \
+    || fail "hold: the supervisor changed or died"
+
+run_svc status
+grep -E '^ *[0-9]+ +svc-h +UP .*HELD since .* by w1: step-12 window' "$ROOT/out" >/dev/null \
+    && pass "hold: status keeps UP and leads DETAIL with the hold" \
+    || fail "hold: status row: $(grep svc-h "$ROOT/out")"
+
+SVC_RESTART_ACTOR=watcher run_svc restart svc-h; sleep 0.5
+[[ $RC == 77 && "$(sup_pid)" == "$p0" ]] \
+    && pass "hold: an automated restart is REFUSED (rc 77) and the service is untouched" \
+    || fail "hold: watcher restart rc=$RC pid=$(sup_pid) err=$(cat "$ROOT/err")"
+run_svc restart svc-h; sleep 0.5
+[[ $RC == 77 && "$(sup_pid)" == "$p0" ]] && grep -q -- "--force restart svc-h" "$ROOT/err" \
+    && pass "hold: a plain operator restart is refused too, and names --force and release" \
+    || fail "hold: operator restart rc=$RC pid=$(sup_pid) err=$(cat "$ROOT/err")"
+
+# Down + held: recovery leaves it down. The stop sentinel is removed so the
+# HOLD is the only thing that can be keeping it down.
+run_svc stop svc-h; sleep 0.5
+rm -f "$ROOT/monitor/.state/services/svc-h.stop-requested"
+[[ -z "$(sup_pid)" ]] || fail "hold: PRECONDITION stop did not stop it"
+run_svc status
+grep -E '^ *[0-9]+ +svc-h +HELD ' "$ROOT/out" >/dev/null \
+    && pass "hold: a held DOWN row reads HELD, not DOWN" \
+    || fail "hold: down row: $(grep svc-h "$ROOT/out")"
+run_svc up --no-workers; sleep 0.5
+[[ -z "$(sup_pid)" ]] && grep -q "svc-h': HELD (since" "$ROOT/err" \
+    && pass "hold: the recovery sweep (up) leaves a held service down and says why" \
+    || fail "hold: sweep: pid=$(sup_pid) $(grep svc-h "$ROOT/err")"
+run_svc start svc-h; sleep 0.5
+[[ $RC == 77 && -z "$(sup_pid)" ]] \
+    && pass "hold: a plain operator start is refused (rc 77)" \
+    || fail "hold: operator start rc=$RC pid=$(sup_pid)"
+run_svc --force start svc-h; sleep 1
+[[ $RC == 0 && -n "$(sup_pid)" && -e "$HOLDF" ]] \
+    && pass "hold: --force start runs it once and keeps the hold" \
+    || fail "hold: forced start rc=$RC pid=$(sup_pid) hold=$([[ -e "$HOLDF" ]] && echo yes) err=$(cat "$ROOT/err")"
+
+run_svc release svc-h
+[[ $RC == 0 && ! -e "$HOLDF" ]] && grep -q 'released the hold' "$ROOT/err" \
+    && pass "hold: release removes it" || fail "hold: release rc=$RC err=$(cat "$ROOT/err")"
+p1=$(sup_pid)
+SVC_RESTART_ACTOR=watcher run_svc restart svc-h; sleep 1
+[[ $RC == 0 && -n "$(sup_pid)" && "$(sup_pid)" != "$p1" ]] \
+    && pass "hold: CONTROL — released, the same automated restart proceeds" \
+    || fail "hold: control restart rc=$RC pid=$(sup_pid) was=$p1 err=$(cat "$ROOT/err")"
+run_svc hold watcher --reason x
+[[ $RC != 0 ]] && pass "hold: the nexus core cannot be held" || fail "hold watcher accepted"
+cleanup_case
+
+# --- Case lint-1: relative paths in a registry row (your-org/nexus-code#1938) --
+echo '=== case lint-1: svc.sh lint flags relative workdir/logfile/launch; absolute rows pass ==='
+build_case lint
+mkdir -p "$ROOT/wd"
+{
+    reg_line5 good "$ROOT/wd" "$ROOT/wd/run.sh --flag" 'true' "$ROOT/wd/x.log"
+    reg_line5 viaroot '$NEXUS_ROOT/wd' '$NEXUS_ROOT/wd/run.sh' 'true' ''
+    reg_line  pathcmd "$ROOT/wd" 'python3 -m http.server' 'true'
+} > "$REG"
+run_svc lint
+[[ $RC == 0 && ! -s "$ROOT/out" ]] \
+    && pass "lint: absolute rows (incl. \$NEXUS_ROOT-relative, PATH commands) are clean" \
+    || fail "lint clean: rc=$RC out=$(cat "$ROOT/out")"
+{
+    reg_line5 relwd 'wd' "$ROOT/wd/run.sh" 'true' "$ROOT/x.log"
+    reg_line5 rellog "$ROOT/wd" "$ROOT/wd/run.sh" 'true' 'logs/x.log'
+    reg_line  rellaunch "$ROOT/wd" './run.sh' 'true'
+} >> "$REG"
+run_svc lint
+[[ $RC == 1 ]] && grep -q "^relwd: workdir 'wd' is relative" "$ROOT/out" \
+    && grep -q "^rellog: logfile 'logs/x.log' is relative" "$ROOT/out" \
+    && grep -q "^rellaunch: launch './run.sh' is a relative path" "$ROOT/out" \
+    && [[ "$(wc -l < "$ROOT/out")" == 3 ]] \
+    && pass "lint: exactly the three relative rows flagged, rc 1" \
+    || fail "lint dirty: rc=$RC out=$(cat "$ROOT/out")"
+cleanup_case
+
+# --- Case mnt-s: one slow probe never holds the others (your-org/nexus-code#1938)
+# Measured 2026-10-23: one serial render, 82.7 s at load ~91. `status` now
+# probes in parallel under ONE total deadline. The potency control runs the
+# SAME registry with one probe slot: the fast rows behind the hung one then
+# never finish either, so the fast-row assertion is a measurement of the
+# parallelism, not of the fixture.
+echo '=== case mnt-s: a hung probe costs its own row only; status honours its total deadline ==='
+build_case slowprobe
+mkdir -p "$ROOT/wd"
+{
+    reg_line svcslow "$ROOT/wd" 'echo noop' 'sleep 40'
+    reg_line svcf1   "$ROOT/wd" 'echo noop' 'true'
+    reg_line svcf2   "$ROOT/wd" 'echo noop' 'true'
+    reg_line svcf3   "$ROOT/wd" 'echo noop' 'false'
+} > "$REG"
+_t0=$SECONDS
+SVC_STATUS_HEALTH_TIMEOUT=30 SVC_STATUS_DEADLINE=6 run_svc status
+_el=$(( SECONDS - _t0 ))
+(( _el < 6 + 10 )) \
+    && pass "slow probe: status returned at its deadline (${_el}s), not after the 30 s check" \
+    || fail "slow probe: status took ${_el}s"
+grep -qE 'svcslow +UNKNOWN .*did not finish within the 6s status deadline' "$ROOT/out" \
+    && pass "slow probe: the hung row is UNKNOWN and names the deadline, never DOWN" \
+    || fail "slow row: $(grep svcslow "$ROOT/out")"
+grep -qE 'svcf1 +UP' "$ROOT/out" && grep -qE 'svcf2 +UP' "$ROOT/out" && grep -qE 'svcf3 +DOWN' "$ROOT/out" \
+    && pass "slow probe: every other row has its real verdict" \
+    || fail "fast rows: $(grep -E 'svcf' "$ROOT/out")"
+SVC_STATUS_HEALTH_TIMEOUT=30 SVC_STATUS_DEADLINE=6 SVC_PROBE_JOBS=1 run_svc status
+grep -qE 'svcf1 +UNKNOWN .*status deadline' "$ROOT/out" \
+    && pass "slow probe: CONTROL — with ONE probe slot the rows behind the hung one do not finish" \
+    || fail "control: one slot still finished the fast rows — the main assertion does not measure parallelism: $(grep svcf1 "$ROOT/out")"
+cleanup_case
+
+# --- Case mnt-st: a record past its bound is never shown as current -----------
+echo '=== case mnt-st: the cockpit renders an old record as STALE with its last verdict ==='
+build_case stale
+mkdir -p "$ROOT/wd" "$ROOT/cache"
+reg_line svcold "$ROOT/wd" 'echo noop' 'true' > "$REG"
+export NEXUS_ROOT="$ROOT"
+PATH="$BIN:$PATH"
+# shellcheck source=/dev/null
+source "$SVC"
+C_G='' C_R='' C_Y='' C_DIM='' C_B='' C_0=''
+load_services
+now=$(date +%s)
+printf '%s\nUP\x1fpid:4242\x1f-\x1fhttp://localhost:1/\n' "$(( now - 500 ))" > "$ROOT/cache/res.row-svcold"
+printf '%s\nR\x1f\x1f\x1ffs\x1f\x1fOK\x1f\x1f\x1fwritable\nV\x1fSVC_FS_OK\x1f1\n' "$(( now - 500 ))" > "$ROOT/cache/res.fs"
+SVC_CACHE="$ROOT/cache" SVC_CACHE_MODE=live SVC_RESULT_STALE_SECONDS=80 SVC_CORE_STALE_SECONDS=30
+frame=$(render_status)
+grep -qE 'svcold +STALE .*result is 8m old \(bound 80s\), no probe running — last: UP \| http://localhost:1/' <<<"$frame" \
+    && pass "stale: a 500 s old record reads STALE, with its age, the bound and the last verdict" \
+    || fail "stale row: $(grep svcold <<<"$frame")"
+grep -qE '^ *fs +STALE .*last: OK' <<<"$frame" \
+    && pass "stale: an old fs record reads STALE too" \
+    || fail "stale fs: $(grep -E ' fs ' <<<"$frame")"
+grep -qE '0 +watcher +PENDING .*first watcher/orchestrator probe in flight' <<<"$frame" \
+    && pass "stale: no core record yet reads PENDING, never DOWN" \
+    || fail "pending core: $(grep watcher <<<"$frame")"
+SVC_RESULT_STALE_SECONDS=1000
+frame=$(render_status)
+grep -qE 'svcold +UP +pid:4242 +http://localhost:1/' <<<"$frame" \
+    && pass "stale: CONTROL — the same record inside its bound renders as current UP" \
+    || fail "stale control: $(grep svcold <<<"$frame")"
+printf '%s\nUP\x1fpid:4242\x1f-\x1fhttp://localhost:1/\n' "$now" > "$ROOT/cache/res.row-svcold"
+SVC_RESULT_STALE_SECONDS=80
+frame=$(render_status)
+grep -qE 'svcold +UP ' <<<"$frame" \
+    && pass "stale: a fresh record renders UP at the default bound" \
+    || fail "fresh row: $(grep svcold <<<"$frame")"
+SVC_CACHE='' SVC_CACHE_MODE=''
+unset NEXUS_ROOT
+cleanup_case
+
+# --- Case starve: a hung probe stops holding a slot (your-org/nexus-code#1947 item 3)
+# With every slot held by a hung probe, every other row stopped being probed and
+# went STALE. A probe past SVC_PROBE_HUNG_SECONDS no longer holds a slot (its
+# own key is still never probed twice). One slot, a hung row first, a fast row
+# behind it: the fast row must get a record long before the hung check's bound.
+echo '=== case starve: a hung probe does not starve the other rows of the only slot (#1947 item 3) ==='
+build_case starve
+mkdir -p "$ROOT/wd" "$ROOT/cache"
+{
+    reg_line svchung "$ROOT/wd" 'echo noop' 'sleep 60'
+    reg_line svcfast "$ROOT/wd" 'echo noop' 'true'
+} > "$REG"
+export NEXUS_ROOT="$ROOT"
+PATH="$BIN:$PATH"
+# shellcheck source=/dev/null
+source "$SVC"
+SVC_PROBE_JOBS=1 SVC_PROBE_HUNG_SECONDS=3 SVC_STATUS_HEALTH_TIMEOUT=40 REFRESH=1 SVC_PROBE_INTERVAL=300
+( _svc_prober "$ROOT/cache" "$$" ) & PROBER=$!
+got=''
+for _ in $(seq 1 25); do
+    [[ -s "$ROOT/cache/res.row-svcfast" ]] && { got=1; break; }
+    sleep 1
+done
+th_kill_own_child "$PROBER"
+[[ -n "$got" ]] \
+    && pass "starve: the fast row was probed while the hung one still ran (within 25 s; the hung check's bound is 40 s)" \
+    || fail "starve: no record for the fast row in 25 s: $(ls "$ROOT/cache")"
+[[ -e "$ROOT/cache/run.row-svchung" && ! -s "$ROOT/cache/res.row-svchung" ]] \
+    && pass "starve: the hung row is still in flight and was not probed twice" \
+    || fail "starve: hung row state: $(ls "$ROOT/cache")"
+sleep 1
+unset NEXUS_ROOT
+cleanup_case
+
+# --- Case mnt-c: the live cockpit, under a real pty ---------------------------
+# Three properties of #1938 B, end to end: (1) a key is answered while a probe
+# hangs (the old loop read one key per RENDER, and a render waited for every
+# probe); (2) the cockpit and its prober do not keep a cwd on the tree: the
+# directory it was started from is deleted, the stand-in for a detached
+# mount (getcwd fails on both; the stand-in does not reproduce the
+# still-serving old mount, which is irrelevant to where the cwd points);
+# (3) the prober does not outlive its cockpit, even when the cockpit is
+# SIGKILLed.
+echo '=== case mnt-c: cockpit answers q while a probe hangs; cwd is /; no prober outlives it ==='
+build_case cockpitpty
+mkdir -p "$ROOT/wd" "$ROOT/startdir"
+# Records must live OFF the tree, so svc.sh refuses a TMPDIR under NEXUS_ROOT:
+# the fixture's TMPDIR is a sibling of $ROOT, removed with it below.
+CTMP=$(mktemp -d -t nexus-svc-cockpit-tmp-XXXXXX)
+th_trap_exit '[ -z "$CTMP" ] || rm -rf -- "$CTMP"'   # a timed-out q must not leak .tmp.row-* (#2027)
+{
+    reg_line svchang "$ROOT/wd" 'echo noop' 'sleep 60'
+    reg_line svcok   "$ROOT/wd" 'echo noop' 'true'
+} > "$REG"
+# One cockpit, by pid; every process here is this test's own descendant.
+_cockpit_pid() {   # <script-pid> -> the bash running svc.sh under it
+    local q=("$1") p c a1 cf
+    while (( ${#q[@]} )); do
+        p=${q[0]}; q=("${q[@]:1}")
+        a1=$( { tr '\0' '\n' < "/proc/$p/cmdline"; } 2>/dev/null | sed -n 2p)
+        [[ "$a1" == "$SVC" ]] && { printf '%s' "$p"; return 0; }
+        for cf in /proc/"$p"/task/*/children; do
+            [[ -r "$cf" ]] || continue
+            for c in $(< "$cf"); do q+=("$c"); done
+        done 2>/dev/null
+    done
+    return 1
+}
+# _reap_script: end the `script` pty wrapper ($SCRIPT_PID, our own child) and
+# reap it, bounded. Under Slurm (no tty) a TERMed `script` whose cockpit was
+# SIGKILLed can stay alive, and a bare wait then blocks forever (#2141).
+_reap_script() {
+    th_kill_own_child "$SCRIPT_PID" 2>/dev/null
+    for _ in $(seq 50); do kill -0 "$SCRIPT_PID" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$SCRIPT_PID" 2>/dev/null && th_kill_own_child "$SCRIPT_PID" KILL
+    wait "$SCRIPT_PID" 2>/dev/null
+}
+_launch_cockpit() {
+    mkfifo "$ROOT/keys.$1"
+    ( cd "$ROOT/startdir" && exec env -u TMUX -u TMUX_PANE -u XDG_RUNTIME_DIR \
+        TMPDIR="$CTMP" TERM=dumb SHELL=/bin/bash PATH="$BIN:$PATH" NEXUS_ROOT="$ROOT" \
+        SVC_STATUS_HEALTH_TIMEOUT=50 SVC_REFRESH=1 "${@:2}" \
+        script -qfec "bash $SVC" "$ROOT/typescript.$1" < "$ROOT/keys.$1" >/dev/null 2>&1 ) &
+    SCRIPT_PID=$!
+    exec {KEYS}>"$ROOT/keys.$1"
+    COCKPIT=''; PROBER=''
+    for _ in $(seq 150); do
+        [[ -z "$COCKPIT" ]] && COCKPIT=$(_cockpit_pid "$SCRIPT_PID")
+        for _pf in "$CTMP"/svc-cockpit.*/prober.pid; do
+            [[ -r "$_pf" ]] && read -r PROBER < "$_pf"
+        done
+        [[ -n "$COCKPIT" && -n "$PROBER" ]] && break
+        sleep 0.1
+    done
+}
+_launch_cockpit 1
+[[ -n "$COCKPIT" && -n "$PROBER" ]] \
+    && pass "cockpit: PRECONDITION running under a pty (cockpit $COCKPIT, prober $PROBER)" \
+    || fail "cockpit did not start: cockpit=$COCKPIT prober=$PROBER ts=$(tail -c 400 "$ROOT/typescript.1" 2>/dev/null)"
+rmdir "$ROOT/startdir"
+[[ "$(readlink "/proc/$COCKPIT/cwd")" == / && "$(readlink "/proc/$PROBER/cwd")" == / ]] \
+    && pass "cockpit: its cwd and its prober's are / — deleting where it was started strands nothing" \
+    || fail "cockpit cwd: $(readlink "/proc/$COCKPIT/cwd") prober cwd: $(readlink "/proc/$PROBER/cwd")"
+sleep 3
+grep -aqE 'svcok +UP' "$ROOT/typescript.1" && grep -aqE 'svchang +PENDING' "$ROOT/typescript.1" \
+    && pass "cockpit: the fast row shows UP while the hung row is PENDING" \
+    || fail "cockpit frame: $(grep -aoE '(svcok|svchang) +[A-Z]+' "$ROOT/typescript.1" | sort -u | tr '\n' ' ')"
+_t0=$(date +%s.%N)
+printf q >&"$KEYS"
+for _ in $(seq 150); do kill -0 "$SCRIPT_PID" 2>/dev/null || break; sleep 0.1; done
+_el=$(echo "$(date +%s.%N) - $_t0" | bc)
+if kill -0 "$SCRIPT_PID" 2>/dev/null; then
+    # your-org/nexus-code#1980: one CI miss (PSI 76.9%), NOT reproduced under an
+    # induced single-core stall (q answered in 1.18 s). Record what is needed to
+    # attribute the next one BEFORE the kill destroys it: which layer is still
+    # alive (the cockpit that should have read q, or only the `script` wrapper
+    # after the cockpit returned), the cockpit's run state and wait channel,
+    # and the CPU stall at the moment of failure.
+    _q_st=$( { read -r -a _q_a && printf '%s' "${_q_a[2]:-?}"; } 2>/dev/null < "/proc/$COCKPIT/stat") || _q_st=gone
+    _q_wc=$(cat "/proc/$COCKPIT/wchan" 2>/dev/null) || _q_wc=-
+    fail "cockpit: q not answered within 15 s while a probe hangs [cockpit=$COCKPIT alive=$(kill -0 "$COCKPIT" 2>/dev/null && echo yes || echo no) state=${_q_st:-gone} wchan=${_q_wc:--} cpu-stall%=$(th_cpu_pressure) prober-alive=$(kill -0 "$PROBER" 2>/dev/null && echo yes || echo no) typescript-tail=$(tail -c 200 "$ROOT/typescript.1" 2>/dev/null | tr -c '[:print:]' '.')]"
+    th_kill_own_child "$SCRIPT_PID"
+else
+    (( $(echo "$_el < 5" | bc) )) \
+        && pass "cockpit: q answered in ${_el}s while a probe hangs (bound 5 s; the probe waits 50 s)" \
+        || fail "cockpit: q took ${_el}s"
+fi
+exec {KEYS}>&-
+for _ in $(seq 40); do kill -0 "$PROBER" 2>/dev/null || break; sleep 0.1; done
+[[ -n "$PROBER" ]] && ! kill -0 "$PROBER" 2>/dev/null && ! ls -d "$CTMP"/svc-cockpit.* >/dev/null 2>&1 \
+    && pass "cockpit: on quit the prober is gone and its record directory removed" \
+    || fail "cockpit quit: prober alive=$(kill -0 "$PROBER" 2>/dev/null && echo yes) dirs=$(ls -d "$CTMP"/svc-cockpit.* 2>/dev/null)"
+
+mkdir -p "$ROOT/startdir"
+_launch_cockpit 2
+[[ -n "$COCKPIT" && -n "$PROBER" ]] || fail "cockpit 2 did not start"
+kill -KILL "$COCKPIT" 2>/dev/null
+for _ in $(seq 60); do kill -0 "$PROBER" 2>/dev/null || break; sleep 0.1; done
+[[ -n "$PROBER" ]] && ! kill -0 "$PROBER" 2>/dev/null \
+    && pass "cockpit: a SIGKILLed cockpit's prober exits on its own" \
+    || { fail "cockpit: prober [$PROBER] outlived a SIGKILLed cockpit, or never started"; [[ -n "$PROBER" ]] && th_kill_own_child "$PROBER"; }
+exec {KEYS}>&-
+_reap_script
+# The exiting prober removes its directory after it is gone: poll up to 5 s.
+for _ in $(seq 50); do compgen -G "$CTMP/svc-cockpit.*" >/dev/null || break; sleep 0.1; done
+[[ -n "$PROBER" ]] && ! ls -d "$CTMP"/svc-cockpit.* >/dev/null 2>&1 \
+    && pass "cockpit: a SIGKILLed cockpit's record directory is removed by its exiting prober" \
+    || fail "cockpit: record directory leaked after SIGKILL: $(ls -d "$CTMP"/svc-cockpit.* 2>/dev/null)"
+
+# your-org/nexus-code#1959: a probe job that publishes between the quit path's
+# rm scan and its rmdir leaks the record directory (1 run in 40 on dev). rm's
+# window is microseconds, so a shim WIDENS it: for the record directory only it
+# does what `rm -rf` does (unlink the entries it sees, then rmdir) with a 4 s
+# gap between the two steps. Every other rm passes through to the real one.
+# A row whose healthcheck takes 2 s is re-probed every second, and q is sent
+# the moment a FRESH job starts, so that job publishes inside the gap on every
+# run. Before the fix the quit path removed once and leaked; it must retry.
+mkdir -p "$ROOT/startdir" "$ROOT/rmshim"
+_real_rm=$(command -v rm)
+cat > "$ROOT/rmshim/rm" <<SHIM
+#!/bin/bash
+if [[ \$# -eq 3 && "\$1" == -rf && "\$2" == -- && "\$3" == */svc-cockpit.* ]]; then
+    find "\$3" -mindepth 1 -delete 2>/dev/null
+    printf 'x\n' >> "$ROOT/rmshim.calls"
+    sleep 4
+    rmdir -- "\$3" 2>/dev/null
+    exit
+fi
+exec "$_real_rm" "\$@"
+SHIM
+chmod +x "$ROOT/rmshim/rm"
+reg_line svcslow "$ROOT/wd" 'echo noop' 'sleep 2' > "$REG"
+_launch_cockpit 3 SVC_PROBE_INTERVAL=1 PATH="$ROOT/rmshim:$BIN:$PATH"
+[[ -n "$COCKPIT" && -n "$PROBER" ]] || fail "cockpit 3 did not start"
+# compgen -G, not a bare `ls` glob: under nullglob a vanished glob lists `.`.
+_rec=$(compgen -G "$CTMP/svc-cockpit.*")
+_m0='' _m=''
+for _ in $(seq 200); do
+    _m=$(cat "$_rec/run.row-svcslow" 2>/dev/null)
+    if [[ -z "$_m0" ]]; then _m0=$_m
+    elif [[ -n "$_m" && "$_m" != "$_m0" ]]; then break
+    fi
+    sleep 0.05
+done
+[[ -n "$_m" && "$_m" != "$_m0" ]] \
+    && pass "cockpit: PRECONDITION a fresh 2 s probe job is in flight at quit" \
+    || fail "cockpit 3: no fresh probe job seen (first=[$_m0] last=[$_m])"
+printf q >&"$KEYS"
+for _ in $(seq 300); do kill -0 "$SCRIPT_PID" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$SCRIPT_PID" 2>/dev/null && fail "cockpit 3: q not answered within 30 s"
+exec {KEYS}>&-
+_reap_script
+[[ -s "$ROOT/rmshim.calls" ]] \
+    && pass "cockpit: PRECONDITION the quit path reached the widened rm ($(wc -l < "$ROOT/rmshim.calls") pass(es))" \
+    || fail "cockpit 3: the rm shim was never called on the record directory"
+! compgen -G "$CTMP/svc-cockpit.*" >/dev/null \
+    && pass "cockpit: a probe publishing inside rm's scan-to-rmdir window does not leak the record directory (#1959)" \
+    || fail "cockpit quit (#1959): record directory leaked: $(ls -A "$CTMP"/svc-cockpit.* 2>/dev/null | tr '\n' ' ')"
+rm -rf -- "${CTMP:?}"
+cleanup_case
+
+# --- Cases sess-*/orphan-abs/walk: the service is the supervisor's SESSION ----
+# your-org/nexus-code#1926 and #1947 items 1-2. A supervisor is setsid'd by
+# recovery, so it leads a session; a child that leaves its PROCESS GROUP stays
+# in that session. These wrappers start such a child (python3 os.setpgid, the
+# portable way to leave a group without leaving the session, or setsid to leave
+# both) and record its pid; the healthcheck is "that child is alive".
+stage_cwd_heal() { cp "$_real_test_dir/../_cwd_heal.sh" "$ROOT/monitor/_cwd_heal.sh"; }
+make_escaping_wrapper() {   # <workdir> <script> <mode: group|session>
+    local esc
+    case "$3" in
+        group)   esc="python3 -c 'import os,sys; os.setpgid(0,0); os.execvp(\"sleep\", [\"sleep\",\"300\"])' &" ;;
+        session) esc="setsid sleep 300 &" ;;
+    esac
+    cat > "$1/$2" <<WRAP
+#!/usr/bin/env bash
+$esc
+echo \$! > "$1/child.pid"
+while true; do sleep 1; done
+WRAP
+    chmod +x "$1/$2"
+}
+child_alive() { local c=''; [[ -s "$1/child.pid" ]] && read -r c < "$1/child.pid"; [[ "$c" =~ ^[0-9]+$ ]] && kill -0 "$c" 2>/dev/null; }
+
+echo '=== case sess-1: restart stops a child that left the GROUP but not the SESSION, and re-supervises (#1926) ==='
+build_case sess1
+stage_cwd_heal
+mkdir -p "$ROOT/wd-e"
+make_escaping_wrapper "$ROOT/wd-e" run.sh group
+hc="kill -0 \$(cat child.pid 2>/dev/null) 2>/dev/null"
+reg_line5 svc-e "$ROOT/wd-e" "$ROOT/wd-e/run.sh" "$hc" "$ROOT/wd-e/e.log" > "$REG"
+pf=$(svc_pidfile svc-e)
+run_svc start svc-e; sleep 1.5
+old_child='' old_sup=''
+read -r old_child < "$ROOT/wd-e/child.pid" 2>/dev/null
+read -r old_sup < "$pf" 2>/dev/null
+[[ "$old_child" =~ ^[0-9]+$ ]] && kill -0 "$old_child" 2>/dev/null \
+    && [[ "$(ps -o pgid= -p "$old_child" | tr -d ' ')" != "$old_sup" && "$(ps -o sid= -p "$old_child" | tr -d ' ')" == "$old_sup" ]] \
+    && pass "sess-1: PRECONDITION the child left the supervisor's group but is in its session" \
+    || fail "sess-1: precondition: child=$old_child sup=$old_sup pgid=$(ps -o pgid= -p "$old_child") sid=$(ps -o sid= -p "$old_child")"
+run_svc restart svc-e; sleep 1.5
+new_sup=''; read -r new_sup < "$pf" 2>/dev/null
+[[ $RC == 0 ]] && ! kill -0 "$old_child" 2>/dev/null && grep -q "outlived the supervisor in its session" "$ROOT/err" \
+    && pass "sess-1: restart stopped the escaped child (rc 0) and said so" \
+    || fail "sess-1: rc=$RC old child alive=$(kill -0 "$old_child" 2>/dev/null && echo yes) err=$(cat "$ROOT/err")"
+[[ "$new_sup" =~ ^[0-9]+$ && "$new_sup" != "$old_sup" ]] && kill -0 "$new_sup" 2>/dev/null && child_alive "$ROOT/wd-e" \
+    && pass "sess-1: a NEW supervisor runs (and its child): the service is supervised again" \
+    || fail "sess-1: new supervisor=$new_sup old=$old_sup"
+run_svc status
+grep -qE "svc-e +UP +pid:$new_sup" "$ROOT/out" \
+    && pass "sess-1: status reads UP under the new supervisor pid" \
+    || fail "sess-1: status: $(grep svc-e "$ROOT/out")"
+run_svc stop svc-e; sleep 0.5
+cleanup_case
+
+echo '=== case sess-2: a child that left the SESSION too → restart says UNSUPERVISED (rc 1); status DEGRADED (#1926) ==='
+build_case sess2
+stage_cwd_heal
+mkdir -p "$ROOT/wd-s"
+make_escaping_wrapper "$ROOT/wd-s" run.sh session
+hc="kill -0 \$(cat child.pid 2>/dev/null) 2>/dev/null"
+reg_line5 svc-u "$ROOT/wd-s" "$ROOT/wd-s/run.sh" "$hc" "$ROOT/wd-s/u.log" > "$REG"
+run_svc start svc-u; sleep 1.5
+esc_child=''; read -r esc_child < "$ROOT/wd-s/child.pid" 2>/dev/null
+run_svc restart svc-u; sleep 0.5
+[[ $RC != 0 ]] && grep -q "UNSUPERVISED" "$ROOT/err" && ! grep -qE "svc-u: (healthy|relaunched)$" "$ROOT/err" \
+    && pass "sess-2: restart refuses to call it healthy: UNSUPERVISED, rc $RC, remedy named" \
+    || fail "sess-2: rc=$RC err=$(cat "$ROOT/err")"
+run_svc status
+grep -qE "svc-u +DEGRADED +none .*NO supervisor record although it had one" "$ROOT/out" \
+    && pass "sess-2: status reads DEGRADED / none (it had a supervisor), not UP with '-'" \
+    || fail "sess-2: status: $(grep svc-u "$ROOT/out")"
+[[ "$esc_child" =~ ^[0-9]+$ ]] && th_kill_fixture_pid "$esc_child" "$ROOT"
+cleanup_case
+
+echo '=== case orphan-abs: an orphan at cwd / with an ABSOLUTE launch path is located and reconciled (#1947 item 1) ==='
+build_case orphanabs
+stage_cwd_heal
+mkdir -p "$ROOT/wd-o"
+make_fake_wrapper "$ROOT/wd-o" run.sh "$ROOT/wd-o/marker"
+hc="kill -0 \$(awk '{print \$2}' marker 2>/dev/null) 2>/dev/null"
+reg_line5 svc-o "$ROOT/wd-o" "$ROOT/wd-o/run.sh" "$hc" "$ROOT/wd-o/o.log" > "$REG"
+# The orphan: a supervisor running at cwd `/` (as every migrated row does),
+# with its pid record stale, so the row reads healthy-but-unsupervised.
+( cd / && setsid bash "$ROOT/wd-o/run.sh" >/dev/null 2>&1 & ); sleep 1
+orph=''; read -r _ orph < "$ROOT/wd-o/marker" 2>/dev/null
+bash -c 'exit 0' & GHOST=$!; wait "$GHOST" 2>/dev/null
+echo "$GHOST" > "$(svc_pidfile svc-o)"
+[[ "$(readlink "/proc/$orph/cwd")" == / ]] && pass "orphan-abs: PRECONDITION orphan supervisor $orph runs at cwd /" \
+    || fail "orphan-abs: precondition: orphan=$orph cwd=$(readlink "/proc/$orph/cwd")"
+run_svc restart svc-o; sleep 1
+[[ $RC == 0 ]] && grep -q "reconciled" "$ROOT/err" && ! kill -0 "$orph" 2>/dev/null \
+    && pass "orphan-abs: located by its absolute argv path, bounced, reconciled (rc 0)" \
+    || fail "orphan-abs: rc=$RC orphan alive=$(kill -0 "$orph" 2>/dev/null && echo yes) err=$(cat "$ROOT/err")"
+run_svc stop svc-o; sleep 0.5
+[[ "$orph" =~ ^[0-9]+$ ]] && th_kill_fixture_pid "$orph" "$ROOT"
+cleanup_case
+
+echo '=== case walk: a REPARENTED session member on a deleted cwd makes the row DEGRADED (#1947 item 2) ==='
+build_case walk
+stage_cwd_heal
+mkdir -p "$ROOT/wd-w" "$ROOT/wd-w/inner"
+cat > "$ROOT/wd-w/run.sh" <<WRAP
+#!/usr/bin/env bash
+# DOUBLE FORK: the outer subshell exits at once, so the child is reparented out
+# of this supervisor's tree, but stays in its session (a daemonized server).
+( ( cd "$ROOT/wd-w/inner" && exec sleep 300 ) & echo \$! > "$ROOT/wd-w/child.pid" )
+while true; do sleep 1; done
+WRAP
+chmod +x "$ROOT/wd-w/run.sh"
+hc="kill -0 \$(cat child.pid 2>/dev/null) 2>/dev/null"
+reg_line5 svc-w "$ROOT/wd-w" "$ROOT/wd-w/run.sh" "$hc" "$ROOT/wd-w/w.log" > "$REG"
+run_svc start svc-w; sleep 1.5
+wchild='' wsup=''
+read -r wchild < "$ROOT/wd-w/child.pid" 2>/dev/null
+read -r wsup < "$(svc_pidfile svc-w)" 2>/dev/null
+_ppid=$(ps -o ppid= -p "$wchild" 2>/dev/null | tr -d ' ')
+_sid=$(ps -o sid= -p "$wchild" 2>/dev/null | tr -d ' ')
+[[ "$_ppid" != "$wsup" && "$_sid" == "$wsup" ]] \
+    && pass "walk: PRECONDITION the member is reparented (ppid $_ppid) yet in the supervisor's session" \
+    || fail "walk: precondition: child=$wchild ppid=$_ppid sid=$_sid sup=$wsup"
+rm -rf "$ROOT/wd-w/inner"   # the stand-in for a detached cwd: getcwd now fails for it
+run_svc status
+grep -qE "svc-w +DEGRADED .*cwd deleted.*session member pid $wchild" "$ROOT/out" \
+    && pass "walk: DEGRADED for the reparented member's deleted cwd, named as a session member" \
+    || fail "walk: status: $(grep svc-w "$ROOT/out")"
+run_svc stop svc-w; sleep 0.5
+[[ "$wchild" =~ ^[0-9]+$ ]] && th_kill_fixture_pid "$wchild" "$ROOT"
+cleanup_case
+
+# --- Case ident: the session sweep signals only a pid it can still identify ----
+# your-org/nexus-code#1952 F4. A member that exits between the listing and the
+# signal frees its pid for reuse. The identity filter is driven directly over a
+# planted stat root (SVC_PROCFS), then the sweep itself with `kill` and the
+# session listing stubbed, so no real process is ever signalled.
+echo '=== case ident: the session sweep signals a pid only while its start time matches (#1952 F4) ==='
+build_case ident
+stage_cwd_heal
+export NEXUS_ROOT="$ROOT"
+PATH="$BIN:$PATH"
+# shellcheck source=/dev/null
+source "$SVC"
+FP="$ROOT/fakeproc"
+plant_stat() {   # <pid> <starttime> [<session>]: a stat line whose comm holds ") " and spaces
+    mkdir -p "$FP/$1"
+    printf '%s (a) b (c) S 1 %s %s 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 %s 1000 10\n' "$1" "$1" "${3:-4000}" "$2" > "$FP/$1/stat"
+}
+plant_stat 4242 777001
+plant_stat 4343 777002
+plant_stat 4545 777003 4999   # a REUSED pid: alive, readable, but in another session
+got=$(SVC_PROCFS="$FP" _svc_starttime 4242)
+[[ "$got" == 777001 ]] && pass "ident: field 22 read after the LAST ') ' of a comm holding parens and spaces" \
+    || fail "ident: starttime parse got [$got]"
+got=$(printf '4242 777001\n' | SVC_PROCFS="$FP" _svc_identity_confirmed)
+[[ "$got" == 4242 ]] && pass "ident (a): a pid whose start time matches its snapshot is KEPT" \
+    || fail "ident (a): got [$got]"
+# (b) and (c) each ride beside a matching pair: an empty answer would also
+# "drop" them, so the kept 4242 is what makes the drop a measurement.
+got=$(printf '4343 777001\n4242 777001\n' | SVC_PROCFS="$FP" _svc_identity_confirmed)
+[[ "$got" == 4242 ]] && pass "ident (b): a start-time MISMATCH (the pid was reused) is DROPPED, the match beside it kept" \
+    || fail "ident (b): got [$got]"
+got=$(printf '4444 777001\n4242 777001\n' | SVC_PROCFS="$FP" _svc_identity_confirmed)
+[[ "$got" == 4242 ]] && pass "ident (c): an UNREADABLE stat (exited, or /proc unreadable) is DROPPED, the match beside it kept" \
+    || fail "ident (c): got [$got]"
+got=$(printf '4242\n4444\n' | SVC_PROCFS="$FP" _svc_identity_snapshot)
+[[ "$got" == '4242 777001' ]] && pass "ident: the snapshot keeps only pids whose start time it can read" \
+    || fail "ident: snapshot got [$got]"
+# #1953 F3: with the swept sid, the session is read in the SAME stat read and
+# must match. 4545 is readable but sits in session 4999, i.e. the listed member
+# exited and its pid now belongs to a stranger. 4242 beside it is what makes the
+# drop a measurement; without the sid both are kept (the control).
+got=$(printf '4545\n4242\n' | SVC_PROCFS="$FP" _svc_identity_snapshot 4000)
+[[ "$got" == '4242 777001' ]] && pass "ident (d): a pid no longer in the swept session is DROPPED at the snapshot, the member beside it kept" \
+    || fail "ident (d): snapshot with sid got [$got]"
+got=$(printf '4545\n4242\n' | SVC_PROCFS="$FP" _svc_identity_snapshot | tr '\n' ' ')
+[[ "$got" == '4545 777003 4242 777001 ' ]] && pass "ident (d) control: without a sid the same two pids are both kept" \
+    || fail "ident (d) control: got [$got]"
+# The sweep end to end: the session lists 4242 (identifiable) and 4444 (no
+# stat). Only 4242 may be signalled, and the dropped one is SAID.
+out=$(
+    SVC_PROCFS="$FP"
+    _nexus_session_members() {
+        if [[ ! -e "$ROOT/listed" ]]; then : > "$ROOT/listed"; printf '4242\n4444\n4545\n'; fi
+    }
+    kill() { printf 'kill %s\n' "$*" >> "$ROOT/kills"; }
+    _svc_stop_session_survivors svc-i 4000 2>&1
+)
+kills=$(cat "$ROOT/kills" 2>/dev/null)
+[[ "$kills" == 'kill -TERM 4242' ]] && pass "ident: the sweep TERMs the identified member only (got: $kills)" \
+    || fail "ident: sweep signalled [$kills]"
+grep -q '2 of 3 session 4000 member(s) have no readable start time, or are no longer in session 4000 — NOT signalled' <<<"$out" \
+    && pass "ident: the unidentifiable member and the reused pid are named as NOT signalled" \
+    || fail "ident: sweep output: $out"
+unset NEXUS_ROOT
 cleanup_case
 
 # --- summary ---------------------------------------------------------------------

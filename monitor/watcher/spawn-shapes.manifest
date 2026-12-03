@@ -71,6 +71,7 @@ monitor/svc.sh#1	command	n/a	no-sendkeys	not-a-spawn	Inside a heredoc printed to
 monitor/watcher/entry.sh#1	bare	n/a	no-sendkeys	not-a-spawn	Inside a heredoc printed to stderr — the "run it in another window" hint. Not a call.
 monitor/watcher/_respawn.sh#2	command	n/a	sendkeys	not-a-spawn	Log-message string ("tmux new-window failed for '$target'").
 monitor/watcher/_respawn.sh#1	command	agent	sendkeys	production-spawn	Orchestrator respawn. $launcher is the generated /tmp/nexus-respawn-launch-*.sh, which ends in `exec claude`, so the pane root becomes the agent.
+monitor/watcher/test-agent-delivery.sh#1	indirect	shell	no-sendkeys	fixture-other	PART K (#1962): a window on a PRIVATE tmux server (pin asserted) whose pane is `bash -c` running an agent stand-in binary named codex as a CHILD, for ng send's process-tree agent gate; never on the board, and nothing classifies its pane state.
 monitor/watcher/test-bootstrap-recover.sh#1	bare	shell	sendkeys	fixture-other	Inside a stub spawn-worker.sh that only has to make a WINDOW APPEAR; nothing classifies its pane.
 monitor/watcher/test-bootstrap-recover.sh#2	bare	shell	sendkeys	fixture-other	Inside case 41's stub spawn-worker.sh (#1801 recovery carry-over): it counts resume calls and only has to make a WINDOW APPEAR; nothing classifies its pane.
 monitor/watcher/test-integration/_harness.sh#1	command	agent	sendkeys	harness-spawn	harness_spawn_worker_shape `command`: `exec env … $HARNESS_BIN/claude`. Models _respawn.sh.

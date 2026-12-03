@@ -92,6 +92,19 @@
 #       → a PINNED `tmux attach -t nexus -r` (read-only). Client args are
 #         IGNORED — never forwarded — so the -r cannot be dropped nor the
 #         target retargeted.
+#   file put <slug> [--sha256 <hex>] | file list | file rm <slug>
+#   repo init <name> | repo list
+#   git-upload-pack '<name>.git' | git-receive-pack '<name>.git'
+#       → remote-transfer.py (your-org/nexus-code#1963), OFF unless the
+#         sandbox operator granted transfer to the KEY that authenticated
+#         this session (`ng remote transfer grant`). Uploads are DATA in
+#         <store>/<principal>/files; repos are bare, created only by
+#         `repo init`, and git runs only on those, with no hooks. This layer
+#         checks token SHAPE (count, slug charset, no option-shaped token);
+#         the helper re-validates and does all confinement by fd. This
+#         reverses the "no separate file verb" half of the #483 record below
+#         at the operator's request; its sftp-server objection still holds
+#         and is why there is no sftp-server here.
 #
 # Everything else (any other verb, any shell metacharacter that fails to
 # match a token, --origin/--file/--principal smuggling, a newline, an
@@ -107,6 +120,11 @@
 #   14  refused: peer source address outside monitor.remote.from_cidr (or the
 #       peer address could not be determined while a pin is configured —
 #       fail-closed). RUNTIME enforcement of the pin; see gate 3 below.
+#   15  refused: file/repo transfer not granted for this key (the default)
+#   16  refused: transfer confinement (name, symlink, special file, unknown
+#       repo, a repo that does not verify)          — from remote-transfer.py
+#   17  refused: transfer size or quota limit        — from remote-transfer.py
+#   18  transfer failed closed (helper or python3 missing, lock, timeout)
 
 set -uo pipefail
 
@@ -144,7 +162,14 @@ _rc_log() {
     # Explicit mode at creation (your-org/nexus-code#484). This is the
     # remote-channel audit trail; group-writable, it proves nothing.
     _ensure_service_log "$lf"
-    printf '%s principal=%s %s\n' "$(_remote_now)" "${PRINCIPAL:-?}" "$*" >> "$lf" 2>/dev/null || true
+    # Client tokens reach this line (an unknown subcommand, a git argument).
+    # A raw CR, ESC or newline would forge or hide a log line for whoever
+    # reads it in a terminal, so every control byte becomes `?` and the line
+    # is truncated (your-org/nexus-code#1963 skeptic N1).
+    local line="$*"
+    line=${line//[[:cntrl:]]/?}
+    (( ${#line} > 2048 )) && line="${line:0:2048}…[truncated]"
+    printf '%s principal=%s %s\n' "$(_remote_now)" "${PRINCIPAL:-?}" "$line" >> "$lf" 2>/dev/null || true
 }
 _remote_now() { date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "?"; }
 
@@ -354,6 +379,75 @@ _do_attach() {
     exec tmux attach -t "$sess" -r
 }
 
+# file … | repo …  →  remote-transfer.py (grant, quota and confinement live there)
+_TRANSFER_SLUG_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+_TRANSFER_REPO_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(\.git)?$'
+_do_transfer() {
+    local verb="$1" sub="${2:-}"
+    shift; (( $# > 0 )) && shift
+    case "$verb:$sub" in
+        file:put)
+            if (( $# == 3 )) && [[ "$2" == --sha256 ]]; then
+                [[ "$3" =~ ^[0-9a-f]{64}$ ]] || refuse 12 "file put: --sha256 wants 64 lowercase hex digits"
+            else
+                (( $# == 1 )) || refuse 12 "file put: exactly one <slug> argument (optionally --sha256 <hex>)"
+            fi
+            [[ "$1" =~ $_TRANSFER_SLUG_RE && "$1" != *..* ]] || refuse 12 "file put: illegal slug (want [A-Za-z0-9][A-Za-z0-9._-]{0,127}, no '..')" ;;
+        file:rm)
+            (( $# == 1 )) || refuse 12 "file rm: exactly one <slug> argument"
+            [[ "$1" =~ $_TRANSFER_SLUG_RE && "$1" != *..* ]] || refuse 12 "file rm: illegal slug (want [A-Za-z0-9][A-Za-z0-9._-]{0,127}, no '..')" ;;
+        file:list)
+            (( $# == 0 )) || refuse 12 "file list takes no arguments" ;;
+        file:*)
+            refuse 12 "unknown file subcommand: '${sub}' (allowed: put|list|rm)" ;;
+        repo:init)
+            (( $# == 1 )) || refuse 12 "repo init: exactly one <name> argument"
+            [[ "$1" =~ $_TRANSFER_REPO_RE ]] || refuse 12 "repo: illegal name (want [A-Za-z0-9][A-Za-z0-9_-]{0,63}, optional .git)" ;;
+        repo:list)
+            (( $# == 0 )) || refuse 12 "repo list takes no arguments" ;;
+        *)
+            refuse 12 "unknown repo subcommand: '${sub}' (allowed: init|list)" ;;
+    esac
+    _rc_log "transfer $verb $sub ${1:-}"
+    _exec_transfer "$verb" "$sub" "$@"
+}
+
+# git-upload-pack / git-receive-pack <one path token>  →  remote-transfer.py
+# Exactly the shape git's ssh transport sends. Anything else — a second
+# token, an option (`--upload-pack=…`, `--help`), the space-separated
+# `git upload-pack` spelling — is refused here, before any process runs.
+_do_git() {
+    local service="${1#git-}"; shift
+    (( $# == 1 )) || refuse 12 "git service: exactly one repo argument"
+    case "$1" in
+        -*|\'-*) refuse 12 "git service: option-shaped argument refused (option injection)" ;;
+    esac
+    _rc_log "transfer git $service ${1}"
+    _exec_transfer git "$service" "$1"
+}
+
+_exec_transfer() {
+    local helper="$_script_dir/remote-transfer.py" py
+    [[ -f "$helper" ]] || refuse 18 "transfer helper missing"
+    py=$(command -v python3 2>/dev/null) || refuse 18 "python3 not found (transfer unavailable)"
+    local peer; peer=$(_remote_peer_address 2>/dev/null) || peer="-"
+    # Every value below is SERVER-derived; only the trailing tokens after
+    # `--` came from the client, and they were shape-checked above.
+    exec "$py" -I -S "$helper" \
+        --principal "$PRINCIPAL" \
+        --store "$(_remote_transfer_store_dir)" \
+        --grants "$(_remote_transfer_grants_file)" \
+        --log "$(_rc_logfile)" \
+        --peer "${peer:--}" \
+        --max-file-bytes "$(_remote_transfer_max_file_bytes)" \
+        --quota-bytes "$(_remote_transfer_quota_bytes)" \
+        --max-files "$(_remote_transfer_max_files)" \
+        --max-repos "$(_remote_transfer_max_repos)" \
+        --max-push-bytes "$(_remote_transfer_max_push_bytes)" \
+        --timeout "$(_remote_transfer_timeout)" \
+        -- "$@"
+}
+
 # ── gate 1: the channel must be registered (belt-and-suspenders, §4.8) ──
 # A stray daemon left running after deregistration still cannot serve: the
 # wrapper refuses unless the nexus-remote-ssh row is registered (the single
@@ -449,7 +543,13 @@ case "$VERB" in
         (( ${#ARGV[@]} <= 1 )) || refuse 12 "attach takes no arguments"
         _do_attach
         ;;
+    file|repo)
+        _do_transfer "${ARGV[@]}"
+        ;;
+    git-upload-pack|git-receive-pack)
+        _do_git "${ARGV[@]}"
+        ;;
     *)
-        refuse 12 "unknown verb: '${VERB}' (allowed: request file|await|fetch; policy|help|onboarding; attach)"
+        refuse 12 "unknown verb: '${VERB}' (allowed: request file|await|fetch; policy|help|onboarding; attach; file put|list|rm; repo init|list; git-upload-pack; git-receive-pack)"
         ;;
 esac

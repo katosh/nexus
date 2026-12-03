@@ -1722,6 +1722,71 @@ else
 fi
 rm -f "$REPORT"
 
+# --- your-org/nexus-code#1937 F4: --if-absent keeps the helper's re-verify ---
+# bootstrap-recover step 1b calls this script because the window is ABSENT; the
+# watcher's startup target guard may spawn the same window meanwhile. With
+# --if-absent the script omits --force-replace, so the shared helper
+# re-verifies under the orchestrator spawn lock and exits 5 instead of killing
+# what another spawner created. The default (no flag) keeps the liveness
+# path's force-replace: the control arm below.
+echo '=== #1937 F4: --if-absent refuses to replace a window that is present ==='
+: > "$TMUX_LOG"
+rm -f "$WORK/tmux-orchestrator-absent" "$STATE_DIR/orchestrator-fresh-spawn.last"
+NEXUS_ROOT="$FAKE_NEXUS" \
+STATE_DIR="$STATE_DIR" \
+MONITOR_VERIFY_REPROBE_SECONDS=0 \
+FRESH_SPAWN_CLAUDE_WAIT_SECONDS=0 \
+FRESH_SPAWN_READINESS_BUDGET_SECONDS=2 \
+FRESH_SPAWN_READINESS_POLL_SECONDS=0 \
+FRESH_SPAWN_POST_PASTE_VERIFY_SECONDS=1 \
+PANE_STATE_BIN="$PANE_STATE_STUB" \
+PATH="$TMUX_STUB_BIN:$PATH" \
+    bash "$SCRIPT" --target orchestrator --if-absent --reason "test: 1937 if-absent present" \
+                   2>"$WORK/stderr-1937a.log"
+rc=$?
+assert_eq "#1937 --if-absent on a PRESENT window exits 5" "$rc" "5"
+assert_not_contains "#1937 …kills nothing" "$(cat "$TMUX_LOG")" "kill-window"
+assert_not_contains "#1937 …spawns nothing" "$(cat "$TMUX_LOG")" "new-window"
+assert_eq "#1937 …and stamps NO cooldown (nothing was attempted)" \
+    "$([[ -e "$STATE_DIR/orchestrator-fresh-spawn.last" ]] && echo stamped || echo none)" "none"
+assert_contains "#1937 …and says why" "$(cat "$WORK/stderr-1937a.log")" "no longer absent"
+
+echo '=== #1937 F4: --if-absent on an ABSENT window spawns as before ==='
+: > "$TMUX_LOG"
+touch "$WORK/tmux-orchestrator-absent"
+NEXUS_ROOT="$FAKE_NEXUS" \
+STATE_DIR="$STATE_DIR" \
+MONITOR_VERIFY_REPROBE_SECONDS=0 \
+FRESH_SPAWN_CLAUDE_WAIT_SECONDS=0 \
+FRESH_SPAWN_READINESS_BUDGET_SECONDS=2 \
+FRESH_SPAWN_READINESS_POLL_SECONDS=0 \
+FRESH_SPAWN_POST_PASTE_VERIFY_SECONDS=1 \
+PANE_STATE_BIN="$PANE_STATE_STUB" \
+PATH="$TMUX_STUB_BIN:$PATH" \
+    bash "$SCRIPT" --target orchestrator --if-absent --reason "test: 1937 if-absent absent" \
+                   2>"$WORK/stderr-1937b.log"
+rc=$?
+rm -f "$WORK/tmux-orchestrator-absent"
+assert_contains "#1937 --if-absent on an ABSENT window creates it" "$(cat "$TMUX_LOG")" "new-window -d -n orchestrator"
+assert_not_contains "#1937 …without a kill" "$(cat "$TMUX_LOG")" "kill-window"
+assert_eq "#1937 …and exits 0 as a delivered spawn does" "$rc" "0"
+
+echo '=== #1937 F4 control: WITHOUT --if-absent a present window is still force-replaced ==='
+: > "$TMUX_LOG"
+NEXUS_ROOT="$FAKE_NEXUS" \
+STATE_DIR="$STATE_DIR" \
+MONITOR_VERIFY_REPROBE_SECONDS=0 \
+FRESH_SPAWN_CLAUDE_WAIT_SECONDS=0 \
+FRESH_SPAWN_READINESS_BUDGET_SECONDS=2 \
+FRESH_SPAWN_READINESS_POLL_SECONDS=0 \
+FRESH_SPAWN_POST_PASTE_VERIFY_SECONDS=1 \
+PANE_STATE_BIN="$PANE_STATE_STUB" \
+PATH="$TMUX_STUB_BIN:$PATH" \
+    bash "$SCRIPT" --target orchestrator --reason "test: 1937 control" \
+                   2>"$WORK/stderr-1937c.log"
+assert_contains "#1937 control: the liveness path still kills the present window" "$(cat "$TMUX_LOG")" "kill-window -t orchestrator"
+assert_contains "#1937 control: …and spawns its replacement" "$(cat "$TMUX_LOG")" "new-window -d -n orchestrator"
+
 # --- summary ------------------------------------------------------------
 
 echo

@@ -94,7 +94,7 @@ mkfix unmeasured      'checks completed: seventeen of seventeen' 'ALL TESTS PASS
 #               EXPECT 63 assertions and NO skip annotation.
 #
 # lower-skip    `th_summary_and_exit` spells it `SKIPPED`, but the corpus does
-#               not only contain that: test-claude-md-618-remedies.sh emits
+#               not only contain that: a suite once emitted
 #               `%d skipped` on a summary line. The absence of an annotation
 #               used to mean "no UPPERCASE SKIPPED", read as "nothing was
 #               declined". EXPECT 7 assertions AND 2 skipped cases.

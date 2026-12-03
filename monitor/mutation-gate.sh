@@ -27,8 +27,8 @@
 # ad-hoc script in /tmp. One of those (`/tmp/mutgate.sh`, since deleted) chose
 # a line ending in a backslash continuation. Commenting line N of a two-line
 # assertion does NOT delete the assertion: it promotes line N+1 — the
-# assertion's ARGUMENTS — to a standalone command. At
-# `test-claude-md-zsh-path-tie.sh:158` the arguments began with a command
+# assertion's ARGUMENTS — to a standalone command. In
+# one suite the arguments began with a command
 # substitution that evaluates to `yes`, so the mutant executed the literal
 # command
 #
@@ -612,6 +612,15 @@ mkdir -p "$WORKDIR" || die "cannot create workdir: $WORKDIR"
 # be resolved against each resolver's own cwd (your-org/nexus-code#1680).
 MG_FENCE=$(cd "$WORKDIR" && pwd -P) && [ -n "$MG_FENCE" ] \
     || die "cannot resolve the workdir to an absolute path: $WORKDIR"
+# …AND THE WORKDIR ITSELF, for the same reason (bundle 37 skeptic, #1885 item
+# 6). A RELATIVE `--workdir ../mg1` became the suite's TMPDIR (`../mg1/tmp`)
+# and the tree copies' paths, and a suite that cd's — test-labsh-replace-adopt
+# does, through `svc.sh start`, into each fixture project — then resolved every
+# `$WORK/…` path against the wrong directory: the UNMUTATED baseline failed 21
+# of 56 ("the owner record names the server it started"), so every mutant was
+# refused. The same suite was green in a plain clone. Everything below uses the
+# resolved form.
+WORKDIR="$MG_FENCE"
 MUT=""
 mg_cleanup() {
     [ -n "$MUT" ] && rm -f -- "$MUT"
@@ -1477,7 +1486,16 @@ if [ -n "$SUBJECT_ABS" ]; then
     # Its own repository, so `git ls-files` in a population guard answers about
     # the COPY. `-c` for identity and hooks: NEVER the operator's global config
     # (#1244), and no hook of theirs runs on a throwaway commit.
+    # NO AUTO MAINTENANCE, in the COPY'S OWN config (your-org/nexus-code#1928):
+    # git >= 2.29 forks `maintenance run --auto` after the commit, and its
+    # `.git/objects/maintenance.lock` vanishing while `cp -a` walks the tree
+    # killed the gate at rc 2 (measured 104/200 lock-present, 1/200 cp failure;
+    # 0/0 with this config). Repo config, not `-c` on the one commit, so every
+    # later git call in either arm — the suite's own included — is covered and
+    # T1 inherits it. `gc.auto 0` is the pre-2.29 trigger; git 2.17 accepts both.
     if ! ( cd "$T0" && mg_git init -q . \
+             && mg_git config maintenance.auto false \
+             && mg_git config gc.auto 0 \
              && mg_git add -A . \
              && mg_git -c user.name=mutation-gate -c user.email=mutation-gate@invalid \
                        -c core.hooksPath=/dev/null -c commit.gpgsign=false \
@@ -1796,6 +1814,15 @@ fi
 # case is labelled as the weaker thing it is. `grep -m1` already stops at the
 # first match, so no `| head -1` (that would be an early-exit reader whose
 # pipeline status nothing consumes — a construct this repo lints for).
+# An in-suite mutant that failed to APPLY reddens the suite without testing the
+# subject: not a kill, when those are the ONLY reds (your-org/nexus-code#2004).
+if grep -qh -E 'FIXTURE mutant .* did not apply' "$WORKDIR/mutant.out" "$WORKDIR/mutant.err" 2>/dev/null \
+   && ! grep -qv 'FIXTURE mutant' <<<"$(grep -h -E "$MG_FAIL_ERE" "$WORKDIR/mutant.out" "$WORKDIR/mutant.err" 2>/dev/null)"; then
+    printf 'VERDICT: killed-unattributable (rc %s, FIXTURE: an in-suite mutant did not apply)\n' "$mut_rc"
+    printf '  The red is the suite'"'"'s own FIXTURE line, not a behavioural kill.\n'
+    mg_print_flipset
+    mg_finish 5 killed-unattributable
+fi
 witness=""
 named=$(grep -m1 -h -E "$MG_FAIL_ERE" "$WORKDIR/mutant.out" "$WORKDIR/mutant.err" 2>/dev/null)
 # Discard the count guard when it wears the canonical spelling. This is a

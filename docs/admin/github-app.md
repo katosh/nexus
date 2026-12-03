@@ -264,7 +264,7 @@ independently re-runnable; fix the cause and re-run before moving on.
 
 # 5. End-to-end asset upload. Commits one file to the asset repo's
 #    main branch and prints the SHA-pinned URL.
-./monitor/ng upload README.md --message "preflight"
+./monitor/ng upload README.md --repo-path 0/preflight-README.md --message "preflight"
 ```
 
 If all five succeed, the bot mints tokens, reads your asset+issue

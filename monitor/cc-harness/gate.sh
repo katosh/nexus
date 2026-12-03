@@ -291,7 +291,12 @@ fi
 # Bring node onto PATH up front (module bootstrap on Lmod/Tcl hosts) so
 # both the candidate install and the scenarios can run. Best-effort; the
 # per-path checks below stay the hard gate.
+_gate_path_in=$PATH
 nexus_ensure_node || true
+# `module load` PREPENDS its bin dir: the caller's own PATH entries (a stub npm
+# in a suite) must stay ahead of it, or the module's npm shadows them (#2029,
+# #2111).
+PATH="$_gate_path_in:$PATH"
 
 # Writable npm cache for the candidate `npm install` below. npm defaults its
 # cache (and, on npm 10/Node 20, its _logs) to $HOME/.npm — READ-ONLY on
@@ -756,15 +761,9 @@ gate_prod_scenarios=(
         # and pins the exact fields gh-write-guard.sh / bash-footgun-guard.sh
         # parse. Carries its own negative controls (see the file header).
         "$REPO_ROOT/monitor/watcher/test-integration/test-realmodel-pretooluse-hook.sh"
-        # The AUTH-FAILURE hooks (PR 1566, `monitor/hooks/turn-failure-emit.sh`).
-        # THE THIRD INSTANCE of the hazard the comment below describes, and the
-        # first to get past its ratchet (your-org/nexus-code#1592): the scenario
-        # file and its `gated` row in gate-coverage.tsv landed; THIS LINE did
-        # not. The on-disk ⇔ tsv check was satisfied, so every GREEN from then
-        # on printed `scenarios gated=9` beside a tally of 8 and credited
-        # turn-failure-emit.sh as a DRIVEN surface that no gated run had touched.
-        # gate-coverage.sh R4b now refuses a `gated` row that is not in this list.
-        "$REPO_ROOT/monitor/watcher/test-integration/test-realmodel-auth-failure-hooks.sh"
+        # NOT GATED: test-realmodel-auth-failure-hooks.sh (an `exempt` row in
+        # gate-coverage.tsv). Its marker write races, ~1 run in 3 green on every
+        # build, so a gated red said nothing about the candidate (#1909).
         # Production KEYBOARD MODE (your-org/nexus-code#724). Every nexus agent
         # runs `editorMode: "vim"`; until #724 the harness seeded none, so the
         # gate validated a mode no worker is in. This list is HARDCODED, so a
@@ -984,6 +983,14 @@ failed_names=(); skipped_names=()
 for s in "${scenarios[@]}"; do
     echo
     echo "--- $(basename "$s") ---"
+    # Re-enter the repo by ABSOLUTE path before each scenario (#1966): a
+    # project-mount blip detaches the cwd every later child would inherit.
+    # A failed cd is not a scenario verdict: it measured nothing.
+    if ! builtin cd -- "$REPO_ROOT" 2>/dev/null; then
+        echo "  >> UNMEASURED: $(basename "$s") (cannot enter $REPO_ROOT — the mount may be mid-blip; the candidate was not run)" >&2
+        skipped=$((skipped+1)); skipped_names+=("$(basename "$s")[UNMEASURED]")
+        continue
+    fi
     CLAUDE_BIN="$claude_bin" RUN_CC_HARNESS=1 CCH_GATE=1 \
         _gate_run_teed "$GATE_SCEN_TRANSCRIPT" bash "$s"
     scen_rc=$?

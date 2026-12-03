@@ -375,6 +375,19 @@ assert_contains "second row name is hash-suffixed" "$hashed" "jupyter-proj1-"
 assert_eq "registry has 2 rows" "$(reg_rows)" "2"
 assert_no_file "no supervisor pidfile for --no-start" "$NEXUS_STATE_DIR/services/$hashed.pid"
 
+# --- a HELD row is not started by jupyter-up (your-org/nexus-code#1947 item 4) --
+echo '=== a held row: jupyter-up refuses (rc 77) and starts nothing ==='
+mkdir -p "$NEXUS_STATE_DIR/services"
+printf 'at=1\niso=2026-10-24T09:00:00-07:00\nby=w1\nreason=data window\n' > "$NEXUS_STATE_DIR/services/$hashed.hold"
+out=$("$UP" "$WORK/elsewhere/proj1" 2>&1); rc=$?
+assert_eq "held: jupyter-up exits 77" "$rc" "77"
+assert_contains "held: it names the hold and both ways out" "$out" "HELD (since 2026-10-24T09:00:00-07:00 by w1: data window)"
+assert_no_file "held: no supervisor was started" "$NEXUS_STATE_DIR/services/$hashed.pid"
+# Removed again so later cases see the row exactly as --no-start left it. The
+# positive control is the first-activation case above (an unheld row starts
+# through this same path).
+rm -f "$NEXUS_STATE_DIR/services/$hashed.hold"
+
 # --- health probe edge cases -----------------------------------------------------
 echo '=== jupyter-health edge cases ==='
 assert_eq "no env file → unhealthy" "$("$HEALTH" "$WORK/proj2" >/dev/null 2>&1; echo $?)" "1"
@@ -735,7 +748,11 @@ CRAWL="$MON_DIR/jupyter-kernel-crawl.sh"
 LROOT="$MON_DIR/labsh-root.sh"
 ROOTWS="$WORK/rootws"
 KDIR="$ROOTWS/.jupyter/share/jupyter/kernels"
-fake_venv() { mkdir -p "$1/.venv/bin"; printf '#!/bin/bash\n' > "$1/.venv/bin/python"; chmod +x "$1/.venv/bin/python"; }
+# `python -c 'import ipykernel'` succeeds iff the venv has the .ipk marker; it
+# is planted by default: the crawl registers only such venvs (#2028).
+fake_venv() { mkdir -p "$1/.venv/bin"
+    printf '#!/bin/bash\n[[ "${1:-}" == -B && "${2:-}" == -c ]] && [[ -e "$(dirname "$0")/../.ipk" ]]\n' > "$1/.venv/bin/python"; chmod +x "$1/.venv/bin/python"
+    [[ "${2:-}" == noipk ]] || : > "$1/.venv/.ipk"; }
 mkdir -p "$ROOTWS/gamma-novenv" "$ROOTWS/.hidden"
 fake_venv "$ROOTWS/alpha"; fake_venv "$ROOTWS/beta"; fake_venv "$ROOTWS/.hidden"
 spec_python() { python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("argv") or [""])[0])' "$1" 2>/dev/null; }
@@ -775,6 +792,14 @@ else
 fi
 assert_no_file "venv-less dir got no kernelspec" "$KDIR/proj-gamma-novenv/kernel.json"
 assert_no_file "hidden dir skipped by shallow glob" "$KDIR/proj-.hidden/kernel.json"
+
+echo '=== root mode: a venv WITHOUT ipykernel is skipped, never installed into (#2028/#2054) ==='
+fake_venv "$ROOTWS/noipk" noipk
+regs_before=$(grep -c '^register' "$ROOTWS/.jupyter/stub-kernel-calls")
+out=$(crawl_now); rc=$?
+assert_contains "the skip is logged" "$out" "SKIP noipk: no ipykernel in its venv"
+assert_no_file "no kernelspec for the ipykernel-less venv" "$KDIR/proj-noipk/kernel.json"
+assert_eq "labsh register was not called for it" "$(grep -c '^register' "$ROOTWS/.jupyter/stub-kernel-calls")" "$regs_before"
 
 echo '=== root mode: re-crawl is idempotent (no dupes, no re-register) ==='
 regs_before=$(grep -c '^register' "$ROOTWS/.jupyter/stub-kernel-calls")

@@ -612,10 +612,8 @@ $(gp_relpath "$root" "$self")"
     # tmux-window-resolver, knob-default-agrees), which sweep every shell file
     # under `monitor/` and therefore pick this file up INCIDENTALLY, as one more
     # member of a corpus — they would keep it after an edit that removed every
-    # deliberate mention. TWO name it deliberately: test-guards-for-diff.sh,
-    # which reads it, and test-claude-md-guards-for-diff.sh, whose entire
-    # `gp_population` is a hand-written five-literal list with no corpus sweep
-    # and which includes this path because its fail-closed fixture sources it.
+    # deliberate mention. ONE names it deliberately: test-guards-for-diff.sh,
+    # which reads it.
     #
     # This sentence read "all but one of those incidentally" until a skeptic
     # measured it (`#1223` F-B). The operative 7 was exact and nothing

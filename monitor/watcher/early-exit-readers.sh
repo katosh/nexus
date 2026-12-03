@@ -297,7 +297,7 @@ _pf_build_axis() {
         if [[ "$_pf_hit" == 1 ]]; then
             _PF_AXIS["$f"]=1
         fi
-    done < <(git ls-files -- 'monitor/**' 2>/dev/null)
+    done < <(git ls-files -- 'monitor/**')
 
     # Fixpoint over source edges: a sourced file runs inside the sourcer's
     # shell options, so it is on the axis whenever any sourcer is. Iterated
@@ -336,7 +336,7 @@ _on_pipefail_axis() { [[ -n "${_PF_AXIS[$1]:-}" ]]; }
 # the same enumeration. A copy is how a reverse index comes to state, with
 # total confidence, that a guard does not read a file it does read.
 _eer_axis_files() {
-    git ls-files -- 'monitor/**' 2>/dev/null | while IFS= read -r f; do
+    git ls-files -- 'monitor/**' | while IFS= read -r f; do
         [[ -f "$f" ]] || continue
         # The shared predicate (your-org/nexus-code#792). This replaces a local
         # `*.sh` + `grep -qE '^#!.*(bash|sh|zsh)'` pair that was RIGHT about the

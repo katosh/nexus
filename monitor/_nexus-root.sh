@@ -161,7 +161,7 @@ nexus_yml_unmapped() {
 import sys
 try:
     import yaml
-    with open(sys.argv[1]) as fh:
+    with open(sys.argv[1], "rb") as fh:
         d = yaml.safe_load(fh)
 except Exception:
     sys.exit(2)

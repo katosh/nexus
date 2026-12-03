@@ -846,6 +846,7 @@ export NEXUS_ORCHESTRATOR_WINDOW="$target_window"
 # TMPDIR under a caller without one split the labsh rotation).
 export NEXUS_TMPDIR_AGENT="\$NEXUS_ORCHESTRATOR_WINDOW"   # per-agent TMPDIR, keyed on the window (nexus-code bundle 21)
 [ -f "\$NEXUS_ROOT/monitor/shellenv/tmpdir.sh" ] && . "\$NEXUS_ROOT/monitor/shellenv/tmpdir.sh" || true
+[ -f "\$NEXUS_ROOT/monitor/shellenv/agent-shell.sh" ] && . "\$NEXUS_ROOT/monitor/shellenv/agent-shell.sh" || true   # bash + Grep/Glob for the agent (#1949)
 # The shim precondition, emitted from the SINGLE source monitor/guard-block.sh.in
 # (your-org/nexus-code#589). The orchestrator runs the same Bash-tool shells a
 # worker does, so every monitor/*wrap shim must be reachable there. No
@@ -854,9 +855,98 @@ export NEXUS_TMPDIR_AGENT="\$NEXUS_ORCHESTRATOR_WINDOW"   # per-agent TMPDIR, ke
 # soft back to hard), so the helper only OBSERVES propagation rather than
 # requiring a specific ceiling.
 ${_respawn_guard_block}
-${sid_export}exec "$CLAUDE_BIN" --dangerously-skip-permissions ${name_flag}${plugin_flag}$continue_flag $settings_flag
+${sid_export}exec "$CLAUDE_BIN" --dangerously-skip-permissions ${name_flag}${plugin_flag}$continue_flag $settings_flag\${NEXUS_AGENT_TOOLS_ARG:+ \$NEXUS_AGENT_TOOLS_ARG}
 LAUNCHER
     chmod +x "$launcher"
+}
+
+# ---- the orchestrator spawn lock (your-org/nexus-code#1937 F4) --------------
+# Shared by every caller of `_respawn_spawn_window`; the contract and the
+# failure directions are documented on that function. The fd lives in a
+# global because a fd opened inside `$(…)` dies with the subshell.
+_RESPAWN_SPAWN_LOCK_FD=""
+
+# _respawn_spawn_lock_acquire <lockfile>
+#
+# 0 = held (fd in _RESPAWN_SPAWN_LOCK_FD); 1 = BUSY, another holder outlasted
+# MONITOR_RESPAWN_SPAWN_LOCK_WAIT (default 120 s); 2 = could not be taken at
+# all (no flock binary, the file cannot be opened, flock itself errored). Exit
+# code 75 is asked of flock for the conflict so that an error is never read as
+# contention, nor contention as an error: the two cut opposite ways.
+_respawn_spawn_lock_acquire() {
+    local lockf="$1" wait="${MONITOR_RESPAWN_SPAWN_LOCK_WAIT:-120}" fd rc
+    [[ "$wait" =~ ^[0-9]+$ ]] || wait=120
+    _RESPAWN_SPAWN_LOCK_FD=""
+    _RESPAWN_SPAWN_LOCK_WAITED="$wait"
+    command -v flock >/dev/null 2>&1 || return 2
+    # `{ …; } 2>/dev/null`: a bare `exec {fd}>>x 2>/dev/null` would silence
+    # this shell's stderr for good.
+    { exec {fd}>>"$lockf"; } 2>/dev/null || return 2
+    flock -E 75 -w "$wait" "$fd" 2>/dev/null
+    rc=$?
+    case "$rc" in
+        0)  _RESPAWN_SPAWN_LOCK_FD="$fd"; return 0 ;;
+        75) exec {fd}>&-; return 1 ;;
+        *)  exec {fd}>&-; return 2 ;;
+    esac
+}
+
+# Release the spawn lock if this shell holds it. Idempotent.
+_respawn_spawn_lock_release() {
+    local fd="${_RESPAWN_SPAWN_LOCK_FD:-}"
+    _RESPAWN_SPAWN_LOCK_FD=""
+    [[ "$fd" =~ ^[0-9]+$ ]] || return 0
+    exec {fd}>&-
+    return 0
+}
+
+# For use INSIDE a `$(…)` or `( … )` that runs a command which could outlive
+# the section: closes the lock fd in that subshell only.
+_respawn_spawn_lock_close_inherited() {
+    local fd="${_RESPAWN_SPAWN_LOCK_FD:-}"
+    [[ "$fd" =~ ^[0-9]+$ ]] || return 0
+    exec {fd}>&-
+    return 0
+}
+
+# _respawn_spawn_record_write <record> <window_id>
+#
+# `<window_id> <epoch>`, atomically (tmp + rename). Best-effort, always rc 0.
+_respawn_spawn_record_write() {
+    local rec="$1" wid="$2" tmp
+    tmp="${rec}.tmp.$$"
+    { printf '%s %s\n' "$wid" "$(date +%s)" > "$tmp" && mv -f "$tmp" "$rec"; } 2>/dev/null \
+        || rm -f "$tmp" 2>/dev/null
+    return 0
+}
+
+# _respawn_spawn_record_live <record> <target>
+#
+# rc 0 (and a reason on stdout) iff the record names a window spawned less
+# than MONITOR_RESPAWN_JUST_SPAWNED_TTL seconds ago (default 120) that still
+# exists under <target>'s name with a LIVE pane. Anything it cannot establish
+# positively (no record, a malformed one, an expired one, tmux not answering,
+# the window gone, renamed or holding only a dead pane) is rc 1: no veto, and
+# the caller's verify decides as it did before #1937.
+_respawn_spawn_record_live() {
+    local rec="$1" target="$2" ttl="${MONITOR_RESPAWN_JUST_SPAWNED_TTL:-120}"
+    [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=120
+    [[ -f "$rec" ]] || return 1
+    local wid ts _rest now
+    read -r wid ts _rest < "$rec" 2>/dev/null || return 1
+    [[ "$wid" =~ ^@[0-9]+$ && "$ts" =~ ^[0-9]+$ ]] || return 1
+    now=$(date +%s)
+    # A stamp from the FUTURE (clock step) is not "recent": it would stretch
+    # the veto past its bound.
+    (( ts <= now && now - ts < ttl )) || return 1
+    local p_wid p_name p_dead
+    while IFS='|' read -r p_wid p_name p_dead; do
+        if [[ "$p_wid" == "$wid" && "$p_name" == "$target" && "$p_dead" == "0" ]]; then
+            printf 'window-just-spawned window_id=%s age=%ss ttl=%ss' "$wid" "$(( now - ts ))" "$ttl"
+            return 0
+        fi
+    done < <(tmux list-panes -a -F '#{window_id}|#{window_name}|#{pane_dead}' 2>/dev/null)
+    return 1
 }
 
 # _respawn_spawn_window <target> <nexus_root> <launcher> [<force_replace>] [<streak_start>]
@@ -885,16 +975,74 @@ LAUNCHER
 # `_respawn_verify_target_absent` IMMEDIATELY before the kill and ABORT
 # if the target is no longer absent. A missed respawn (no-op) is
 # acceptable; a killed live orchestrator is not.
+#
+# ONE SPAWN AT A TIME (your-org/nexus-code#1937 F4). Every orchestrator spawn
+# reaches this function: the absent-target path (the watcher's async
+# respawn_agent, launched by the scheduler or by the startup target guard) and
+# spawn-fresh-orchestrator.sh (the liveness path, and bootstrap-recover step
+# 1b). They used to share no exclusion, so the verify above and the
+# `new-window` below were a check-then-act with a gap of seconds at load: two
+# spawners could both verify absent and both create a window (tmux permits
+# duplicate names). Now the whole section — record check, verify, kill,
+# new-window, record write — runs under one flock on
+# `<state>/orchestrator-spawn.lock`, so the second spawner's verify runs
+# AFTER the first one's window exists.
+#
+# The verify alone cannot recognise a window spawned a moment ago: the launcher
+# runs for seconds before it execs claude, and only claude carries
+# NEXUS_IS_ORCHESTRATOR=1 in /proc environ, so after the 1 s re-probe the fresh
+# window reads as an impostor-in-slot and would be killed and replaced. The
+# spawn RECORD (`<state>/orchestrator-spawn.last`: window id + epoch, written
+# under the lock) closes that: a NON-forced spawn that finds the recorded
+# window still holding a LIVE pane under the target name within
+# MONITOR_RESPAWN_JUST_SPAWNED_TTL (default 120 s) aborts with rc 5. It is
+# bounded twice over, by the TTL and by the window having to be alive, so it
+# can delay a respawn but never veto one forever.
+#
+# Failure directions, chosen for the one-orchestrator invariant:
+#   - the holder dies: the kernel releases a flock when its fds close, and
+#     `new-window` is run with the lock fd CLOSED so tmux never inherits it;
+#   - the lock is BUSY past MONITOR_RESPAWN_SPAWN_LOCK_WAIT (default 120 s):
+#     rc 3, nothing killed and nothing spawned; every caller retries (the
+#     absent path re-streaks, bootstrap-recover leaves it to the watcher,
+#     the liveness path re-arms after its cooldown);
+#   - the lock cannot be TAKEN at all (no flock, a read-only state dir): the
+#     spawn proceeds WITHOUT exclusion, loudly. Refusing would turn a
+#     read-only blip into no orchestrator, the worse of the two failures; and
+#     proceeding is exactly the pre-#1937 behaviour.
 _respawn_spawn_window() {
     local target="$1" nexus_root="$2" launcher="$3"
     local force_replace="${4:-0}" streak_start="${5:-0}"
+    local _spawn_state="${NEXUS_STATE_DIR:-$nexus_root/monitor/.state}"
+    local _lock_rc=0
+    _respawn_spawn_lock_acquire "$_spawn_state/orchestrator-spawn.lock" || _lock_rc=$?
+    case "$_lock_rc" in
+        0) ;;
+        1)
+            printf 'respawn spawn lock BUSY for %ss (%s): another orchestrator spawn is in progress; nothing killed, nothing spawned (your-org/nexus-code#1937)\n' \
+                "${_RESPAWN_SPAWN_LOCK_WAITED:-?}" "$_spawn_state/orchestrator-spawn.lock" >&2
+            return 3
+            ;;
+        *)
+            printf 'respawn spawn lock UNAVAILABLE (%s): spawning WITHOUT the cross-spawner exclusion (your-org/nexus-code#1937)\n' \
+                "$_spawn_state/orchestrator-spawn.lock" >&2
+            ;;
+    esac
     if (( force_replace != 1 )); then
+        local _recent_reason
+        if _recent_reason=$(_respawn_spawn_record_live "$_spawn_state/orchestrator-spawn.last" "$target"); then
+            printf 'respawn ABORTED before kill: target %q was spawned moments ago and is still booting (%s); refusing to replace it (your-org/nexus-code#1937)\n' \
+                "$target" "$_recent_reason" >&2
+            _respawn_spawn_lock_release
+            return 5
+        fi
         local _verify_reason
         if ! _verify_reason=$(_respawn_verify_target_absent "$target" "$streak_start"); then
             # Loud, unconditional: this is the guard that stands between a
             # stale streak decision and a destroyed orchestrator.
             printf 'respawn ABORTED before kill: target %q is no longer absent (%s); refusing to kill a live orchestrator (issue #203 guard)\n' \
                 "$target" "$_verify_reason" >&2
+            _respawn_spawn_lock_release
             return 5
         fi
         # A non-plain pass means the verify classified something it is
@@ -1007,11 +1155,19 @@ _respawn_spawn_window() {
     # `monitor/spawn-worker.sh` has used exactly this discriminator on the
     # worker spawn path since `#323`. `_respawn.sh` was the outlier.
     local _wid
-    _wid=$(tmux new-window -d -n "$target" -c "$nexus_root" -P -F '#{window_id}' "$launcher" \
+    # The lock fd is closed for the tmux client (#1937): nothing tmux starts
+    # may inherit it and pin the spawn lock past this section.
+    _wid=$(_respawn_spawn_lock_close_inherited
+           tmux new-window -d -n "$target" -c "$nexus_root" -P -F '#{window_id}' "$launcher" \
                \; set-window-option -t "$target" remain-on-exit on 2>/dev/null)
     if [[ ! "$_wid" =~ ^@[0-9]+$ ]]; then
+        _respawn_spawn_lock_release
         return 3
     fi
+    # The record the next spawner checks under the lock (#1937). Best-effort:
+    # a failed write leaves the next spawner with the verify alone, which is
+    # the pre-#1937 behaviour.
+    _respawn_spawn_record_write "$_spawn_state/orchestrator-spawn.last" "$_wid"
     # Pin the window name (issue 209). Without both knobs, tmux's own
     # rename loop or an OSC escape from inside the pane can rename the
     # window away from $target, making the watcher's name-based
@@ -1019,6 +1175,9 @@ _respawn_spawn_window() {
     # trips. Mirrors the worker pin in monitor/spawn-worker.sh:383-384.
     tmux set-window-option -t "$target" automatic-rename off 2>/dev/null || true
     tmux set-window-option -t "$target" allow-rename off 2>/dev/null || true
+    # The window exists, is named and pinned: the next spawner may look now.
+    # The selection restore below is cosmetic and needs no exclusion.
+    _respawn_spawn_lock_release
     # (#1528) Restore the operator's selection now that the new window EXISTS
     # and is addressable by the id this call owns. rc 1 is the NO-CAPTURE
     # POLICY (nothing to do, nothing to say); every other outcome is logged to
@@ -1377,7 +1536,8 @@ _respawn_box_row() {
 
 # _respawn_brief_lost <target> <pane_state_bin> — rc 0 iff a FRESH probe shows
 # the box POSITIVELY EMPTY (input blank or ghost) on a pane at a prompt state
-# that is running nothing of ours (idle, working-background, working-self-paced)
+# that is running nothing of ours (idle, autosuggest-only, working-background,
+# working-self-paced)
 # — the only reading on which a re-paste cannot land on an operator's draft
 # (your-org/nexus-code#1715). `empty`/`unknown` ("could not tell"), busy, an
 # overlay, typed text and `input=?` are all NO. An allowlist.
@@ -1385,7 +1545,7 @@ _respawn_brief_lost() {
     local raw st inp
     raw=$(_respawn_probe_raw "$1" "$2" 2>/dev/null || true)
     st=$(_respawn_field "$raw" state); inp=$(_respawn_field "$raw" input)
-    case "$st" in idle|working-background|working-self-paced) ;; *) return 1 ;; esac
+    case "$st" in idle|autosuggest-only|working-background|working-self-paced) ;; *) return 1 ;; esac
     [[ "$inp" == blank || "$inp" == ghost ]]
 }
 

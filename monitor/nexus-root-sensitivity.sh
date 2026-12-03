@@ -461,6 +461,21 @@ _nrs_marker_reason() {
     return 0
 }
 
+# The probe's per-suite timeout: TIMEOUT_SECS, RAISED (never lowered) by the
+# suite's row in monitor/watcher/ceiling-overrides.tsv, the same file and rule
+# run-tests.sh's `_rt_ceiling_for` applies. The band used one flat ceiling and
+# never read the file, so a suite with a measured row (test-cc-auto-update,
+# ~505 s against 300) TIMED OUT here and left the gate INCOMPLETE in CI while
+# the row sat inert (your-org/nexus-code#2147 soak). A bad row is ignored, said
+# nowhere louder than the run-tests.sh census already says it.
+_nrs_suite_timeout() {   # <suite path> -> seconds
+    local file="${NRS_CEILING_FILE:-$REPO_ROOT/monitor/watcher/ceiling-overrides.tsv}" cand
+    [[ "$TIMEOUT_SECS" =~ ^[1-9][0-9]*$ && -r "$file" ]] || { printf '%s' "$TIMEOUT_SECS"; return 0; }
+    cand=$(awk -F'\t' -v b="${1##*/}" '/^[[:space:]]*#/ {next} NF >= 2 && $1 == b {print $2; exit}' "$file" 2>/dev/null)
+    [[ "$cand" =~ ^[1-9][0-9]*$ ]] && (( cand > TIMEOUT_SECS )) && { printf '%s' "$cand"; return 0; }
+    printf '%s' "$TIMEOUT_SECS"
+}
+
 # ---------------------------------------------------------------------------
 # probe_one <suite-path>
 #
@@ -556,8 +571,9 @@ probe_one() {
     # which is the suite's process-group id (see `_pgrp_alive`). `<&0` keeps
     # the suite's stdin what it was: an async command in a non-interactive
     # shell otherwise gets /dev/null.
-    local tpid
-    timeout -k 10 "$TIMEOUT_SECS" \
+    local tpid suite_timeout
+    suite_timeout=$(_nrs_suite_timeout "$suite")
+    timeout -k 10 "$suite_timeout" \
         env -u NEXUS_STATE_DIR NEXUS_ROOT="$decoy" NEXUS_LOCALS="$decoy/locals" \
             bash "$suite" >"$out" 2>&1 <&0 &
     tpid=$!

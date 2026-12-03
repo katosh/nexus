@@ -10,7 +10,7 @@
 # the bump is deterministic, ordered, auditable, and testable:
 #
 #   safe            GUIDE Step 5 (operator-local pin bump + local
-#                   install + watcher restart) AND Step 5b (the
+#                   install; NEVER a watcher restart, #1931) AND Step 5b (the
 #                   watchdog-observed orchestrator self-restart) —
 #                   refused without gate evidence + the surfaces-clear
 #                   attestation AND a per-surface evidence class
@@ -29,13 +29,15 @@
 #                   it — your-org/nexus-code#1526).
 #                   THE ONLY PATH THAT WRITES THE PIN.
 #                   --no-restart: pin + install + verify, then STOP — no
-#                   watcher restart, no orchestrator hand-off; the
+#                   orchestrator hand-off; the
 #                   deployment gate is SKIPPED (its arms guard restarts)
 #                   and a restart-hold (until_version=<candidate>) is
 #                   written so the reconcile does not re-fire the
-#                   hand-off. --no-orchestrator-restart: pin + install +
-#                   watcher restart, then STOP before the session-pin
-#                   pre-flight; hold written likewise. Release either
+#                   hand-off. --no-orchestrator-restart: pin + install,
+#                   then STOP before the session-pin pre-flight; gate
+#                   skipped and hold written likewise. Since #1931 the two
+#                   flags do the same thing: neither path restarts
+#                   anything. Release either
 #                   hold with `unhold` (your-org/nexus-code#1425, #1438).
 #   compat-pr auto  rule 4: check for an existing open compat PR on the
 #                   nexus-code repo; comment findings on it (rc 0), or
@@ -107,7 +109,9 @@
 #       changelog's own headers)
 #   4   install failed (pin rolled back)
 #   5   binary verification failed (pin rolled back)
-#   6   watcher restart failed (pin + install stand; NO orchestrator kill)
+#   6   RETIRED (your-org/nexus-code#1931): was "watcher restart failed". A cc
+#       update no longer restarts the watcher, so nothing exits 6; the number
+#       is not reused
 #   7   another apply is already in flight (lock held)
 #   8   refused: an OPAQUE release (your-org/nexus-code#1007) that the
 #       evaluating agent has not ACCEPTED (your-org/nexus-code#1526). The
@@ -167,10 +171,9 @@
 #       result ONLY BECAUSE THE DEFERRAL NAMES A HAZARD — see the
 #       doctrine note on `_deployment_gate`. A 30 that repeats is not
 #       a series of complete results; read `gate-defer-streak`.
-#   31  safe: bumped + watcher restarted, but the POST-RESTART INVARIANT
-#       was violated (survivors of the old watcher group, or duplicate
-#       watcher groups). The orchestrator restart is NOT handed off into
-#       a duplicated-watcher world; operator inspection required.
+#   31  RETIRED (your-org/nexus-code#1931): was "watcher restarted but the
+#       post-restart invariant was violated". No watcher restart, no
+#       invariant; nothing exits 31 and the number is not reused.
 #   40  record-outcome: REFUSED by the context guard — NEXUS_WORKER_WINDOW
 #       names an agent window other than the evaluator's, and
 #       --allow-context was not given. NEITHER file was touched
@@ -181,7 +184,7 @@
 #       silent `|| true` (#1211).
 #
 # `safe` no longer BLOCKS on the orchestrator idle-wait: after the bump
-# (pin + install + watcher restart, all synchronous) it hands the
+# (pin + install, both synchronous; no watcher restart, #1931) it hands the
 # idle-wait → context-preserving kill+respawn to a DETACHED background
 # process (the `restart-orchestrator` verb, re-exec'd disowned) and
 # RETURNS exit 0 promptly. This decouples the restart from the cc-update
@@ -226,7 +229,7 @@
 #       base pane pid changed under the wait (outcome row
 #       `safe-bumped-restart-refused duplicate-claimant`, your-org/nexus-code#1438).
 #   24  (also) REFUSED — restart-orchestrator single-flight: another claimant
-#       holds the restart lock or a live claimant is mid-restart (#1400).
+#       holds the restart lock (#1400).
 #       The OUTCOME rows are distinct; the codes are shared with the rows
 #       above, so read the row, not only the code.
 #   25  ABORT — restart-hold active (nexus-code#513), or this detached
@@ -258,7 +261,6 @@
 #
 # Test injection (all default to the live mechanism):
 #   CC_AUTO_INSTALL_CMD           monitor/install-claude-local.sh
-#   CC_AUTO_WATCHER_RESTART_CMD   monitor/svc.sh restart watcher
 #   CC_AUTO_SPAWN_CMD             monitor/spawn-worker.sh
 #   CC_AUTO_PANE_STATE_CMD        monitor/pane-state.sh
 #   CC_AUTO_CLAUDE_BIN            node_modules/.bin/claude
@@ -1391,69 +1393,113 @@ _gate_log_fail_sigs() {
         }' "$1" 2>/dev/null | sort -u
 }
 
-# _gate_red_preexisting <candidate-log> <control-log> <candidate> — rc 0 iff
-# the candidate's RED is one the INSTALLED version shares on the SAME tree:
-#   · the control log is fresh, is a completed RED run (`=== GATE RED`), and
-#     names the effective (installed) version, never the candidate;
-#   · both logs carry the same `gated-tree:` head, both dirty_tracked=0 (or
-#     the same dirty digest);
-#   · the candidate's red set is NON-EMPTY and a SUBSET of the control's.
-# Sets GATE_RED_PREEXISTING to the shared names (comma list) on success.
+# _gate_red_preexisting <candidate-log> <control-log[,control-log…]> <candidate>
+# — rc 0 iff the candidate's RED is one the INSTALLED version shares on the
+# SAME tree:
+#   · EVERY control log is fresh, is a completed run (`=== GATE RED` or
+#     `=== GATE GREEN`: a targeted rerun that passed is a recorded control run
+#     too), names the effective (installed) version only, is not the
+#     candidate's log, and is not another listed control;
+#   · every log carries the same `gated-tree:` head and dirty digest;
+#   · the candidate's red set is NON-EMPTY, and EVERY failing-assertion
+#     signature of the candidate is failed by AT LEAST ONE control run.
+# Sets GATE_RED_PREEXISTING to the shared names (comma list) and
+# GATE_CONTROL_RUNS to the number of control runs compared, on success.
+#
+# SEVERAL CONTROL RUNS (your-org/nexus-code#1910 fix 1). One control run cannot
+# attribute an INTERMITTENT red: the installed build failed the same `late`
+# arm 2 of 3 times in an A-B-A-B rerun, so a single control that happened to
+# pass refused three candidates in a row on a shared red. A red is shared when
+# ANY control run of that scenario on the same tree fails the same assertion.
+# What keeps this from being a re-roll licence: the predicate is unchanged
+# (the candidate's red must be SHOWN red on the installed build, assertion by
+# assertion), every listed control must be valid or the whole comparison
+# refuses (a bad run cannot be quietly dropped), and every control compared is
+# NAMED in the decision note, passing runs included.
 GATE_RED_PREEXISTING=""
+GATE_CONTROL_RUNS=0
 CONTROL_GATE_EVIDENCE=""
 _gate_red_preexisting() {
-    local cand="$1" ctl="$2" candidate="$3" eff age
-    [[ -f "$ctl" ]] || { note "control gate evidence missing: $ctl"; return 1; }
-    age=$(( $(date +%s) - $(stat -c %Y "$ctl" 2>/dev/null || echo 0) ))
-    (( age <= GATE_EVIDENCE_MAX_AGE )) || { note "control gate evidence is ${age}s old"; return 1; }
+    local cand="$1" ctl_list="$2" candidate="$3" eff age ctl
+    local -a ctls=()
+    IFS=',' read -r -a ctls <<<"$ctl_list"
+    (( ${#ctls[@]} > 0 )) || { note "control gate evidence: no control log given"; return 1; }
     grep -q '^=== GATE RED' "$cand" || { note "candidate gate log is not a completed RED run (refused/unattributable runs are not comparable)"; return 1; }
-    grep -q '^=== GATE RED' "$ctl"  || { note "control gate log is not a completed RED run"; return 1; }
     eff=$(cc_version_effective "$NEXUS_ROOT/package.json" "$PACKAGE" "$NEXUS_ROOT" 2>/dev/null) || eff=""
     [[ -n "$eff" && "$eff" != "$candidate" ]] || { note "cannot resolve the installed version for the control"; return 1; }
+    local tv h1 d1
+    tv=$(_gate_log_versions "$cand")
+    [[ "$tv" == "$candidate" ]] || { note "candidate gate log did not run exactly $candidate (its version stamps: ${tv:-none})"; return 1; }
+    h1=$(_gate_log_tree_field "$cand" head); d1=$(_gate_log_tree_field "$cand" dirty_digest)
+    local cset
+    cset=$(_gate_log_red_set "$cand")
+    [[ -n "$cset" ]] || { note "candidate gate log names no red scenario"; return 1; }
     # WHICH BINARY EACH LOG RAN — read from the gate's own `    version: <v>`
     # stamps, never a substring (skeptic F1, #1657: a candidate log mentions
     # older versions in prose — `class added in 2.1.281` — so `grep -F $eff`
     # accepted the CANDIDATE's own log as its control, and a candidate RED was
-    # recorded as pre-existing and applied). Every stamp in the control must be
+    # recorded as pre-existing and applied). Every stamp in a control must be
     # the installed version, every stamp in the candidate log the candidate,
-    # and the two must be different files with different bytes.
-    local cv tv
-    cv=$(_gate_log_versions "$ctl"); tv=$(_gate_log_versions "$cand")
-    [[ "$cv" == "$eff" ]] || { note "control gate log did not run exactly the installed version $eff (its version stamps: ${cv:-none})"; return 1; }
-    [[ "$tv" == "$candidate" ]] || { note "candidate gate log did not run exactly $candidate (its version stamps: ${tv:-none})"; return 1; }
-    if [[ "$(readlink -f -- "$cand")" == "$(readlink -f -- "$ctl")" ]] || cmp -s -- "$cand" "$ctl"; then
-        note "the control gate log IS the candidate's gate log — a log cannot be its own control"; return 1
-    fi
-    local h1 h2 d1 d2
-    h1=$(_gate_log_tree_field "$cand" head); h2=$(_gate_log_tree_field "$ctl" head)
-    d1=$(_gate_log_tree_field "$cand" dirty_digest); d2=$(_gate_log_tree_field "$ctl" dirty_digest)
-    [[ "$h1" =~ ^[0-9a-f]{40}$ && "$h1" == "$h2" ]] || { note "control and candidate gates ran on different trees ($h2 vs $h1)"; return 1; }
-    [[ "$d1" == "$d2" ]] || { note "control and candidate gates ran on different tracked edits"; return 1; }
-    local cset
-    cset=$(_gate_log_red_set "$cand")
-    [[ -n "$cset" ]] || { note "candidate gate log names no red scenario"; return 1; }
+    # and no two logs may be the same file or the same bytes.
+    local -a seen=()
+    local ksig="" cv h2 d2 s_ctl s_sig s_red sc i
+    for ctl in "${ctls[@]}"; do
+        [[ -n "$ctl" ]] || { note "control gate evidence: an empty entry in the control list"; return 1; }
+        [[ -f "$ctl" ]] || { note "control gate evidence missing: $ctl"; return 1; }
+        age=$(( $(date +%s) - $(stat -c %Y "$ctl" 2>/dev/null || echo 0) ))
+        (( age <= GATE_EVIDENCE_MAX_AGE )) || { note "control gate evidence is ${age}s old: $ctl"; return 1; }
+        grep -qE '^=== GATE (RED|GREEN)' "$ctl" || { note "control gate log is not a completed run: $ctl"; return 1; }
+        cv=$(_gate_log_versions "$ctl")
+        [[ "$cv" == "$eff" ]] || { note "control gate log did not run exactly the installed version $eff (its version stamps: ${cv:-none}): $ctl"; return 1; }
+        if [[ "$(readlink -f -- "$cand")" == "$(readlink -f -- "$ctl")" ]] || cmp -s -- "$cand" "$ctl"; then
+            note "the control gate log IS the candidate's gate log — a log cannot be its own control"; return 1
+        fi
+        for i in "${seen[@]}"; do
+            if [[ "$(readlink -f -- "$i")" == "$(readlink -f -- "$ctl")" ]] || cmp -s -- "$i" "$ctl"; then
+                note "control gate log listed twice (same file or same bytes): $ctl"; return 1
+            fi
+        done
+        seen+=("$ctl")
+        h2=$(_gate_log_tree_field "$ctl" head); d2=$(_gate_log_tree_field "$ctl" dirty_digest)
+        [[ "$h1" =~ ^[0-9a-f]{40}$ && "$h1" == "$h2" ]] || { note "control and candidate gates ran on different trees ($h2 vs $h1): $ctl"; return 1; }
+        [[ "$d1" == "$d2" ]] || { note "control and candidate gates ran on different tracked edits: $ctl"; return 1; }
+        # THIS control's failing signatures. A scenario this control reports
+        # RED with no FAIL line is rc-only HERE; a scenario it PASSED
+        # contributes nothing. (Before #1910 the rc-only pad was added for any
+        # candidate-red scenario absent from the control's FAIL lines, so a
+        # control that PASSED the scenario matched a candidate rc-only red.)
+        s_sig=$(_gate_log_fail_sigs "$ctl"); s_red=$(_gate_log_red_set "$ctl")
+        while IFS= read -r sc; do
+            [[ -n "$sc" ]] || continue
+            if grep -qx -- "$sc" <<<"$s_red" && ! grep -q "^${sc}"$'\t' <<<"$s_sig"; then
+                s_sig+=$'\n'"${sc}"$'\t<rc-only>'
+            fi
+        done <<<"$cset"
+        ksig+=$'\n'"$s_sig"
+    done
     # THE SAME ASSERTIONS MUST FAIL, NOT MERELY THE SAME SCENARIOS (#1657
     # round 2). A candidate can break an already-red scenario in a NEW way; a
     # scenario-name comparison would call that ours and apply it. Per red
     # scenario, every failing-assertion signature of the candidate must also
-    # fail on the control; a red scenario with no FAIL line on the candidate
-    # must be rc-only on the control too. This ONE comparison also covers a
-    # candidate red on a scenario the control PASSES (its signatures are absent
-    # from the control's), so there is deliberately no second, scenario-name
-    # check: two guards for one property make each unkillable by mutation.
-    local csig ksig sc newsig=""
-    csig=$(_gate_log_fail_sigs "$cand"); ksig=$(_gate_log_fail_sigs "$ctl")
+    # fail on some control; a red scenario with no FAIL line on the candidate
+    # must be rc-only on a control that reported it red. This ONE comparison
+    # also covers a candidate red on a scenario every control PASSES.
+    local csig newsig=""
+    csig=$(_gate_log_fail_sigs "$cand")
     while IFS= read -r sc; do
         [[ -n "$sc" ]] || continue
         if ! grep -q "^${sc}"$'\t' <<<"$csig"; then csig+=$'\n'"${sc}"$'\t<rc-only>'; fi
-        if ! grep -q "^${sc}"$'\t' <<<"$ksig"; then ksig+=$'\n'"${sc}"$'\t<rc-only>'; fi
     done <<<"$cset"
     newsig=$(comm -23 <(grep . <<<"$csig" | sort -u) <(grep . <<<"$ksig" | sort -u))
     if [[ -n "$newsig" ]]; then
-        note "candidate FAILS assertion(s) the installed version does not (scenario: assertion): $(tr '\n\t' '; ' <<<"$newsig")— CANDIDATE-ATTRIBUTED (COMPAT evidence: block --evidence gate:<scenario> --control '$eff: those assertions pass on the same tree'), not pre-existing"
+        # ONE CONTROL RUN CANNOT ATTRIBUTE AN INTERMITTENT RED (your-org/nexus-code#1910).
+        # The refusal stands (no candidate red is waived here); only the
+        # attribution is withheld, and more control runs are the remedy.
+        note "candidate FAILS assertion(s) that none of the ${#ctls[@]} control run(s) of $eff failed (scenario: assertion): $(tr '\n\t' '; ' <<<"$newsig")— NOT SHOWN SHARED by these control runs, which is NOT attribution: an intermittent red passes a control by chance (#1910). Before any \`block\`, rerun each red scenario A-B-A-B on this tree (CCH_GATE_SCENARIOS, candidate and $eff alternating), record every run, and pass every $eff log back as --control-gate-evidence (repeatable); block as COMPAT only if $eff passes all of them"
         return 1
     fi
     GATE_RED_PREEXISTING=$(paste -sd, <<<"$cset")
+    GATE_CONTROL_RUNS=${#ctls[@]}
     return 0
 }
 
@@ -1480,7 +1526,7 @@ _check_gate_evidence() {
         # on both arms measures nothing about the candidate, so those
         # scenarios are UNMEASURED for this bump (named on the row).
         if [[ -n "${CONTROL_GATE_EVIDENCE:-}" ]] && _gate_red_preexisting "$file" "$CONTROL_GATE_EVIDENCE" "$candidate"; then
-            note "gate RED on $candidate is PRE-EXISTING: the installed version's control gate on the same tree is red on every scenario the candidate is red on (${GATE_RED_PREEXISTING}). Not a candidate finding — proceeding; those scenarios are UNMEASURED for this bump (#1657)."
+            note "gate RED on $candidate is PRE-EXISTING: across ${GATE_CONTROL_RUNS} control run(s) of the installed version on the same tree, every failing assertion of the candidate also failed (${GATE_RED_PREEXISTING}). Not a candidate finding — proceeding; those scenarios are UNMEASURED for this bump (#1657). Control runs compared, all recorded (#1910): ${CONTROL_GATE_EVIDENCE}"
         else
             note "REFUSED: gate evidence does not contain 'GATE GREEN' — a red/absent gate never bumps unless a control gate of the installed version on the same tree shares every red scenario (--control-gate-evidence)"
             GATE_EVIDENCE_REFUSAL="gate-not-green"
@@ -1807,24 +1853,24 @@ _cl_entry_count() {
 }
 
 # _cl_fetch_changelog — print the upstream CHANGELOG.md on stdout; rc
-# non-zero on any failure (mint, network, gh, base64). The caller treats
-# a failure as a REFUSAL, never as "no entries" — a silent zero here
-# would hand a clean bill of health to an unread changelog.
+# non-zero on any failure (mint, network, gh). The caller treats a
+# failure as a REFUSAL, never as "no entries" — a silent zero here would
+# hand a clean bill of health to an unread changelog.
 #
-# `--jq .content` returns base64 WRAPPED at 60 cols. The `tr -d` is
-# DEFENSIVE, not load-bearing here: measured on this host (GNU coreutils
-# 8.28) against the live 668,667-byte / 10,963-line wrapped body, `base64
-# -d` with and without it produce byte-identical 493,278-byte output,
-# rc 0 both ways. Kept for the BSD/macOS `base64`, which is stricter.
+# RAW media type, not `--jq .content | base64 -d` (your-org/nexus-code
+# #1900). The contents API inlines base64 only for files up to 1 MB;
+# above that it returns `"encoding": "none"` and an EMPTY `content`, so
+# the old form decoded 0 bytes at rc 0 on every stage of the pipe once
+# upstream CHANGELOG.md crossed 1 MiB (1,057,524 bytes at 2.1.304) and
+# every `safe` refused. `application/vnd.github.raw` serves files up to
+# 100 MB as the bytes themselves; measured byte-identical to the
+# git-blob fetch on the issue. The file is upstream's and only grows, so
+# it is not ours to split and does not need to be.
 #
-# The earlier comment here claimed the wrapping was what broke a hand-run
-# — it was not, and the misattribution is worth recording. What actually
-# broke it was `gh api … 2>&1 | base64 -d`: with `gh` unauthenticated,
-# `2>&1` folded "Welcome to GitHub CLI! To authenticate…" into the pipe
-# and base64 choked on the prose. Reproduced deliberately (`GH_CONFIG_DIR=
-# /nonexistent` → `base64: invalid input`). The lesson is about `2>&1` on
-# a binary pipe, not about line wrapping — so this function keeps stderr
-# out of stdout, which is the part that matters.
+# Stderr stays out of stdout: with `gh` unauthenticated, a `2>&1` once
+# folded "Welcome to GitHub CLI! To authenticate…" into a binary pipe.
+# The raw body would now carry that prose straight into the counts, so
+# the rule matters more here, not less.
 _cl_fetch_changelog() {
     if [[ -n "$CHANGELOG_FETCH_CMD" ]]; then
         "$CHANGELOG_FETCH_CMD"
@@ -1833,9 +1879,29 @@ _cl_fetch_changelog() {
     local token
     token=$("$MINT_CMD") || return 1
     [[ -n "$token" ]] || return 1
-    GH_TOKEN="$token" "$GH_CMD" api \
-        "repos/$CHANGELOG_REPO/contents/CHANGELOG.md" --jq '.content' \
-        | tr -d '\n' | base64 -d
+    GH_TOKEN="$token" "$GH_CMD" api -H 'Accept: application/vnd.github.raw' \
+        "repos/$CHANGELOG_REPO/contents/CHANGELOG.md"
+}
+
+# _cl_fetch_cause — best-effort one-line reason an EMPTY fetch was empty,
+# for the refusal message only; prints nothing when it cannot tell. It
+# never turns a refusal into a pass. Reads the contents API's metadata:
+# `size` above 1 MB with `encoding: none` is the #1900 shape (a fetch
+# that still asks for the inline base64), which no retry clears.
+_cl_fetch_cause() {
+    [[ -z "$CHANGELOG_FETCH_CMD" ]] || return 0
+    local token meta size enc
+    token=$("$MINT_CMD" 2>/dev/null) && [[ -n "$token" ]] || return 0
+    meta=$(GH_TOKEN="$token" "$GH_CMD" api \
+        "repos/$CHANGELOG_REPO/contents/CHANGELOG.md" \
+        --jq '"\(.size) \(.encoding)"' 2>/dev/null) || return 0
+    read -r size enc <<<"$meta"
+    [[ "$size" =~ ^[0-9]+$ ]] || return 0
+    if [[ "$enc" == none ]] || (( size > 1048576 )); then
+        printf 'the contents API reports size=%s encoding=%s: the file is over the 1 MB inline limit, so a fetch that decodes `.content` gets 0 bytes and no retry clears it — the fetch must use the raw media type (your-org/nexus-code#1900). ' "$size" "$enc"
+    else
+        printf 'the contents API reports size=%s encoding=%s. ' "$size" "$enc"
+    fi
 }
 
 # _cl_fetch_registry — print $PACKAGE's ABBREVIATED packument on stdout
@@ -1996,7 +2062,7 @@ _check_changelog_completeness() {
         || { note "REFUSED: could not create a temp file for the changelog fetch"; return 1; }
     if ! _cl_fetch_changelog > "$fetched" 2>/dev/null || [[ ! -s "$fetched" ]]; then
         rm -f "$fetched"
-        note "REFUSED: could not fetch $CHANGELOG_REPO CHANGELOG.md (mint/network/gh failure, or an empty body). This REFUSES rather than falling back to the supplied file: the supplied file is exactly what an unverified count would rest on. Retry, or fix the token; the next daily fire retries on its own."
+        note "REFUSED: could not fetch $CHANGELOG_REPO CHANGELOG.md (mint/network/gh failure, or an empty body). $(_cl_fetch_cause)This REFUSES rather than falling back to the supplied file: the supplied file is exactly what an unverified count would rest on. Retry, or fix the token; the next daily fire retries on its own."
         return 1
     fi
     # Every exit from here on must remove it.
@@ -3218,8 +3284,8 @@ _deployment_gate() {
     # "The cc-update should only be held if there is real concern nexus-code
     # could not work anymore"). This was the LAST `_gate_defer` arm. A PR
     # under review is not deployed and says nothing about the candidate, and a
-    # review in flight survives the bump: the bump restarts the watcher and the
-    # orchestrator, never a worker (operator 2026-09-12, measured in the knob
+    # review in flight survives the bump: the bump restarts the orchestrator,
+    # never the watcher (#1931) and never a worker (operator 2026-09-12, measured in the knob
     # block above), and a reviewer's pinned ref is a git ref, not a binary.
     # Measured cost of the veto over 2026-08-27..09-27: 3 of the 12
     # `safe-deferred` rows. The probe and the evidence stay on the row.
@@ -3295,55 +3361,6 @@ _deployment_gate() {
         "live_windows=$count unquiet_windows=[${unquiet// /,}] board_probe=$board_probe $ev restart_path_prs=$_rp_field active_review_prs=$_ar_field unfiled_defects=$_unfiled"
 
     _gate_defer_streak_clear
-    return 0
-}
-
-# _watcher_restart_invariant <old_pid> <old_pgid> — post-restart invariant
-# (nexus-code#512 item 3): survivors of the OLD watcher's process group
-# must be 0, and at most one live watcher group may exist for this root.
-# "The restart happened to be clean" is not evidence that it is safe —
-# emit the invariant and fail LOUD when violated, instead of discovering
-# a duplicate-emit storm later. Read-only (ps); never kills anything.
-# rc 0 = holds (or unobservable — WARNed, not failed); rc 1 = violated.
-_watcher_restart_invariant() {
-    local old_pid="$1" old_pgid="$2"
-    command -v ps >/dev/null 2>&1 || {
-        note "WARN restart-invariant: ps unavailable — invariant unobservable"
-        return 0
-    }
-    # Give TERM'd stragglers of the old group a bounded settle window
-    # (tries tunable for tests via CC_AUTO_INVARIANT_TRIES).
-    local tries=0 survivors=0 ps_out
-    local max_tries="${CC_AUTO_INVARIANT_TRIES:-5}"
-    while :; do
-        ps_out=$(ps -eo pgid=,pid=,args= 2>/dev/null || true)
-        survivors=0
-        if [[ "$old_pgid" =~ ^[0-9]+$ ]]; then
-            survivors=$(awk -v g="$old_pgid" '$1 == g { n++ } END { print n+0 }' <<<"$ps_out")
-        fi
-        (( survivors == 0 )) && break
-        (( tries >= max_tries )) && break
-        tries=$(( tries + 1 ))
-        sleep 2
-    done
-    # Distinct live watcher groups for THIS root — absolute-path match on
-    # the args column (never a suffix: /tmp test fixtures stay invisible).
-    local groups
-    groups=$(awk -v p="$NEXUS_ROOT/monitor/watcher/main.sh" \
-        'index($0, p) { print $1 }' <<<"$ps_out" | sort -u | grep -c . || true)
-    [[ "$groups" =~ ^[0-9]+$ ]] || groups=0
-    if (( survivors > 0 )) || (( groups > 1 )); then
-        note "restart-invariant VIOLATED: old-pgid(${old_pgid:-?}) survivors=$survivors, live watcher groups=$groups (want 0 and exactly 1) — two watchers racing monitor/.state is the #491/#503 decapitation class"
-        return 1
-    fi
-    if (( groups == 0 )); then
-        # The launcher's own post-spawn verification owns "did it come
-        # up"; an empty match here is a fixture/probe limitation, not a
-        # duplicate hazard — WARN, do not fail.
-        note "WARN restart-invariant: no live watcher group matched $NEXUS_ROOT/monitor/watcher/main.sh (unobservable in this environment); survivors=0 held"
-    else
-        note "restart-invariant holds: old-group survivors=0, exactly one live watcher group"
-    fi
     return 0
 }
 
@@ -3453,7 +3470,10 @@ cmd_safe() {
             --gate-evidence)     gate_evidence="$2"; shift 2 ;;
             # The INSTALLED version's gate on the SAME tree, for a RED the
             # candidate shares with it (#1657). See `_gate_red_preexisting`.
-            --control-gate-evidence) CONTROL_GATE_EVIDENCE="$2"; shift 2 ;;
+            # REPEATABLE (#1910 fix 1): every control run is compared and named.
+            --control-gate-evidence)
+                [[ "${2:-}" != *,* ]] || { echo "cc-auto-update-apply: --control-gate-evidence path must not contain a comma (the list separator): $2" >&2; exit 2; }
+                CONTROL_GATE_EVIDENCE="${CONTROL_GATE_EVIDENCE:+$CONTROL_GATE_EVIDENCE,}$2"; shift 2 ;;
             --surfaces-clear)    surfaces_clear=1; shift ;;
             --surface-evidence)  SURFACE_EVIDENCE+=("$2"); shift 2 ;;
             --negative-control)  NEGATIVE_CONTROLS+=("$2"); shift 2 ;;
@@ -3463,7 +3483,8 @@ cmd_safe() {
             --opaque-disposition)      OPAQUE_DISPOSITIONS+=("$2"); shift 2 ;;
             # ---- DECOMPOSITION (your-org/nexus-code#1400) ----------------
             # `safe` welded FOUR operations into one verb: pin, install,
-            # watcher restart, orchestrator restart. Only the RESTARTS carry
+            # watcher restart, orchestrator restart (the watcher restart is
+            # gone since your-org/nexus-code#1931). Only the RESTARTS carry
             # the #1113 hazard, and the deployment gate's TIMING arms defer on
             # board activity — so on an actively-worked nexus those arms block
             # the PIN, which is inert for in-flight state. Measured: the pin
@@ -3471,11 +3492,11 @@ cmd_safe() {
             # node_modules/, and _version_restart.sh's two source sets
             # (:145-160, :167-176) are SHELL FILES ONLY with zero references to
             # either — so pin+install produces no hash drift and no
-            # self-restart. `cmd_safe` already names the intermediate state at
-            # the watcher-restart failure arm: "pin + install stand (new binary
-            # active for future spawns), NOT proceeding to orchestrator
-            # restart". These flags make that state REQUESTABLE instead of
-            # only reachable by failure. Defaults are unchanged.
+            # self-restart. `cmd_safe` used to name the intermediate state at
+            # its (since removed, #1931) watcher-restart failure arm: "pin +
+            # install stand (new binary active for future spawns), NOT
+            # proceeding to orchestrator restart". These flags make that state
+            # REQUESTABLE instead of only reachable by failure.
             --no-restart)              no_restart=1; shift ;;
             --no-orchestrator-restart) no_orch_restart=1; shift ;;
             *) note "safe: unknown arg $1"; exit 2 ;;
@@ -3636,10 +3657,11 @@ cmd_safe() {
     # where those arms would otherwise defer it — "the pin is inert for
     # in-flight state" — and measured, the gate still deferred `safe
     # --no-restart` identically to the bare verb (rc 30, no pin), so the
-    # motivating case was unreachable. Under --no-orchestrator-restart the
-    # watcher restart still runs, so the gate stays.
-    if (( no_restart )); then
-        note "safe: --no-restart — deployment gate SKIPPED: its arms guard restarts and none will run (your-org/nexus-code#1438)"
+    # motivating case was unreachable. --no-orchestrator-restart used to keep
+    # the gate because the watcher restart still ran; a cc update no longer
+    # restarts the watcher (#1931), so that path restarts nothing either.
+    if (( no_restart || no_orch_restart )); then
+        note "safe: --no-restart/--no-orchestrator-restart — deployment gate SKIPPED: its arms guard restarts and none will run (your-org/nexus-code#1438, #1931)"
         # The streak clear for this path is NOT here — see the pin write below.
         # It used to be, and that cleared the streak on INTENT rather than on
         # delivery: an install or pin-write failure after this point wiped a
@@ -3651,7 +3673,7 @@ cmd_safe() {
         exit 30
     fi
 
-    # ---- GUIDE Step 5: pin bump + local install + watcher restart ----
+    # ---- GUIDE Step 5: pin bump + local install (no watcher restart, #1931) ----
     # Snapshot prior pin for rollback.
     local prior_pin had_prior=0
     if prior_pin=$(cc_version_read_local_pin "$NEXUS_ROOT" 2>/dev/null); then
@@ -3669,7 +3691,7 @@ cmd_safe() {
 
     # DURABLE BREADCRUMB for the `rollback` VERB (your-org/nexus-code#1492).
     # `rollback_pin` above is LOCAL to this function and both its call sites
-    # are BELOW, before the watcher restart — so it covers install failure and
+    # are BELOW, before the orchestrator hand-off — so it covers install failure and
     # verify mismatch and NOTHING after them. Measured at 77181f33: watcher-
     # restart failure (rc 6), watchdog-never-armed (rc 22) and stale-session-
     # pin (rc 21) each leave the NEW pin standing with no rollback and no
@@ -3748,51 +3770,22 @@ cmd_safe() {
         fi
         note "safe: --no-restart — pin + install + verify COMPLETE and stopping here. The new binary is active for FUTURE spawns; the running watcher and orchestrator stay on the binary they started with, so the workspace is deliberately VERSION-SPLIT until the next restart. No watcher restart, no orchestrator hand-off. $_hold_note"
         record_outcome "$candidate" "safe-bumped-no-restart" "pin+install verified; restarts declined by --no-restart; ${_hold_note%%:*}"
-        notify "cc-auto-update: $candidate pinned and installed (--no-restart); future spawns get it, running agents keep their binary; ${_hold_note%%:*}"
+        # No bell: a routine adoption notifies nobody (operator, PR #2098 Q2).
         exit 0
     fi
 
-    # Watcher restart so the WATCHER ITSELF runs current shell source and
-    # drops its in-memory loop state after a version change (GUIDE Step 5).
-    # NOT — as this comment used to say — "so FUTURE spawns and the Step-5b
-    # respawn load the new binary": both of those resolve CLAUDE_BIN AT CALL
-    # TIME (spawn-worker.sh sources _claude-bin.sh per invocation;
-    # _respawn.sh sources it inside the respawn call), so a RUNNING watcher
-    # already spawns the new binary with no restart at all. Measured
-    # your-org/nexus-code#1416: CLAUDE_BIN is not even set in the live
-    # watcher's environment. Ordering per GUIDE: this MUST precede the
-    # orchestrator kill so the watcher serving the recovery runs
-    # current code. Snapshot the OLD watcher's identity first — the
-    # post-restart invariant below needs it.
-    local old_wpid="" old_wpgid=""
-    old_wpid=$(tr -d '[:space:]' < "$STATE_DIR/watcher.pid" 2>/dev/null || true)
-    [[ "$old_wpid" =~ ^[0-9]+$ ]] \
-        && old_wpgid=$(ps -o pgid= -p "$old_wpid" 2>/dev/null | tr -d '[:space:]')
-    local watcher_rc=0
-    if [[ -n "${CC_AUTO_WATCHER_RESTART_CMD:-}" ]]; then
-        # shellcheck disable=SC2086 — operator/test override is a command line
-        $CC_AUTO_WATCHER_RESTART_CMD || watcher_rc=$?
-    else
-        "$NEXUS_ROOT/monitor/svc.sh" restart watcher || watcher_rc=$?
-    fi
-    if (( watcher_rc != 0 )); then
-        note "FAILED: watcher restart — pin + install stand (new binary active for future spawns), NOT proceeding to orchestrator restart"
-        record_outcome "$candidate" "safe-failed" "watcher-restart"
-        notify "cc-auto-update: watcher restart FAILED after bump to $candidate — manual: monitor/svc.sh restart watcher"
-        exit 6
-    fi
-    note "safe: watcher restarted onto $candidate"
-
-    # Post-restart invariant (nexus-code#512): do not TREAT a restart as
-    # clean — OBSERVE that it was. A violation means two watcher trees
-    # may be racing monitor/.state; handing the orchestrator restart off
-    # into that world would compound it.
-    if ! _watcher_restart_invariant "$old_wpid" "$old_wpgid"; then
-        record_outcome "$candidate" "safe-bumped-restart-invariant-violated" \
-            "old_pid=${old_wpid:-?} old_pgid=${old_wpgid:-?}"
-        notify "cc-auto-update: $candidate applied but the watcher restart VIOLATED the post-restart invariant (old-group survivors or duplicate groups) — inspect before anything else restarts"
-        exit 31
-    fi
+    # NO WATCHER RESTART (your-org/nexus-code#1931; operator, 2026-10-23: "this
+    # is a cc update, not a nexus update"). This step used to run
+    # `svc.sh restart watcher` here, before the orchestrator hand-off. It bought
+    # nothing for the binary: spawn-worker.sh and _respawn.sh resolve CLAUDE_BIN
+    # at call time, so a RUNNING watcher already spawns the new binary
+    # (measured, #1416). "The watcher runs current shell source" is a
+    # nexus-code concern, and the version-aware self-restart owns it (#186).
+    # And it cost an outage: on 2026-10-23 the restarted watcher spent 616 s in
+    # its startup sweep at load ~90, with no target_window probe, while this
+    # verb killed the orchestrator a minute later for that watcher to revive.
+    # The orchestrator was down 19 minutes. The hand-off below is now served by
+    # the watcher already running, whose 2 s probe is live.
 
     # ---- GUIDE Step 5b: orchestrator restart under watchdog ----------
     # your-org/nexus-code#1438 (3): decided HERE, above the session-pin
@@ -3807,9 +3800,9 @@ cmd_safe() {
         else
             _hold_note="WARNING: restart-hold could NOT be written — the reconcile WILL re-fire the orchestrator hand-off on its next tick; write it: $SELF_PATH hold --reason 'declined' --until-version $candidate"
         fi
-        note "safe: --no-orchestrator-restart — pin + install + watcher restart COMPLETE and stopping here. The orchestrator keeps running on its original binary until it is next restarted; nothing is killed. $_hold_note"
-        record_outcome "$candidate" "safe-bumped-no-orch-restart" "pin+install+watcher-restart done; orchestrator hand-off declined; ${_hold_note%%:*}"
-        notify "cc-auto-update: $candidate applied and watcher restarted (--no-orchestrator-restart); the orchestrator was NOT killed; ${_hold_note%%:*}"
+        note "safe: --no-orchestrator-restart — pin + install COMPLETE and stopping here (a cc update never restarts the watcher, #1931). The orchestrator keeps running on its original binary until it is next restarted; nothing is killed. $_hold_note"
+        record_outcome "$candidate" "safe-bumped-no-orch-restart" "pin+install done; orchestrator hand-off declined; ${_hold_note%%:*}"
+        # No bell: a routine adoption notifies nobody (operator, PR #2098 Q2).
         exit 0
     fi
 
@@ -3833,7 +3826,7 @@ cmd_safe() {
     fi
 
     # ---- Hand the idle-wait → restart off to a DETACHED process ------
-    # The bump (pin + install + watcher restart) is now COMPLETE and
+    # The bump (pin + install) is now COMPLETE and
     # stands on its own. What remains — wait for the orchestrator to be
     # idle, then context-preservingly kill+respawn it — must NOT block
     # this foreground call: the whole apply runs inside the cc-update
@@ -3874,7 +3867,8 @@ cmd_safe() {
     fi
     note "safe: bump to $candidate complete; orchestrator restart handed off to a detached watcher (idle-wait → force-restart-on-cap; log: $detached_log)"
     record_outcome "$candidate" "safe-bumped-restart-handoff" "detached sid=$sid"
-    notify "cc-auto-update: $candidate applied; orchestrator restart handed off to a detached watcher (workspace version-split until it restarts)"
+    # No bell: a routine adoption notifies nobody (operator, PR #2098 Q2:
+    # "I should not need to drive it"). Holds and rollbacks still notify.
     # The DETACHED path (production) cannot know the restart outcome — it is
     # a future event on a disowned process — so it exits 0 = "bump applied,
     # restart handed off" and the eventual outcome is surfaced via the
@@ -3989,16 +3983,12 @@ cmd_restart_orchestrator() {
         exit 2
     fi
 
-    # Record our own PID so an operator can find/inspect/kill this disowned
-    # process (it is deliberately NOT harness-tracked). BASHPID is the live
-    # process PID even under the test's inline subshell.
     mkdir -p "$AUTO_DIR" 2>/dev/null || true
 
     # ---- SINGLE-FLIGHT, IN THE VERB (your-org/nexus-code#1400, ccwatch item 2)
     #
-    # A real guard already existed — three predicates at
-    # monitor/watcher/_cc_auto_update.sh:684-688 (live restart-orchestrator.pid,
-    # armed marker, live watchdog window) — but it gates only the WATCHER'S
+    # A guard already existed in monitor/watcher/_cc_auto_update.sh (armed
+    # marker, live watchdog window) — but it gates only the WATCHER'S
     # FIRING. This verb took no lock at all, so a hand-fire created a second
     # claimant INVISIBLY.
     #
@@ -4009,9 +3999,9 @@ cmd_restart_orchestrator() {
     # `kill-window -t orchestrator` at 11:59:20, ONE SECOND APART. It was benign
     # only because the respawn took 15s.
     #
-    # EXCLUSIVITY MUST BE A PROPERTY OF THE OPERATION, NOT OF ONE CALLER. The
-    # same three predicates run here, and a real flock is held for the verb's
-    # whole duration so two claimants cannot both pass them.
+    # EXCLUSIVITY MUST BE A PROPERTY OF THE OPERATION, NOT OF ONE CALLER: a real
+    # flock is held for the verb's whole duration. No pid file: a recorded pid
+    # outlives its process and is reused (#2115); the lock dies with the holder.
     #
     # flock(2) binds to the OPEN FILE DESCRIPTION and bash cannot set
     # FD_CLOEXEC on an exec-opened fd, so every child spawned while this lock
@@ -4036,14 +4026,7 @@ cmd_restart_orchestrator() {
             exit 24
         fi
     else
-        note "WARN restart-orchestrator: flock(1) unavailable — the lock is NOT held; falling back to the three predicates alone (they race)."
-    fi
-    # The caller's three predicates, now also enforced here.
-    local _rpid
-    _rpid=$(tr -d '[:space:]' < "$STATE_DIR/restart-orchestrator.pid" 2>/dev/null || true)
-    if [[ "$_rpid" =~ ^[0-9]+$ ]] && [[ "$_rpid" != "$BASHPID" ]] && kill -0 "$_rpid" 2>/dev/null; then
-        note "REFUSED restart-orchestrator: a live claimant (pid $_rpid) is already mid-restart."
-        exit 24
+        note "WARN restart-orchestrator: flock(1) unavailable — the lock is NOT held; the claim is the armed marker and watchdog window alone (they race)."
     fi
     # DELIBERATELY *NOT* REFUSING ON THE ARMED MARKER ALONE.
     # A bare `[[ -f restart-watchdog-armed ]] -> exit` would be the #1320 shape
@@ -4056,8 +4039,6 @@ cmd_restart_orchestrator() {
     if [[ -f "$STATE_DIR/restart-watchdog-armed" ]]; then
         note "restart-orchestrator: a stale restart-watchdog-armed marker is present ($(cat "$STATE_DIR/restart-watchdog-armed" 2>/dev/null || echo '?')). We hold $_rlock, so no live claimant owns it; the pre-arm cleanup will clear it."
     fi
-
-    printf '%s\n' "$BASHPID" > "$STATE_DIR/restart-orchestrator.pid" 2>/dev/null || true
 
     # A SIGTERM to this detached process is a DELIBERATE abort — it is
     # setsid-disowned, so nothing routine signals it. Pre-#513, dying
@@ -4477,12 +4458,13 @@ cmd_restart_orchestrator() {
         note "restart: no window-selection capture on disk at the kill; the respawn falls back to the watcher's snapshot, else leaves the selection where tmux put it"
     fi
     _launch_watchdog_retire "$wd_attempt"
+    # No bell on either arm: both are routine adoptions (the forced arm is the
+    # operator's own restart policy, GUIDE "The cost, stated plainly"). The
+    # outcome row is the record; an abort above still notifies.
     if (( forced )); then
         record_outcome "$candidate" "safe-bumped-restart-forced" "restart-triggered-forced sid=$sid"
-        notify "cc-auto-update: $candidate applied; orchestrator FORCE-restarted (busy past idle cap) under watchdog — pinned session resumes"
     else
         record_outcome "$candidate" "safe-bumped-restarted" "restart-triggered sid=$sid"
-        notify "cc-auto-update: $candidate applied autonomously; orchestrator restart in progress under watchdog"
     fi
     exit 0
 }
@@ -5497,6 +5479,56 @@ cmd_hold_status() {
 # deployment-gate knob block at the top of this file carries the decision, the
 # quoted sentence and the measurements. This paragraph is NOT a licence to
 # remove the two remaining PR arms; those stand on their own reasoning.
+# _rollback_file_issue <candidate> <outcome> <detail> — a rollback is one of
+# the two events that reach the operator (operator, PR #2098 Q2: the update
+# path runs without them; only a hold or a rollback notifies). A hold already
+# carries its issue (`block --issue`); a rollback files its own, ONE per
+# rollback event, on the implementation repo, never the asset repo.
+#
+# Same safety shape as _gate_file_defect: the mint must succeed before `gh` is
+# reached, so a fixture root (no mint-token.sh) aborts at the mint having
+# touched no network. CC_AUTO_ROLLBACK_ISSUE_CMD is the test seam; it receives
+# <title> <body-file> and prints the issue URL. Never fails the caller.
+_rollback_file_issue() {
+    local candidate="$1" outcome="$2" detail="$3"
+    local title="cc-auto-update: rollback from $candidate ($outcome)"
+    local body out="" url=""
+    body=$(mktemp 2>/dev/null) || { note "rollback: could not compose the issue body (mktemp)"; return 0; }
+    {
+        printf '<!-- cc-auto-rollback: %s %s -->\n\n' "$candidate" "$(date -Is 2>/dev/null)"
+        printf 'The cc-update path rolled back the Claude Code pin of this nexus.\n\n'
+        printf -- '- **rolled back from**: `%s`\n' "$candidate"
+        printf -- '- **outcome**: `%s`\n' "$outcome"
+        printf -- '- **detail**: %s\n\n' "$detail"
+        printf 'A restart-hold is written on a completed rollback, so the routine will not\n'
+        printf 're-apply behind it. Record: `monitor/.state/cc-auto-update/apply.log` and\n'
+        printf '`decisions.tsv`. To release the hold once the cause is understood:\n'
+        printf '`monitor/cc-auto-update-apply.sh unhold`.\n'
+    } > "$body"
+    if [[ -n "${CC_AUTO_ROLLBACK_ISSUE_CMD:-}" ]]; then
+        out=$("$CC_AUTO_ROLLBACK_ISSUE_CMD" "$title" "$body" 2>&1) || out=""
+    else
+        local token
+        if ! token=$("$MINT_CMD" 2>/dev/null) || [[ -z "$token" ]]; then
+            note "rollback: issue NOT filed (token mint failed); the bell and the audit row are the record"
+            _cc_auto_log_decision "$AUTO_DIR" "$candidate" "rollback-issue-unfiled" "outcome=$outcome mint-failed"
+            rm -f "$body"; return 0
+        fi
+        out=$(GH_TOKEN="$token" "$GH_CMD" issue create --repo "$GATE_REPO" \
+                  --title "$title" --body-file "$body" 2>&1) || out=""
+    fi
+    rm -f "$body"
+    url=$(grep -oE 'https://[^ ]+/issues/[0-9]+' <<<"$out" | tail -1)
+    if [[ -n "$url" ]]; then
+        note "rollback: filed $url"
+        _cc_auto_log_decision "$AUTO_DIR" "$candidate" "rollback-issue-filed" "outcome=$outcome issue=$url"
+    else
+        note "rollback: issue NOT filed (no URL returned: ${out:0:200})"
+        _cc_auto_log_decision "$AUTO_DIR" "$candidate" "rollback-issue-unfiled" "outcome=$outcome"
+    fi
+    return 0
+}
+
 cmd_rollback() {
     local reason="" to="" force=0
     while (( $# > 0 )); do
@@ -5564,11 +5596,15 @@ cmd_rollback() {
     note "rollback: restoring operator-local pin $now_pin -> $prior${reason:+ (reason: $reason)}"
     if [[ "$prior" == "<none>" ]]; then
         rm -f "$(cc_version_local_pin_path "$NEXUS_ROOT")" 2>/dev/null \
-            || { note "FAILED: could not remove the local pin"; record_outcome "$candidate" "rollback-failed" "pin-remove"; exit 4; }
+            || { note "FAILED: could not remove the local pin"; record_outcome "$candidate" "rollback-failed" "pin-remove"
+                 notify "cc-auto-update: ROLLBACK to $prior FAILED — could not remove the local pin"
+                 _rollback_file_issue "$candidate" "rollback-failed" "pin-remove (prior=$prior)"; exit 4; }
         note "rollback: local pin REMOVED — the shared package.json floor resumes"
     else
         cc_version_write_local_pin "$prior" "$NEXUS_ROOT" \
-            || { note "FAILED: could not write the local pin"; record_outcome "$candidate" "rollback-failed" "pin-write"; exit 4; }
+            || { note "FAILED: could not write the local pin"; record_outcome "$candidate" "rollback-failed" "pin-write"
+                 notify "cc-auto-update: ROLLBACK to $prior FAILED — could not write the local pin"
+                 _rollback_file_issue "$candidate" "rollback-failed" "pin-write (prior=$prior)"; exit 4; }
     fi
 
     # Reinstall at the restored effective version. The installer reads
@@ -5579,6 +5615,7 @@ cmd_rollback() {
         note "FAILED: install ($INSTALL_CMD) after the pin restore. THE PIN IS RESTORED but the node_modules binary may still be the rolled-back-FROM version — the workspace is version-split in the OTHER direction. Recover: $INSTALL_CMD"
         record_outcome "$candidate" "rollback-failed" "install prior=$prior"
         notify "cc-auto-update: ROLLBACK to $prior — pin restored but the reinstall FAILED; run $INSTALL_CMD"
+        _rollback_file_issue "$candidate" "rollback-failed" "pin restored to $prior but the reinstall FAILED; recover: $INSTALL_CMD"
         exit 4
     fi
 
@@ -5613,6 +5650,7 @@ cmd_rollback() {
         note "FAILED: post-rollback verify — could not RESOLVE the expected version after restoring the pin (got '${want:-<empty>}'). The pin was written and the install ran, but NOTHING HERE CAN CONFIRM the binary is correct, and 'could not check' is not 'checked and fine'. Inspect $NEXUS_ROOT/package.json and $(cc_version_local_pin_path "$NEXUS_ROOT")."
         record_outcome "$candidate" "rollback-failed" "verify-unresolvable-expectation want=${want:-empty} prior=$prior"
         notify "cc-auto-update: ROLLBACK to $prior — the expected version could NOT be resolved, so the post-install verify could not run. The rollback is UNCONFIRMED."
+        _rollback_file_issue "$candidate" "rollback-failed" "expected version unresolvable after the restore to $prior; rollback UNCONFIRMED"
         exit 5
     fi
     running=$("$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
@@ -5620,6 +5658,7 @@ cmd_rollback() {
         note "FAILED: post-rollback verify — binary reports '${running:-<unreadable>}', expected '$want'. The pin says $prior; the BINARY does not agree."
         record_outcome "$candidate" "rollback-failed" "verify running=${running:-unreadable} want=$want"
         notify "cc-auto-update: ROLLBACK to $prior — post-install verify FAILED (binary reports ${running:-unreadable})"
+        _rollback_file_issue "$candidate" "rollback-failed" "post-install verify FAILED: binary reports ${running:-unreadable}, want $want"
         exit 5
     fi
 
@@ -5641,6 +5680,7 @@ cmd_rollback() {
     note "rollback: COMPLETE — pin $prior, binary verified at $running. $hold_note"
     record_outcome "$candidate" "rolled-back" "prior=$prior running=$running from=$now_pin"
     notify "cc-auto-update: ROLLED BACK to $prior (was $now_pin); binary verified. $hold_note"
+    _rollback_file_issue "$candidate" "rolled-back" "pin $now_pin -> $prior, binary verified at $running${reason:+; reason: $reason}"
     exit 0
 }
 

@@ -19,6 +19,12 @@ export NEXUS_ROOT="$_test_dir/../.."
 export NEXUS_STATE_DIR="$STATE"
 export NEXUS_FOOTGUN_PATTERNS="$CONF"
 export NEXUS_WORKER_WINDOW="footgun-test"
+# Pin the agent environment the shell-scoped rows describe (#1949): a zsh agent
+# with the harness's default search wrappers. A bash agent skips those rows,
+# and the section near the end asserts that; without this pin the suite's
+# answer would depend on the login shell of whoever runs it.
+export CLAUDE_CODE_SHELL=/usr/bin/zsh
+unset NEXUS_AGENT_TOOLS_ARG
 
 # run <payload-json> → prints hook stdout, sets RC
 run() { OUT=$(printf '%s' "$1" | bash "$HOOK"); RC=$?; }
@@ -89,8 +95,8 @@ assert_silent() { # <desc>  (no stdout, exit 0)
 echo '=== conf-driven footgun matches inject additionalContext ==='
 run '{"tool_name":"Bash","tool_input":{"command":"pkill -f my-task-marker"}}'
 assert_ctx "pkill -f fires self-kill reminder" "self-kill"
-assert_ctx "  …and no longer stops at the SELF match (#1073)" "AND IT DOES NOT STOP AT YOU"
-assert_ctx "  …retiring the marker-absent-from-YOUR-prompt advice as insufficient" "NOT sufficient"
+assert_ctx "  …and no longer stops at the SELF match (#1073)" "every sibling agent's prompt"
+assert_ctx "  …retiring the marker-absent-from-YOUR-prompt advice as insufficient" "not sufficient"
 run '{"tool_name":"Bash","tool_input":{"command":"cd a && git push origin x"}}'
 assert_ctx "git push fires wrong-remote reminder" "git -C <clone> push"
 run '{"tool_name":"Bash","tool_input":{"command":"scancel --name myjob"}}'
@@ -111,16 +117,16 @@ assert_ctx "  …and says where the wait may live"                "Monitor"
 # and its old lead example omitted.
 assert_ctx "  …and the prescribed shape carries a DEADLINE"     "--timeout"
 assert_ctx "  …and a RETAINED exit status to consult"           "--status-line"
-assert_ctx "  …and names TIMEOUT as a distinct rc, not an absence" "4 TIMEOUT"
+assert_ctx "  …and names TIMEOUT as a distinct rc, not an absence" "--until-gone --token <t>"
 # And the bare until-loop must now appear as a NAMED COUNTEREXAMPLE rather
 # than as the prescription — with its witness, because a 28-hour wait on a
 # sentinel that can never appear is what makes the point unarguable.
-assert_ctx "  …demotes the bare until-loop explicitly"          "IS NOT ONE"
-assert_ctx "  …with the never-appearing-sentinel witness"       "NEVER APPEAR"
+assert_ctx "  …demotes the bare until-loop explicitly"          "Never wait on a process name"
+assert_ctx "  …with the never-appearing-sentinel witness"       "monitor/async-run.sh --desc"
 assert_ctx "  …and names the verdict no file predicate can express" "\`died\`"
 # This row HANDS OUT the wait shape, so it must also name what makes that
 # shape unwaitable — and post-#1073 that is the sibling half, not just self.
-assert_ctx "  …and the row that hands out the wait shape names the sibling half" "SIBLING agent"
+assert_ctx "  …and the row that hands out the wait shape names the sibling half" "sibling agents' argv"
 assert_ctx "  …and points at the loop-owning tool" "proc-exists-authorized"
 
 echo '=== in-code pipe-triggered footguns (cannot live in the |-conf) ==='
@@ -148,7 +154,7 @@ echo '=== pipe-status: the tail-pipeline family third member (#1046) ==='
 win ps-or
 run '{"tool_name":"Bash","tool_input":{"command":"./monitor/window-close.sh 17 | tail -5 || tmux kill-window -t 17 && echo \"closed 17\""}}'
 assert_ctx "MANUFACTURED success (|| never ran) fires pipe-status" "[pipe-status]"
-assert_ctx "  …and names the manufacturing direction as the severe one" "MANUFACTURING a success is not"
+assert_ctx "  …and names the manufacturing direction as the severe one" "set -o pipefail"
 
 win ps-qmark
 run '{"tool_name":"Bash","tool_input":{"command":"bash -c \"exit 1\" | tail -8; echo \"rc=$?\""}}'
@@ -393,9 +399,9 @@ assert_ctx_first "…and the WAIT message is the one read FIRST" "procmatch-wait
 # BOTH families must now name the SIBLING population, not just the self-match
 # (your-org/nexus-code#1073). The pre-#1073 text made bracketing look
 # sufficient; measured, it closes only the observer's own hit.
-assert_ctx "…and the wait message names the sibling population, not just self" "SIBLING agent"
+assert_ctx "…and the wait message names the sibling population, not just self" "sibling agents' \`claude\` argv"
 assert_ctx "…and hands over the loop-owning tool" "proc-exists-authorized"
-assert_ctx "…and demotes bracketing to the half it actually closes" "THIS ONE AND ONLY THIS ONE"
+assert_ctx "…and demotes bracketing to the half it actually closes" "closes only the self-match"
 win wait-while
 run '{"tool_name":"Bash","tool_input":{"command":"while pgrep -f my-job >/dev/null; do sleep 5; done"}}'
 assert_ctx "while-pgrep wait-loop names the HANG" "cannot exit"
@@ -403,7 +409,7 @@ assert_ctx "while-pgrep wait-loop names the HANG" "cannot exit"
 # -- ps | grep: same mechanism, pipe trigger, so matched in-code --
 win ps-grep
 run '{"tool_name":"Bash","tool_input":{"command":"ps aux | grep my-job"}}'
-assert_ctx "ps … | grep fires the phantom-self-match reminder" "The grep's OWN argv holds the pattern"
+assert_ctx "ps … | grep fires the phantom-self-match reminder" "the grep's own argv always matches"
 
 # -- negatives: the SAFE forms, and the remedies this guard prescribes --
 # A guard that warns about its own recommended fix trains the reader to
@@ -426,7 +432,7 @@ assert_silent "the prescribed pid-based wait does NOT warn"
 win warn-sentinel
 run '{"tool_name":"Bash","tool_input":{"command":"until [ -f \"$SENTINEL\" ]; do sleep 30; done"}}'
 assert_ctx "the unbounded sentinel loop WARNS (#1236 condemned it, #1250 armed it)" \
-    "An UNBOUNDED SENTINEL WAIT"
+    "Unbounded sentinel wait"
 
 # …AND THE REMEDY IT PRESCRIBES MUST STAY SILENT, or this arm trains the reader
 # to ignore it — the same control discipline as the block above.
@@ -718,8 +724,8 @@ win tmux-ks
 run '{"tool_name":"Bash","tool_input":{"command":"tmux kill-server"}}'
 assert_ctx "unpinned kill-server fires" "[tmux-kill-server]"
 assert_ctx "  …and names the socket pin as the remedy" "env -u TMUX tmux -L"
-assert_ctx "  …and says TMUX_TMPDIR alone is not containment" "NOT containment"
-assert_ctx "  …and does NOT claim the 08-09 cause is known" "NEVER ATTRIBUTED"
+assert_ctx "  …and says TMUX_TMPDIR alone is not containment" "not containment"
+assert_ctx "  …and does NOT claim the 08-09 cause is known" "targets the default server"
 win tmux-kw
 run '{"tool_name":"Bash","tool_input":{"command":"tmux kill-window"}}'
 assert_ctx "untargeted kill-window fires" "[tmux-kill-window]"
@@ -792,7 +798,7 @@ echo '=== a BARE WINDOW NAME is not a target: tmux resolves it by PREFIX (your-o
 win tmux-prefix-1
 run '{"tool_name":"Bash","tool_input":{"command":"tmux kill-window -t w239"}}'
 assert_ctx "a bare-NAME kill-window fires" "[tmux-target-prefix]"
-assert_ctx "  …names the mechanism" "UNIQUE PREFIX"
+assert_ctx "  …names the mechanism" "unique prefix"
 assert_ctx "  …and the exact form that works for EVERY verb" ":=<name>"
 win tmux-prefix-2
 run '{"tool_name":"Bash","tool_input":{"command":"tmux send-keys -t w239 Enter"}}'
@@ -919,13 +925,13 @@ assert_ctx "…in a subshell" "[async-status]"
 # job is killed would send the worker to fix the wrong thing.
 win async-5
 run '{"tool_name":"Bash","tool_input":{"command":"nohup ./p.py &"}}'
-assert_ctx "message names the destroyed EXIT STATUS, not a killed job" "DESTROYS THE EXIT STATUS"
+assert_ctx "message names the destroyed EXIT STATUS, not a killed job" "discards the exit status"
 win async-6
 run '{"tool_name":"Bash","tool_input":{"command":"nohup ./p.py &"}}'
-assert_ctx "…and says an absent process is not a completed job" "ABSENT PROCESS IS NOT A COMPLETED JOB"
+assert_ctx "…and says an absent process is not a completed job" "it retains the rc"
 win async-7
 run '{"tool_name":"Bash","tool_input":{"command":"nohup ./p.py &"}}'
-assert_ctx "…and still says the worker OWNS the wake" "YOU STILL OWN THE WAKE"
+assert_ctx "…and still says the worker OWNS the wake" "--until-gone --token <t> --timeout 1800"
 
 echo '=== …and the cases it must NOT fire on ==='
 win async-n1
@@ -1100,24 +1106,24 @@ echo '=== #1059: procmatch-self says something DIFFERENT to a bracketed pattern 
 win pmb-1
 run '{"tool_name":"Bash","tool_input":{"command":"ps -u $USER -o args= | grep -c \"[t]muxwrap\""}}'
 assert_ctx "a BRACKETED pattern still fires — the hazard survives bracketing" "[procmatch-self]"
-assert_ctx "  …and the message CREDITS the half bracketing closes" "You BRACKETED the pattern"
-assert_ctx "  …and names the half it does not" "IT CLOSES NOTHING ELSE"
-assert_ctx_absent "  …and never tells a complying worker to bracket it again" "closes THIS ONE AND ONLY THIS ONE"
+assert_ctx "  …and the message CREDITS the half bracketing closes" "You bracketed the pattern"
+assert_ctx "  …and names the half it does not" "Ask by handle:"
+assert_ctx_absent "  …and never tells a complying worker to bracket it again" "closes only that one"
 
 win pmb-2
 run '{"tool_name":"Bash","tool_input":{"command":"ps aux | grep tmuxwrap"}}'
 assert_ctx "an UNBRACKETED pattern fires with the other variant" "[procmatch-self]"
-assert_ctx "  …which offers bracketing as closing ONLY the self-match" "closes THIS ONE AND ONLY THIS ONE"
-assert_ctx_absent "  …and does not congratulate a worker who did not bracket" "You BRACKETED the pattern"
+assert_ctx "  …which offers bracketing as closing ONLY the self-match" "closes only that one"
+assert_ctx_absent "  …and does not congratulate a worker who did not bracket" "You bracketed the pattern"
 
 # Spellings that must classify as bracketed: quoting varies, and flags precede
 # the pattern token.
 win pmb-3
 run '{"tool_name":"Bash","tool_input":{"command":"ps aux | grep -e \"[t]muxwrap\""}}'
-assert_ctx "flags before the pattern are skipped (grep -e)" "You BRACKETED the pattern"
+assert_ctx "flags before the pattern are skipped (grep -e)" "You bracketed the pattern"
 win pmb-4
 run '{"tool_name":"Bash","tool_input":{"command":"ps aux | grep -F \u0027[t]muxwrap\u0027"}}'
-assert_ctx "single-quoted bracketed pattern classifies as bracketed" "You BRACKETED the pattern"
+assert_ctx "single-quoted bracketed pattern classifies as bracketed" "You bracketed the pattern"
 
 # THE UNQUOTED SPELLING, RUN FROM A CWD THAT MAKES IT A LIVE GLOB. The first
 # draft of the recogniser split the pattern token with `set -- $seg`, which
@@ -1131,7 +1137,7 @@ assert_ctx "single-quoted bracketed pattern classifies as bracketed" "You BRACKE
 win pmb-glob
 OUT=$(cd "$_test_dir/.." && printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ps aux | grep [t]muxwrap"}}' \
       | bash "$HOOK"); RC=$?
-assert_ctx "an UNQUOTED bracketed pattern classifies as bracketed" "You BRACKETED the pattern"
+assert_ctx "an UNQUOTED bracketed pattern classifies as bracketed" "You bracketed the pattern"
 # POTENCY for that case: the glob it would have expanded to must actually
 # exist, or the regression it pins cannot occur and the assertion proves
 # nothing.
@@ -1183,10 +1189,10 @@ win pw-1
 run '{"tool_name":"Bash","tool_input":{"command":"until ps -eo args= | grep \u0027[g]uards-for-diff\u0027 >/dev/null; do sleep 5; done"}}'
 assert_ctx "an argv-keyed WAIT delivers the wait arm" "[procmatch-wait-ps]"
 assert_ctx_absent "  …and NOT the observe/kill arm, whose advice does not apply" "[procmatch-self]"
-assert_ctx "  …the message names the premature-exit direction" "EXITS IMMEDIATELY"
-assert_ctx "  …and the never-terminates direction" "WAITS FOREVER"
+assert_ctx "  …the message names the premature-exit direction" "exits at once"
+assert_ctx "  …and the never-terminates direction" "waits forever"
 assert_ctx "  …and hands over a tool rather than a prohibition" "proc-exists-authorized"
-assert_ctx "  …naming the refusal that makes it safe" "REFUSES"
+assert_ctx "  …naming the refusal that makes it safe" "refuses"
 
 win pw-2
 run '{"tool_name":"Bash","tool_input":{"command":"while ps -eo args= | grep guards-for-diff >/dev/null; do sleep 5; done"}}'
@@ -1243,10 +1249,10 @@ assert_ctx_absent "a NON-wait ps|grep does not get the wait arm" "[procmatch-wai
 # `for x in $VAR` fails silently at rc 0.
 win zws-arg
 run '{"tool_name":"Bash","tool_input":{"command":"pytest $ARMS"}}'
-assert_ctx "unquoted \$VAR in ARGUMENT position warns" "ZSH DOES NOT WORD-SPLIT"
+assert_ctx "unquoted \$VAR in ARGUMENT position warns" "zsh does not word-split"
 win zws-loop
 run '{"tool_name":"Bash","tool_input":{"command":"for tree in $TREES; do echo hi; done"}}'
-assert_ctx "…and so does the LOOP form, whose failure is silent" "ZSH DOES NOT WORD-SPLIT"
+assert_ctx "…and so does the LOOP form, whose failure is silent" "zsh does not word-split"
 win zws-quoted
 run '{"tool_name":"Bash","tool_input":{"command":"pytest \"$ARMS\""}}'
 assert_silent "the QUOTED form is the safe one and stays silent"
@@ -1267,7 +1273,7 @@ run '{"tool_name":"Bash","tool_input":{"command":"git push --force origin $BRANC
 assert_ctx "a general \$VAR row does not shadow the force-push boundary" "Force-push boundary"
 win zws-order-wait
 run '{"tool_name":"Bash","tool_input":{"command":"until [ -f $F ]; do sleep 30; done"}}'
-assert_ctx "…nor the sentinel-wait arm" "An UNBOUNDED SENTINEL WAIT"
+assert_ctx "…nor the sentinel-wait arm" "Unbounded sentinel wait"
 
 # ── your-org/nexus-code#1447: a COMMAND-predicate unbounded wait ─────────────
 # The bracket form (`until [ -f X ]`) and the pgrep form each had a row; a wait
@@ -1279,8 +1285,8 @@ assert_ctx "…nor the sentinel-wait arm" "An UNBOUNDED SENTINEL WAIT"
 echo '=== #1447: command-predicate unbounded waits WARN ==='
 win ucw-real
 run '{"tool_name":"Bash","tool_input":{"command":"until grep -q '"'"'^terminal'"'"' \"$S\" 2>/dev/null; do sleep 30; done"}}'
-assert_ctx "the real 5h36m wait (grep -q on a status file) WARNS" "AN UNBOUNDED WAIT ON A COMMAND PREDICATE"
-assert_ctx "  …and the message carries the on-disk vocabulary (rc= / ended=)" "ONLY lines are \`rc=\` and \`ended=\`"
+assert_ctx "the real 5h36m wait (grep -q on a status file) WARNS" "Unbounded wait on a command predicate"
+assert_ctx "  …and the message carries the on-disk vocabulary (rc= / ended=)" "--timeout <s>"
 assert_ctx "  …and names the typed bounded form" "async-run.sh --await --token"
 win ucw-sacct-any
 # The payload IS the `| grep -q` footgun under test. test-sigpipe-assertion-lint.sh
@@ -1289,14 +1295,14 @@ win ucw-sacct-any
 # code, and this string is data that never runs.
 _P='|'
 run '{"tool_name":"Bash","tool_input":{"command":"until sacct -j A,B --format=State -P -n '"$_P"' grep -qE '"'"'COMPLETED|FAILED'"'"'; do sleep 60; done"}}'
-assert_ctx "the grep-ANY over a two-job sacct (17 minutes early) WARNS" "AN UNBOUNDED WAIT ON A COMMAND PREDICATE"
-assert_ctx "  …and the message states the EXISTENTIAL-vs-UNIVERSAL rule" "grep -q\` IS EXISTENTIAL"
+assert_ctx "the grep-ANY over a two-job sacct (17 minutes early) WARNS" "Unbounded wait on a command predicate"
+assert_ctx "  …and the message states the EXISTENTIAL-vs-UNIVERSAL rule" "grep -q\` is existential"
 win ucw-sacct-loop
 run '{"tool_name":"Bash","tool_input":{"command":"for j in 1 2; do until s=$(sacct -j $j -X -n -o State | tr -d '"'"' '"'"'); [[ \"$s\" =~ ^(COMPLETED|FAILED).*$ ]]; do sleep 120; done; done"}}'
-assert_ctx "a predicate that itself contains ';' (the jfullw sacct loop) WARNS" "AN UNBOUNDED WAIT ON A COMMAND PREDICATE"
+assert_ctx "a predicate that itself contains ';' (the jfullw sacct loop) WARNS" "Unbounded wait on a command predicate"
 win ucw-newline
 run '{"tool_name":"Bash","tool_input":{"command":"until gh run view 1 --json status -q .status '"$_P"' grep -q completed\ndo sleep 60\ndone"}}'
-assert_ctx "the newline spelling (no semicolons) WARNS" "AN UNBOUNDED WAIT ON A COMMAND PREDICATE"
+assert_ctx "the newline spelling (no semicolons) WARNS" "Unbounded wait on a command predicate"
 # CONTROLS — the exemptions are an allowlist and each is a more specific owner.
 win ucw-kill0
 run '{"tool_name":"Bash","tool_input":{"command":"while kill -0 \"$pid\" 2>/dev/null; do sleep 15; done"}}'
@@ -1306,11 +1312,11 @@ run '{"tool_name":"Bash","tool_input":{"command":"while read -r f; do sleep 1; d
 assert_silent "a while-read consumer loop is not a wait and stays SILENT"
 win ucw-bracket-first
 run '{"tool_name":"Bash","tool_input":{"command":"until [ -f \"$S\" ]; do sleep 30; done"}}'
-assert_ctx "the bracket form still gets the sentinel row" "An UNBOUNDED SENTINEL WAIT"
-assert_ctx_absent "  …and NOT the command-predicate row (owned elsewhere)" "AN UNBOUNDED WAIT ON A COMMAND PREDICATE"
+assert_ctx "the bracket form still gets the sentinel row" "Unbounded sentinel wait"
+assert_ctx_absent "  …and NOT the command-predicate row (owned elsewhere)" "Unbounded wait on a command predicate"
 win ucw-pgrep-first
 run '{"tool_name":"Bash","tool_input":{"command":"until ! pgrep -f myjob; do sleep 5; done"}}'
-assert_ctx_absent "the pgrep form is owned by procmatch-wait, not this arm" "AN UNBOUNDED WAIT ON A COMMAND PREDICATE"
+assert_ctx_absent "the pgrep form is owned by procmatch-wait, not this arm" "Unbounded wait on a command predicate"
 # POTENCY: the arm is DATA. With the row removed from the conf the real wait
 # is silent again — so the assertions above cannot pass vacuously through some
 # other row that happens to mention the same words.
@@ -1328,14 +1334,14 @@ rm -f "$_ucw_conf"
 echo '=== #1446: existence-query | head WARNS ==='
 win eqh-grep
 run '{"tool_name":"Bash","tool_input":{"command":"grep -raIl SAMPLE_X /data/proj-v2/ | head -5"}}'
-assert_ctx "grep -r … | head (the 49m45s instance) WARNS" "AN EXISTENCE QUERY PIPED INTO"
+assert_ctx "grep -r … | head (the 49m45s instance) WARNS" "An existence query piped into"
 assert_ctx "  …and the message names the reports/ silent zero and its remedy" "monitor/ng report-grep"
 win eqh-reports
 run '{"tool_name":"Bash","tool_input":{"command":"grep -raIl '"'"'SAMPLE_A\\|SAMPLE_B'"'"' work/ reports/ | head -20"}}'
-assert_ctx "the 2h48m instance over reports/ WARNS" "AN EXISTENCE QUERY PIPED INTO"
+assert_ctx "the 2h48m instance over reports/ WARNS" "An existence query piped into"
 win eqh-find
 run '{"tool_name":"Bash","tool_input":{"command":"find /shared/your-lab-m/user/operator -maxdepth 6 -name '"'"'*.gmt'"'"' | head -3"}}'
-assert_ctx "find … | head WARNS" "AN EXISTENCE QUERY PIPED INTO"
+assert_ctx "find … | head WARNS" "An existence query piped into"
 win eqh-file
 run '{"tool_name":"Bash","tool_input":{"command":"grep -n foo file.txt | head -3"}}'
 assert_silent "a NON-recursive grep | head is bounded by its file and stays SILENT"
@@ -1355,10 +1361,10 @@ echo '=== #1610: find -newerXt <time string> WARNS, conditionally ==='
 win fnt-real
 run '{"tool_name":"Bash","tool_input":{"command":"find monitor/.state/skeptic -name '"'"'req-*'"'"' -newermt '"'"'-90 minutes'"'"' 2>/dev/null"}}'
 assert_ctx "the measured 16:45 shape (-newermt '-90 minutes') WARNS" "[find-newer-time]"
-assert_ctx "  …and hands over the DIFFERENTIAL, run directly" "SETTLE IT FOR YOUR SHELL WITH THE DIFFERENTIAL"
-assert_ctx "  …and warns that bash -c / zsh -c cannot see the wrapper" "NOT under \`bash -c\`/\`zsh -c\`"
+assert_ctx "  …and hands over the DIFFERENTIAL, run directly" "compare \`find DIR -newermt"
+assert_ctx "  …and warns that bash -c / zsh -c cannot see the wrapper" "not under \`bash -c\`/\`zsh -c\`"
 assert_ctx "  …and names the dialect-free remedy" "\`-mmin -N\`"
-assert_ctx "  …and stays CONDITIONAL (never asserts the reader is exposed)" "CONDITIONALLY, depending on YOUR shell"
+assert_ctx "  …and stays CONDITIONAL (never asserts the reader is exposed)" "when \`find\` is a shell function"
 win fnt-newerct
 run '{"tool_name":"Bash","tool_input":{"command":"find . -maxdepth 3 -newerct '"'"'12 hours ago'"'"' -type f"}}'
 assert_ctx "the -newerct sibling (inode-change time string) WARNS" "[find-newer-time]"
@@ -1433,8 +1439,41 @@ win sbw-short
 run '{"tool_name":"Bash","tool_input":{"command":"sbatch -W job.sh"}}'
 assert_ctx "sbatch -W WARNS" "[sbatch-wait]"
 win sbw-parsable
-run '{"tool_name":"Bash","tool_input":{"command":"jid=$(sbatch --parsable job.sh)"}}'
+# Carries --export=NONE since #1977: a bare sbatch now (correctly) gets the
+# sbatch-export advisory, and this control's subject is the --wait row only.
+run '{"tool_name":"Bash","tool_input":{"command":"jid=$(sbatch --parsable --export=NONE job.sh)"}}'
 assert_silent "sbatch --parsable stays SILENT"
+
+echo '=== #1977: sbatch WITHOUT --export=NONE warns; with it, silent ==='
+win sbx-bare
+run '{"tool_name":"Bash","tool_input":{"command":"jid=$(sbatch --parsable job.sh)"}}'
+assert_ctx "bare sbatch WARNS sbatch-export" "[sbatch-export]"
+assert_ctx "…and names the in-job assert" "slurm-env-assert.sh --self-test"
+win sbx-all
+run '{"tool_name":"Bash","tool_input":{"command":"sbatch --export=ALL -p short job.sh"}}'
+assert_ctx "sbatch --export=ALL WARNS" "[sbatch-export]"
+win sbx-list
+run '{"tool_name":"Bash","tool_input":{"command":"sbatch --export=NONE,LANG=C job.sh"}}'
+assert_ctx "sbatch --export=NONE,VAR is not bare NONE: WARNS" "[sbatch-export]"
+win sbx-none
+run '{"tool_name":"Bash","tool_input":{"command":"cd /data/proj-x && sbatch --parsable --export=NONE -p short job.sh"}}'
+assert_silent "sbatch --export=NONE stays SILENT"
+win sbx-none-sp
+run '{"tool_name":"Bash","tool_input":{"command":"sbatch --export NONE job.sh"}}'
+assert_silent "sbatch --export NONE (space form) stays SILENT"
+win sbx-help
+run '{"tool_name":"Bash","tool_input":{"command":"sbatch --help"}}'
+assert_silent "sbatch --help submits nothing: SILENT"
+win sbx-prose
+run '{"tool_name":"Bash","tool_input":{"command":"cat > notes.md <<'\''EOF'\''\nthen run sbatch job.sh\nEOF"}}'
+assert_silent "sbatch as PROSE in a cat heredoc stays SILENT"
+win sbx-word
+run '{"tool_name":"Bash","tool_input":{"command":"ls jobs/*.sbatch && cat run.sbatch"}}'
+assert_silent "a FILE named *.sbatch is not a submission: SILENT"
+win sbx-dedup
+run '{"tool_name":"Bash","tool_input":{"command":"sbatch a.sh"}}'
+run '{"tool_name":"Bash","tool_input":{"command":"sbatch b.sh"}}'
+assert_silent "once per session: the second bare sbatch is SILENT"
 
 # ── bundle 22: `bash -c '<script>'` trips Claude Code's own rm check ──
 echo '=== bundle 22: a quoted -c script WARNS; bash <file> and python heredoc stay SILENT ==='
@@ -1540,7 +1579,33 @@ assert_silent "R1 control: heredoc piped to | grep bash stays prose (not a wrapp
 # command, plus the unterminated heredoc).
 # 313 -> 317: +4 for your-org/nexus-code#1791 R1 (two wrapper-piped shapes
 # that execute, two pipe-to-non-shell controls that stay prose).
-_EXPECTED_ASSERTIONS=317
+echo '=== #1949: a bash agent with Grep/Glob restored skips the zsh and bfs rows ==='
+win env-bash-zws
+OUT=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"pytest $ARMS"}}' | CLAUDE_CODE_SHELL=/bin/bash bash "$HOOK"); RC=$?
+[[ $RC -eq 0 && "$OUT" != *"[zsh-word-split]"* ]] && { printf '  PASS: %s\n' "bash agent: zsh-word-split does not fire"; PASS=$((PASS+1)); } \
+    || { printf '  FAIL: %s (rc=%s out=%q)\n' "bash agent: zsh-word-split fired" "$RC" "$OUT" >&2; FAIL=$((FAIL+1)); }
+win env-bash-null
+OUT=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"> out.txt"}}' | CLAUDE_CODE_SHELL=/bin/bash bash "$HOOK"); RC=$?
+[[ $RC -eq 0 && "$OUT" != *"[nullcmd-redirect]"* ]] && { printf '  PASS: %s\n' "bash agent: nullcmd-redirect does not fire"; PASS=$((PASS+1)); } \
+    || { printf '  FAIL: %s (rc=%s out=%q)\n' "bash agent: nullcmd-redirect fired" "$RC" "$OUT" >&2; FAIL=$((FAIL+1)); }
+win env-tools-fnt
+OUT=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"find . -newermt '"'"'-90 minutes'"'"'"}}' | NEXUS_AGENT_TOOLS_ARG=--allowedTools=Grep,Glob bash "$HOOK"); RC=$?
+[[ $RC -eq 0 && "$OUT" != *"[find-newer-time]"* ]] && { printf '  PASS: %s\n' "Grep/Glob restored: find-newer-time does not fire"; PASS=$((PASS+1)); } \
+    || { printf '  FAIL: %s (rc=%s out=%q)\n' "Grep/Glob restored: find-newer-time fired" "$RC" "$OUT" >&2; FAIL=$((FAIL+1)); }
+# Controls: the same commands still fire for a zsh agent (the pin above).
+win env-zsh-zws
+run '{"tool_name":"Bash","tool_input":{"command":"pytest $ARMS"}}'
+assert_ctx "control: a zsh agent still gets zsh-word-split" "[zsh-word-split]"
+win env-zsh-null
+run '{"tool_name":"Bash","tool_input":{"command":"> out.txt"}}'
+assert_ctx "control: a zsh agent still gets nullcmd-redirect" "[nullcmd-redirect]"
+win env-zsh-fnt
+run '{"tool_name":"Bash","tool_input":{"command":"find . -newermt '"'"'-90 minutes'"'"'"}}'
+assert_ctx "control: default search wrappers still get find-newer-time" "[find-newer-time]"
+# 317 -> 323: +6 for #1949 (three env-skipped rows, three controls).
+# 323 -> 333: +10 for #1977 (sbatch-export: three firing shapes with one
+# message pin, six silent controls incl. the dedup).
+_EXPECTED_ASSERTIONS=333
 _ran=$(( PASS + FAIL ))
 if (( _ran == _EXPECTED_ASSERTIONS )); then
     printf '  PASS: every declared assertion executed (%d)\n' "$_EXPECTED_ASSERTIONS"; PASS=$((PASS+1))

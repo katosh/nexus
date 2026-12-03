@@ -53,13 +53,11 @@ _test_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$_test_dir/_test_helpers.sh"
 REPO_ROOT=$(cd "$_test_dir/../.." && pwd)
 GATE="$_test_dir/../mutation-gate.sh"
-VICTIM="$_test_dir/test-claude-md-zsh-path-tie.sh"
 
 # --- the `--population` protocol (your-org/nexus-code#803) -----------------
 . "$_test_dir/../_guard_population.sh"
 gp_population() {
     printf '%s\n' monitor/mutation-gate.sh
-    printf '%s\n' "${VICTIM#$REPO_ROOT/}"
 }
 gp_handle "$@"
 
@@ -77,26 +75,17 @@ gate_rc() {
 
 # ── §1  THE INCIDENT LINE ITSELF ────────────────────────────────────────
 #
-# Located by GREP, not pinned to a number. `#1032` reports line 158 at
-# `d173c18`; a literal here would silently start measuring a different line the
-# next time that file is edited, and would then pass while testing nothing.
-echo '=== §1 the exact line that synthesized `yes yes` is refused, and so is its successor ==='
-if [[ -r "$VICTIM" ]]; then
-    # `grep -m1`, not `| head -1`: a `head` in the middle of a pipeline makes
-    # this an early-exit reader whose status nothing consumes, which is a
-    # construct `early-exit-readers.sh` enrols repo-wide. `-m1` gets the same
-    # first match with grep's own rc still at the end of the pipe.
-    L=$(grep -n -m1 'bot gh wrapper is still reachable' "$VICTIM" | cut -d: -f1)
-    assert_not_contains "§1 the incident line is still locatable by content" "${L:-MISSING}" "MISSING"
-    r=$(gate_rc --suite "$VICTIM" --line "$L")
-    assert_eq       "§1 the continuation line is REFUSED (exit 3)"       "${r%%|*}" "3"
-    assert_contains "§1 …naming the continuation token as the reason"    "${r#*|}"  "ends with a continuation token"
-    r2=$(gate_rc --suite "$VICTIM" --line "$(( L + 1 ))")
-    assert_eq       "§1 the line it would PROMOTE is refused too"        "${r2%%|*}" "3"
-    assert_contains "§1 …naming the previous line as the reason"         "${r2#*|}"  "continues the previous line"
-else
-    th_abort "§1 needs $VICTIM; it is unreadable"
-fi
+# A planted two-line assertion: the shape #1032 mutated (line 1 ends in a
+# backslash, line 2 carries the arguments).
+echo '=== §1 a backslash-continued assertion line is refused, and so is its successor ==='
+printf '%s\n' 'assert_eq "label" \' '    "$(echo yes)" "yes"' > "$WORK/victim.sh"
+L=1
+r=$(gate_rc --suite "$WORK/victim.sh" --line "$L" --match '.')
+assert_eq       "§1 the continuation line is REFUSED (exit 3)"       "${r%%|*}" "3"
+assert_contains "§1 …naming the continuation token as the reason"    "${r#*|}"  "ends with a continuation token"
+r2=$(gate_rc --suite "$WORK/victim.sh" --line "$(( L + 1 ))" --match '.')
+assert_eq       "§1 the line it would PROMOTE is refused too"        "${r2%%|*}" "3"
+assert_contains "§1 …naming the previous line as the reason"         "${r2#*|}"  "continues the previous line"
 
 # ── §2  THE CLASS IS NOT BACKSLASHES ────────────────────────────────────
 echo '=== §2 the class: && and | promote the next line with no backslash, and bash -n says rc 0 ==='
@@ -335,8 +324,8 @@ assert_eq       "§8 a red baseline refuses the experiment (exit 3)" "${r%%|*}" 
 assert_contains "§8 …saying the baseline was not green"             "${r#*|}"  "not green"
 
 # EXPECTED-COUNT GUARD.
-#   §1 5 · §2 19 · §3 7 · §4 4 · §5 2 · §6 4 · §6c 5 · §7 2 · §8 2
-EXPECTED=$(( 5 + 19 + 7 + 4 + 2 + 4 + 5 + 2 + 2 ))
+#   §1 4 · §2 19 · §3 7 · §4 4 · §5 2 · §6 4 · §6c 5 · §7 2 · §8 2
+EXPECTED=$(( 4 + 19 + 7 + 4 + 2 + 4 + 5 + 2 + 2 ))
 if (( PASS + FAIL != EXPECTED )); then
     printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected. An assertion did not execute.\n' \
         "$(( PASS + FAIL ))" "$EXPECTED" >&2

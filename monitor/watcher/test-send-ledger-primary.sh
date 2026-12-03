@@ -248,7 +248,9 @@ fi
 chmod 0555 "$RO"
 # M3 — the preflight removed: the old shape (transport reached, stamp dies).
 reset
-if mutate nopre 's|^if _why=$(_ledger_unwritable); then|if false; then|'; then
+# The preflight is `if ! nexus_ro_retry … _ledger_writable && _why=…; then`
+# since #1905 (a blip is waited out first); `false &&` removes it whole.
+if mutate nopre 's|^if ! nexus_ro_retry --label ng-send-ledger |if false \&\& |'; then
     out7m=$(ro_send send-nopre.sh)
     ckn "M3 killed: without the preflight the rc is NOT 4"        "$(sed -n 's/^rc=//p' <<<"$out7m")" "4"
     ckn "M3 …and nothing says NOTHING WAS SENT"                   "$out7m" "NOTHING WAS SENT"

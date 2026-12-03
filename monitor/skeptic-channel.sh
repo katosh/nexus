@@ -97,7 +97,9 @@
 #
 # Subcommands:
 #   init    <task-id>                         create the channel dir
-#   ask     <task-id> <slug> [--file f|--message t|-]   skeptic → req
+#   ask     <task-id> <slug> [--from <window>] [--file f|--message t|-]   any chain member → req (#2039)
+#   pushback <reviewer> --points "<text>" [--from <me>]   reviewed party rejects its reviewer:
+#                                     files the depth+1 skeptic OF that reviewer; at the cap exit 3 (#2039)
 #   poll    <task-id> [--state open|ack|answered|all]   list requests
 #   await   <task-id> [--timeout S] [--interval S] [--once]   WORKER → block
 #                                             for *.open.md, ack, exit 0;
@@ -919,9 +921,23 @@ cmd_reqfile() {
 
 cmd_ask() {
     local task="${1:-}" slug="${2:-}"
-    [[ -n "$task" && -n "$slug" ]] || die "usage: ask <task-id> <slug> [--file f|--message t|-]"
+    [[ -n "$task" && -n "$slug" ]] || die "usage: ask <task-id> <slug> [--from <window>] [--file f|--message t|-]"
     shift 2
-    local body; body=$(_read_body "$@") || exit 1
+    # why: #2039 — every member of a chain (worker, each skeptic) may ask every
+    # other, so a request names its asker. Default: this pane's tmux window.
+    local from="" _a; local -a _rest=()
+    _argloop_prev_10=-1; while (( $# > 0 )); do (( $# != _argloop_prev_10 )) || _argloop_stuck "$1"; _argloop_prev_10=$#
+        _a="$1"
+        case "$_a" in
+            --from) from="${2:-}"; shift 2 || die "--from needs a window name" ;;
+            --file|--message) (( $# >= 2 )) || die "$_a needs a value"; _rest+=("$_a" "$2"); shift 2 ;;
+            *) _rest+=("$_a"); shift ;;
+        esac
+    done
+    if [[ -z "$from" && -n "${TMUX_PANE:-}" ]] && command -v tmux >/dev/null 2>&1; then
+        from=$(tmux display-message -p -t "$TMUX_PANE" '#W' 2>/dev/null) || from=""
+    fi
+    local body; body=$(_read_body ${_rest[@]+"${_rest[@]}"}) || exit 1
     [[ -n "${body//[[:space:]]/}" ]] || die "ask: request body is empty"
     local safe_slug; safe_slug=$(_safe "$slug")
     _require_valid_task_key "$task"
@@ -937,6 +953,7 @@ cmd_ask() {
         printf -- '---\n'
         printf 'skeptic-request: %s\n' "$num"
         printf 'task-id: %s\n' "$task"
+        from="${from//[$'\t\n']/ }"; printf 'from: %s\n' "${from:-unknown}"
         printf 'slug: %s\n' "$safe_slug"
         printf 'state: open\n'
         printf 'created: %s\n' "$(_now_iso)"
@@ -1004,8 +1021,21 @@ cmd_status() {
     _require_valid_task_key "$task"
     local _st_marker; _st_marker=$(_pending_marker "$task")
     [[ -e "$_st_marker" ]] && marker=1
-    printf 'open=%d ack=%d answered=%d total=%d done=%d done_at=%s done_delivered=%d released=%d marker=%d\n' \
-        "$open" "$ack" "$answered" "$((open+ack+answered))" "$done" "$done_at" "$done_delivered" "$released" "$marker"
+    # why: #2104 — the counters above are the request channel; a verdict filed by
+    # `ng wrap-up --skeptic-role` lives in the action log, so `total=0` read as "no
+    # verdict". Appended only when one exists, so a bare channel line is unchanged.
+    local _vrows _vn=0 _vlast="" _vtail=""
+    _vrows=$(grep -F '"event":"skeptic-verdict"' "$STATE_DIR/action-log.jsonl" 2>/dev/null \
+                 | grep -F "\"target-window\":\"$task\"") || true
+    if [[ -n "$_vrows" ]]; then
+        _vn=$(printf '%s\n' "$_vrows" | wc -l | tr -d ' ')
+        _vlast=$(printf '%s\n' "$_vrows" | tail -1)
+        _vtail=$(printf ' verdicts=%s standing_verdict=%s verdict_at=%s' "$_vn" \
+            "$(printf '%s' "$_vlast" | sed -n 's/.*"verdict":"\([^"]*\)".*/\1/p')" \
+            "$(printf '%s' "$_vlast" | sed -n 's/^{"ts":"\([^"]*\)".*/\1/p')")
+    fi
+    printf 'open=%d ack=%d answered=%d total=%d done=%d done_at=%s done_delivered=%d released=%d marker=%d%s\n' \
+        "$open" "$ack" "$answered" "$((open+ack+answered))" "$done" "$done_at" "$done_delivered" "$released" "$marker" "$_vtail"
 }
 
 cmd_list() {
@@ -2971,6 +3001,78 @@ so it is not left waiting on you.")
     printf 'notified %s: %s re-armed%s (why=%s)\n' "$skeptic" "$target" "${round:+ (round $round)}" "$why"
 }
 
+# pushback <reviewer-window> --points "<what I reject and why>" [--from <me>]
+#
+# your-org/nexus-code#2039 (operator, c7304410190): when the reviewed party
+# pushes back, its REVIEWER is reviewed next. Any reviewed party may say so,
+# a worker or a skeptic under review at any depth, which a role-path
+# `--skeptic-contradicted` cannot express (there it means "my reviewee rejects
+# ME"). This verb records the points in the reviewer's channel and files a
+# deliberate spawn-skeptic request for the depth+1 skeptic of that reviewer.
+# At the depth cap it files nothing: the orchestrator decides (exit 3).
+cmd_pushback() {
+    local reviewer="" points="" from=""
+    _argloop_prev_11=-1; while (( $# > 0 )); do (( $# != _argloop_prev_11 )) || _argloop_stuck "$1"; _argloop_prev_11=$#
+        case "$1" in
+            --points) points="${2:-}"; shift 2 || die "--points needs text" ;;
+            --from)   from="${2:-}";   shift 2 || die "--from needs a window name" ;;
+            --*) die "unknown flag: $(_arg_excerpt "$1")" ;;
+            *)  if [[ -z "$reviewer" ]]; then reviewer="$1"
+                else _die_positional "pushback" "$1"; fi
+                shift ;;
+        esac
+    done
+    [[ -n "$reviewer" ]] || die "usage: pushback <reviewer-window> --points \"<what I reject and why>\" [--from <me>]"
+    [[ ${#points} -ge 20 ]] || die "pushback: --points must say WHAT you reject and why (>=20 chars); it is what the adjudicator is pointed at"
+    _require_valid_task_key "$reviewer"
+    if [[ -z "$from" && -n "${TMUX_PANE:-}" ]] && command -v tmux >/dev/null 2>&1; then
+        from=$(tmux display-message -p -t "$TMUX_PANE" '#W' 2>/dev/null) || from=""
+    fi
+    command -v jq >/dev/null 2>&1 || die "pushback: jq not found — cannot read $reviewer's provenance"
+    local rec="$STATE_DIR/windows/$(_safe "$reviewer").json"
+    [[ -r "$rec" ]] || die "pushback: no provenance record for $reviewer ($rec): name the skeptic that reviewed you"
+    local role depth target orig
+    IFS=$'\t' read -r role depth target orig < <(jq -r \
+        '[(.skeptic_role // false | tostring), (.skeptic_depth // 0 | tostring), (.skeptic_target // ""), (.skeptic_orig // "")] | @tsv' \
+        "$rec" 2>/dev/null) || true
+    [[ "$role" == true ]] || die "pushback: $reviewer is not a skeptic (skeptic_role=${role:-unreadable} in $rec)"
+    [[ "$depth" =~ ^[0-9]+$ ]] && (( depth > 0 )) || depth=1
+    [[ -n "$orig" ]] || orig="$target"
+    [[ -n "$orig" ]] || orig="${from:-unknown}"
+    [[ -n "$from" && -n "$target" && "$from" != "$target" ]] \
+        && warn "pushback: $reviewer reviews $target, not $from — filing anyway; say why in --points"
+    # The dialog record first: the reviewer reads the pushback in its own channel.
+    cmd_ask "$reviewer" pushback --from "${from:-unknown}" \
+        --message "PUSHBACK from ${from:-unknown} (your-org/nexus-code#2039): ${points}" >/dev/null \
+        || warn "pushback: could not write the points into $reviewer's channel"
+    local max; max=$(_cfg_int monitor.skeptic.max_depth MONITOR_SKEPTIC_MAX_DEPTH 3)
+    if (( depth >= max )); then
+        "$_script_dir/ng" log-action monitor --event skeptic-escalate \
+            --extra "window=$reviewer" --extra "orig-window=$orig" --extra "depth=$depth" \
+            --extra "from=${from:-unknown}" >/dev/null 2>&1 || true
+        printf 'MAX SKEPTIC DEPTH: %s is at depth %s (cap %s). No skeptic is requested.\n' "$reviewer" "$depth" "$max"
+        printf 'The ORCHESTRATOR decides: send it the points (SendMessage); it routes the dispute or involves the operator.\n'
+        return 3
+    fi
+    local next=$((depth + 1)) origin id
+    origin=$(wk_encode_word "$reviewer") || die "pushback: cannot encode $reviewer as a request origin"
+    id=$("$_script_dir/request-channel.sh" file --origin "$origin" --kind spawn-skeptic \
+            --slug "skeptic-d${next}" --priority normal --message "$(printf '%s\n' \
+            "spawn-skeptic request (ng skeptic pushback, your-org/nexus-code#2039)" \
+            "window: ${reviewer}" "target-window: ${reviewer}" "orig-window: ${orig}" \
+            "depth: ${next}" "deliberate: true" "deliberate-reasons: adjudicate-skeptic,pushback" \
+            "pushback-from: ${from:-unknown}" "worker-contradicted: ${points//[$'\t\n']/ }" "" \
+            "Orchestrator: ${from:-the reviewed party} rejects ${reviewer}'s points. Decide (spawn | decline | escalate)." \
+            "Spawn: spawn-worker.sh --skeptic-role --skeptic-target ${reviewer} --skeptic-orig ${orig} --skeptic-depth ${next} -r <${reviewer}'s report>" \
+            "It reviews ${reviewer}'s work in light of ${from:-the reviewed party}'s, breaks ties, and judges whether each change ${reviewer} pressed was beneficial.")") \
+        || die "pushback: the spawn-skeptic request could NOT be filed (request-channel.sh failed); the points ARE in $reviewer's channel"
+    "$_script_dir/ng" log-action monitor --event skeptic-pushback \
+        --extra "window=${from:-unknown}" --extra "target-window=$reviewer" \
+        --extra "orig-window=$orig" --extra "depth=$next" --extra "request=$id" >/dev/null 2>&1 || true
+    printf 'filed %s: a depth-%s skeptic of %s (orig %s), for the orchestrator to decide.\n' "$id" "$next" "$reviewer" "$orig"
+    printf 'Stay parked in `ng skeptic await %s` so the adjudicator can question you.\n' "${from:-<your-window>}"
+}
+
 main() {
     local sub="${1:-}"; shift || true
     case "$sub" in
@@ -2993,6 +3095,7 @@ main() {
         defer)        cmd_defer        "$@" ;;
         nudge)        cmd_nudge        "$@" ;;
         notify-delta) cmd_notify_delta "$@" ;;
+        pushback)     cmd_pushback     "$@" ;;
         -h|--help|"")
             awk '/^$/{exit} NR>1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             [[ -z "$sub" ]] && exit 1 || exit 0

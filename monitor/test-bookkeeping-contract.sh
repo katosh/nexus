@@ -920,12 +920,18 @@ _sk_report() {   # $1 = disposition value ("" = state none at all)
 _sk_run() {   # $1 = disposition, rest = extra ng flags; echoes combined output
     local disp="$1"; shift
     _sk_report "$disp"
+    # An explicit target: since your-org/nexus-code#1920 a role-path verdict
+    # naming NO reviewed window is refused before the gates this suite tests.
     run_hermetic NEXUS_STATE_DIR="$SK_WORK/state" -- \
         bash "$REPO_ROOT/monitor/ng" wrap-up 1 "$SK_WORK/nexus/reports/r.md" \
-            --repo override-org/override-repo --skeptic-role "$@" 2>&1
+            --repo override-org/override-repo --skeptic-role \
+            --skeptic-target sk-target "$@" 2>&1
 }
 _SK_ESCALATED='SECOND-PASS SKEPTIC RECOMMENDED'
 _SK_HONOURED='TERMINATES on YOUR stated disposition'
+# your-org/nexus-code#2039 — a skeptic that wants more makes its OWN next pass;
+# the depth+1 request these controls check is filed only on recorded pushback.
+_SK_PUSHBACK='the reviewed party rejects the findings (#2039)'
 
 # The sweep. N spans 0..6 — 6 is the real `nexuscode-676sk` count, and the
 # default threshold is 1, so every N>=1 crossed it and escalated before.
@@ -951,7 +957,7 @@ assert_contains "#678 findings=0 still takes the plain clean-termination path" \
 # CONTROL 1 — a BLANK disposition MUST still escalate. That is genuine
 # absence of signal and is the case that should ask (#678 point 4). A fix
 # that silenced this too would trade false escalations for lost ones.
-_out=$(_sk_run "" --skeptic-verdict check --skeptic-findings 4 --skeptic-depth 1)
+_out=$(_sk_run "" --skeptic-verdict check --skeptic-findings 4 --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#678 CONTROL: a BLANK disposition still escalates" \
     "$_out" "$_SK_ESCALATED"
 assert_contains "#678 …and says the blank is why, so the author learns to write one" \
@@ -960,14 +966,14 @@ assert_contains "#678 …and says the blank is why, so the author learns to writ
 # CONTROL 2 — SEVERITY overrides the stated disposition. A `suspect`
 # verdict is the pass's own bottom line, contradicting no-further-pass at
 # the level of the verdict rather than a tally.
-_out=$(_sk_run no-further-pass --skeptic-verdict suspect --skeptic-findings 2 --skeptic-depth 1)
+_out=$(_sk_run no-further-pass --skeptic-verdict suspect --skeptic-findings 2 --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#678 CONTROL: verdict=suspect overrides a stated no-further-pass" \
     "$_out" "$_SK_ESCALATED"
 assert_contains "#678 …and NAMES the override (auditable, not mysterious)" \
     "$_out" "OVERRIDDEN BY: verdict=suspect"
 assert_contains "#678 …and states the COUNT is not what escalated it" \
     "$_out" "is NOT what escalated this"
-_out=$(_sk_run no-further-pass --skeptic-verdict refuted --skeptic-findings 1 --skeptic-depth 1)
+_out=$(_sk_run no-further-pass --skeptic-verdict refuted --skeptic-findings 1 --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#678 CONTROL: verdict=refuted likewise overrides" \
     "$_out" "$_SK_ESCALATED"
 
@@ -984,7 +990,7 @@ assert_contains "#678 …and names the contradiction as the reason" \
 # findings=0. If the count governs downward but not upward, "the count is
 # not the signal" is only asserted where it reduces work — and the
 # direction that fails silent (a dropped request) is the unrecoverable one.
-_out=$(_sk_run second-pass --skeptic-verdict credible --skeptic-findings 0 --skeptic-depth 1)
+_out=$(_sk_run second-pass --skeptic-verdict credible --skeptic-findings 0 --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#678 CONTROL: a stated second-pass escalates even at findings=0" \
     "$_out" "$_SK_ESCALATED"
 assert_contains "#678 …and attributes the escalation to the AUTHOR, not the count" \
@@ -993,7 +999,7 @@ assert_contains "#678 …and attributes the escalation to the AUTHOR, not the co
 # CONTROL 5 — the depth cap still wins. An honoured disposition must not
 # resurrect a chain past max_depth, and the cap's escalate-to-operator arm
 # must remain reachable.
-_out=$(_sk_run "" --skeptic-verdict suspect --skeptic-findings 3 --skeptic-depth 9)
+_out=$(_sk_run "" --skeptic-verdict suspect --skeptic-findings 3 --skeptic-depth 9 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#678 CONTROL: the max-depth cap still terminates the chain" \
     "$_out" "MAX SKEPTIC DEPTH REACHED"
 
@@ -1043,9 +1049,12 @@ _sk881_report() {   # $1 = disposition value ("" = state none at all)
 _sk881_run() {   # $1 = tag, $2 = disposition, rest = extra ng flags
     local tag="$1" disp="$2"; shift 2
     _sk881_report "$disp"
+    # An explicit target: since your-org/nexus-code#1920 a role-path verdict
+    # naming NO reviewed window is refused before the gates this suite tests.
     run_hermetic NEXUS_STATE_DIR="$SK881/state-$tag" -- \
         bash "$REPO_ROOT/monitor/ng" wrap-up 1 "$SK881/nexus/reports/r.md" \
-            --repo override-org/override-repo --skeptic-role "$@" 2>&1
+            --repo override-org/override-repo --skeptic-role \
+            --skeptic-target sk-target "$@" 2>&1
 }
 # The `skeptic-verdict` record that run wrote, ts stripped. Prints the
 # literal `<NO-RECORD>` rather than empty on failure: an empty string
@@ -1184,7 +1193,7 @@ assert_not_contains "#881 …and does NOT claim it found nothing" \
 
 # CONTROL 3 — the MIRROR. A stated `second-pass` still escalates as the
 # AUTHOR's, and must not be re-attributed to the absence.
-_out_2p=$(_sk881_run twopass second-pass --skeptic-verdict credible --skeptic-depth 1)
+_out_2p=$(_sk881_run twopass second-pass --skeptic-verdict credible --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#881 CONTROL: an unstated count + stated second-pass escalates" \
     "$_out_2p" "$_SK_ESCALATED"
 assert_contains "#881 …attributed to the AUTHOR" "$_out_2p" "this escalation is YOURS"
@@ -1192,7 +1201,7 @@ assert_not_contains "#881 …and not to a count that derives nothing" \
     "$_out_2p" "would have derived a clean termination"
 
 # CONTROL 4 — severity still wins over everything, with no count present.
-_out_susp=$(_sk881_run susp no-further-pass --skeptic-verdict suspect --skeptic-depth 1)
+_out_susp=$(_sk881_run susp no-further-pass --skeptic-verdict suspect --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#881 CONTROL: verdict=suspect still overrides with no count stated" \
     "$_out_susp" "$_SK_ESCALATED"
 assert_contains "#881 …and the override reason stays the verdict" \
@@ -1422,9 +1431,9 @@ assert_eq "#681 F1 NEGATIVE CONTROL: a report stating no disposition is ABSENT, 
 # happened.
 echo "=== #681 F4: the filed reason names the actual cause, not a assumed one ==="
 
-_out=$(_sk_run second-pass --skeptic-verdict credible --skeptic-findings 0 --skeptic-depth 1)
+_out=$(_sk_run second-pass --skeptic-verdict credible --skeptic-findings 0 --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#681 F4 the mirror still escalates (unchanged)" "$_out" "$_SK_ESCALATED"
-_out=$(_sk_run no-further-pass --skeptic-verdict suspect --skeptic-findings 2 --skeptic-depth 1)
+_out=$(_sk_run no-further-pass --skeptic-verdict suspect --skeptic-findings 2 --skeptic-depth 1 --skeptic-contradicted "$_SK_PUSHBACK")
 assert_contains "#681 F4 a severity override still escalates (unchanged)" "$_out" "$_SK_ESCALATED"
 # These are SOURCE assertions, and that is weaker than behaviour — said plainly
 # rather than dressed up. The reason string only reaches a filed request when a

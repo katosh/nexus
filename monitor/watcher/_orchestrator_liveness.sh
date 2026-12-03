@@ -155,27 +155,6 @@ if ! declare -F cc_transcript_roots >/dev/null 2>&1; then
     }
 fi
 
-# _orchestrator_heartbeat_age <heartbeat_file>
-#
-# Seconds since the heartbeat file was last touched. Missing file
-# yields a sentinel large number (1e9) so callers treat "no hook
-# ever fired" as "very stale." Always prints a non-negative integer
-# and returns 0.
-_orchestrator_heartbeat_age() {
-    local heartbeat_file="${1:?heartbeat file required}"
-    if [[ ! -f "$heartbeat_file" ]]; then
-        printf '%d' 1000000000
-        return 0
-    fi
-    local mtime now age
-    mtime=$(date +%s -r "$heartbeat_file" 2>/dev/null || echo 0)
-    [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
-    now=$(date +%s)
-    age=$(( now - mtime ))
-    (( age < 0 )) && age=0
-    printf '%d' "$age"
-}
-
 # _orchestrator_pasted_without_response \
 #     <heartbeat_file> <paste_received_file> <last_paste_file> \
 #     <pin_file> <nexus_root> [home_dir] [last_paste_ts_override]

@@ -116,7 +116,7 @@ fi
 # The control's own validity: the SAME changed files on a listed base, with
 # the run observed, must audit clean. Without this, case 1 could be passing
 # because the audit fails on everything.
-echo "--- 1b. positive control: same files, base dev, run observed ---"
+echo "--- 1b. positive control: same files, base main, run observed ---"
 # Observed format is `path<TAB>status<TAB>conclusion<TAB>run_attempt<TAB>run_id`
 # (monitor/ci-observed-runs.jq), optionally enriched with a sixth `priors`
 # column. The 3-field rows here are the pre-#748 prefix, kept deliberately:
@@ -149,9 +149,9 @@ echo "--- 1b. positive control: same files, base dev, run observed ---"
   printf '.github/workflows/conflict-markers.yml\tcompleted\tsuccess\n'
   printf '.github/workflows/leak-screen.yml\tcompleted\tsuccess\n'
 } > "$TMP/observed-tests.txt"
-run_audit "$REAL_WF" "dev" "$TMP/changed-593.txt" "$TMP/observed-tests.txt"
+run_audit "$REAL_WF" "main" "$TMP/changed-593.txt" "$TMP/observed-tests.txt"
 if (( RC == 0 )) && grep -q 'OK: every workflow that should have gated' <<<"$OUT"; then
-    ok "same files on base dev with tests.yml observed → clean (rc 0)"
+    ok "same files on base main with tests.yml observed → clean (rc 0)"
 else
     bad "positive control" "expected rc 0 + 'OK: every workflow…', got rc=$RC:
 $OUT"
@@ -262,12 +262,12 @@ fi
 #    negative control: the same fixture without the filter passes case 2/3
 #    above, so a firing here is attributable to the injected key alone.
 # ===========================================================================
-echo "--- 5. a ci-signal.yml that acquires a branches:/paths: filter is SELF-BROKEN ---"
+echo "--- 5. a ci-signal.yml whose branches: excludes main, or that has paths:, is SELF-BROKEN ---"
 for key in branches paths; do
     SFIX="$TMP/wf-self-$key"; mkdir -p "$SFIX"
     cp "$FIX/tests.yml" "$SFIX/tests.yml"
     if [[ "$key" == branches ]]; then
-        filter="    branches: [main, dev]"
+        filter="    branches: [dev]"   # excludes main, where CI runs (2026-11-19)
     else
         filter="    paths: ['monitor/**']"
     fi
@@ -298,7 +298,7 @@ if grep -q 'SELF-BROKEN' <<<"$OUT"; then
     bad "real ci-signal" "the checked-in ci-signal.yml has acquired a filter:
 $OUT"
 else
-    ok "the checked-in ci-signal.yml declares neither branches: nor paths:"
+    ok "the checked-in ci-signal.yml admits main and declares no paths:"
 fi
 
 # ===========================================================================
@@ -1873,7 +1873,7 @@ fi
 echo "--- 17j. A SKIPPED CELL STAYS RED even if the evidence says it executed nothing ---"
 # THE DISCRIMINATOR IS `failure` WITH ZERO STEPS, NOT ZERO STEPS ALONE
 # (your-org/nexus-code#846, and the report that filed it:
-# reports/civerdict2_2026-08-08_152622_837-844-banked-local-evidence.md).
+# reports/example-worker_2026-01-01_000000_837-844-banked-local-evidence.md).
 # A legitimately SKIPPED matrix cell also reports zero steps. Keying the
 # downgrade on the steps count by itself would reclassify skipped runs — which
 # #628 already rules RED as an absence of verdict — and that would re-open a

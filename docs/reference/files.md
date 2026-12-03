@@ -338,9 +338,7 @@ printed URL is SHA-pinned to the post-push commit.
 The `assets/` tree on the remote follows this convention:
 
 - `assets/<issue-number>/<basename>` — when `--issue N` is passed.
-- `assets/reports/<basename>` — for sources whose path contains
-  `reports/`.
-- `assets/general/<basename>` — everything else without `--issue`.
+- Nothing else: there is no `assets/reports/` or `assets/general/` fallback any more (exit 8). **What may be committed:** only artefacts of ONE GitHub issue, under `assets/<issue-N>/` (figures, reports, rendered exports). No project code, run records, datasets, project docs or secrets: those belong in the project's own repo. `ng upload` without `--issue N` is REFUSED (exit 8). There is no size ceiling except GitHub's hard per-file limit (100 MiB = 104,857,600 bytes, measured at a symlink's target): a larger file is REFUSED (exit 9) before anything is staged; publish it as a release asset instead (`gh release create <tag> <file> --repo <asset repo> --latest=false`; ask the orchestrator first). See <your-org>/<your-nexus>#551.
 
 URLs use `blob/<sha>/` for `.md` / `.ipynb` (renders as a page);
 everything else gets `raw/<sha>/` (302 to a same-domain signed CDN

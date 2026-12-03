@@ -33,11 +33,13 @@
 #      never deadlocks on a stale pin). Then PIN the window to the
 #      canonical index (`monitor.target_window_index`, default 2):
 #      already-correct → no-op; slot free → `tmux move-window`; slot
-#      held by a DIFFERENT window → leave the orchestrator where it is
-#      and log loudly (never clobber). Idempotent: an already-alive
+#      held by a DIFFERENT window → `tmux swap-window` (nothing is killed;
+#      #2055). Idempotent: an already-alive
 #      orchestrator window is NEVER killed/respawned (only re-pinned) —
 #      spawn-fresh-orchestrator kills-then-spawns, so the window-exists
-#      guard is what protects a live orchestrator. The watcher's
+#      guard is what protects a live orchestrator; it is called with
+#      `--if-absent`, which re-verifies under the spawn lock shared with
+#      the watcher's own respawn (your-org/nexus-code#1937). The watcher's
 #      absent-target machinery remains the backstop if this direct
 #      spawn fails. Skipped under `--services-only` (the per-turn
 #      `bootstrap.sh` refresh — the orchestrator IS the caller there;
@@ -538,6 +540,16 @@ _recover_parse_registry() {
     # a present 6th field can't bleed into `logfile` (read assigns the
     # trailing remainder — delimiters and all — to the last variable). This
     # keeps every registry parser lock-step.
+    #
+    # RECOVERY DELIBERATELY IGNORES `emit-only` (your-org/nexus-code#1938).
+    # The column already SELECTS in the watcher, where it means "do not
+    # auto-restart after a FAILURE", and rows depend on that meaning while
+    # still needing recovery to start them: the tmpfs-guard reporter and
+    # nexus-remote-ssh are emit-only and must come back after a sandbox
+    # restart. Reading it here as "do not start" would leave them down after
+    # every restart. Keeping a service from being started is a separate,
+    # explicit state: `svc.sh hold <name>` (see _recover_hold_file below),
+    # which this loop, the watcher and every automated svc.sh caller honour.
     local line name workdir launch health logfile policy
     while IFS= read -r line || [[ -n "$line" ]]; do
         # Strip a leading comment / blank.
@@ -560,6 +572,34 @@ _recover_parse_registry() {
     # zero because nothing looks wrong. The redirection's own rc is the only
     # thing that sees it.
     done < "$file" || return 79
+}
+
+# Registry ROW LINT (your-org/nexus-code#1938): every path a row hands the
+# launcher is ABSOLUTE. A relative workdir or logfile resolves against
+# whoever runs recovery (the parent opens the log, `>>"$lf"`, before the
+# supervisor's `cd`), so one row can mean two places; and a relative launch
+# path leans on the cwd at exec. Absolute paths are what make a row mean the
+# same thing on a replaced mount. `$NEXUS_ROOT` and `~` are expanded first,
+# exactly as the parsers do, so `$NEXUS_ROOT/work/x` is absolute. The
+# healthcheck column is not linted: it runs after a fresh `cd <workdir>` by
+# path on every probe. A launch whose first token has no `/` is a PATH
+# lookup, not a relative path, and is accepted.
+# Prints one finding per line; rc 0 = clean, 1 = findings.
+_recover_row_lint() {   # <name> <workdir> <launch> [logfile]
+    local name="$1" workdir="$2" launch="$3" logfile="${4:-}" tok rc=0
+    workdir="${workdir/#\~/$HOME}"; workdir="${workdir//\$NEXUS_ROOT/$NEXUS_ROOT}"
+    logfile="${logfile/#\~/$HOME}"; logfile="${logfile//\$NEXUS_ROOT/$NEXUS_ROOT}"
+    # The launch shell expands `$NEXUS_ROOT` and `~` at exec (recovery runs
+    # it with NEXUS_ROOT exported), so they count as absolute here too.
+    tok="${launch%%[[:space:]]*}"
+    tok="${tok/#\~/$HOME}"; tok="${tok//\$NEXUS_ROOT/$NEXUS_ROOT}"; tok="${tok//\$\{NEXUS_ROOT\}/$NEXUS_ROOT}"
+    [[ "$workdir" == /* ]] \
+        || { printf "%s: workdir '%s' is relative — write it absolute (or \$NEXUS_ROOT/...)\n" "$name" "$workdir"; rc=1; }
+    [[ -z "$logfile" || "$logfile" == /* ]] \
+        || { printf "%s: logfile '%s' is relative — write it absolute (or \$NEXUS_ROOT/...)\n" "$name" "$logfile"; rc=1; }
+    [[ "$tok" != */* || "$tok" == /* ]] \
+        || { printf "%s: launch '%s' is a relative path — write it absolute (%s/%s)\n" "$name" "$tok" "$workdir" "${tok#./}"; rc=1; }
+    return "$rc"
 }
 
 # --- per-service primitives ----------------------------------------------
@@ -638,6 +678,44 @@ _recover_pidfile() { printf '%s/services/%s.pid' "$STATE_DIR" "$1"; }
 # `_sh_service_healthy`; keep them in step.
 _recover_stop_sentinel() { printf '%s/services/%s.stop-requested' "$STATE_DIR" "$1"; }
 _recover_stop_requested() { [[ -e "$(_recover_stop_sentinel "$1")" ]]; }
+
+# Operator HOLD (your-org/nexus-code#1938). `svc.sh hold <name> --reason …`
+# writes this file (`at=`/`iso=`/`by=`/`reason=` lines) and only
+# `svc.sh release <name>` removes it. Unlike a stop request it stops nothing:
+# a running service keeps running. While it stands, NOTHING AUTOMATIC starts
+# or restarts the service — this recovery sweep, the watcher's service-health
+# restart, version-restart, any SVC_RESTART_ACTOR caller — and a down one
+# stays down. It exists for a data-safety window: on 2026-10-23 at 18:40 a
+# full-stack restart started a service that had been set `emit-only` to keep
+# it from restarting inside such a window, because `emit-only` never meant
+# "do not start" (see the parser comment above). A file, not a registry
+# token: the registry's columns SELECT elsewhere, and a hold is state about
+# now, not configuration. A SECOND, IDENTICAL path lives at
+# monitor/watcher/_service_health.sh (`_sh_hold_file`); keep them in step.
+_recover_hold_file() { printf '%s/services/%s.hold' "$STATE_DIR" "$1"; }
+
+# _recover_hold_refusal <name> — the hold gate for a script that starts a
+# service through `recover_service` directly rather than through `svc.sh
+# start` (jupyter-up.sh, remote-up.sh: your-org/nexus-code#1947 item 4; they
+# started a held service). 0, silent, when not held; 77 (svc.sh's hold code)
+# with one line naming both ways out when it is.
+_recover_hold_refusal() {
+    local d
+    d=$(_recover_hold_desc "$1") || return 0
+    log "service '$1': HELD ($d) — not starting it. End the hold: monitor/svc.sh release $1; or start it once, keeping the hold: monitor/svc.sh --force start $1"
+    return 77
+}
+
+# Prints "since <iso> by <who>: <reason>" and returns 0 iff a hold stands.
+_recover_hold_desc() {
+    local f; f=$(_recover_hold_file "$1")
+    [[ -e "$f" ]] || return 1
+    local iso by reason
+    iso=$(sed -n 's/^iso=//p;T;q' "$f" 2>/dev/null)
+    by=$(sed -n 's/^by=//p;T;q' "$f" 2>/dev/null)
+    reason=$(sed -n 's/^reason=//p;T;q' "$f" 2>/dev/null)
+    printf 'since %s by %s: %s' "${iso:-?}" "${by:-?}" "${reason:-no reason recorded}"
+}
 
 # Resolve a service's headless-supervisor record into one of three words:
 #
@@ -821,15 +899,132 @@ _recover_wait_pidfile() {
 # ran recovery. Idempotent (it re-fronts, and scopes only once), pure env, and
 # best-effort: a missing file degrades to the old inherited env, never to a
 # failed launch.
+# THE TIME ZONE IS SET HERE, NOT INHERITED (#1885 item 10). A service
+# relaunched by recovery used to get TZ only if its CALLER had it. Agent shells
+# do (shellenv/tmpdir.sh); the watcher and a boot-time recovery do not.
+# Measured after the 2026-10-18 host reboot: the watcher and the service its
+# recovery relaunched both had no TZ in /proc/<pid>/environ, and two analysis
+# services logged in UTC until an agent relaunched them by hand from a shell
+# that had TZ. So the prelude sources
+# the same TZ block in TZ-only mode: TZ is set only when UNSET, so a caller's
+# explicit value (including an empty TZ, meaning UTC) still wins, and the
+# service's TMPDIR is left exactly as it was.
 _recover_service_env_prelude() {
-    local le="$_script_dir/locals-env.sh"
-    [[ -r "$le" ]] || return 0
-    printf '. %q >/dev/null 2>&1 || true; ' "$le"
+    local le="$_script_dir/locals-env.sh" tz="$_script_dir/shellenv/tmpdir.sh"
+    [[ -r "$le" ]] && printf '. %q >/dev/null 2>&1 || true; ' "$le"
+    [[ -r "$tz" ]] && printf 'NEXUS_SHELLENV_TZ_ONLY=1; . %q >/dev/null 2>&1 || true; unset NEXUS_SHELLENV_TZ_ONLY; ' "$tz"
+    return 0
+}
+
+# NEVER LAUNCH INTO A READ-ONLY FALL-THROUGH (your-org/nexus-code#1938).
+#
+# While the project bind is being replaced after a filer blip, a path under
+# NEXUS_ROOT resolves to the READ-ONLY parent mount. A supervisor whose
+# `cd <workdir>` lands there keeps that cwd for life: getcwd works, the path
+# looks right, and every RELATIVE write fails with EROFS (the `cwd read-only`
+# class of _cwd_heal.sh, measured 2026-10-21 at 181 and ~240 consecutive
+# failures on two services). A launch that waits for the tree to accept a
+# fresh write again lands on the NEW rw bind instead, so a repair that overlaps
+# a restart does not leave a damaged service behind.
+#
+# Bounded, and spent ONCE per recovery run: recovery launches services
+# serially, so a per-service wait would stack into minutes during a real
+# outage. Each launch runs inside a `$(recover_service …)` subshell, so the
+# "already waited" flag is a marker file keyed on the top-level `$$` (the same
+# in every subshell), and it lives OFF the project tree, which is the one
+# place that cannot be written right now. Past the
+# bound the launch goes ahead (a down service is worse than one whose relative
+# writes fail until the watcher restarts it as `cwd read-only`) and says so.
+# Only a workdir on the project tree is gated; a workdir elsewhere is not on
+# the mount being replaced. Uses the fresh create+unlink probe
+# (monitor/_fs_probe.sh), never a stat or a held fd, both of which keep
+# answering on a detached mount.
+#   NEXUS_RECOVER_LAUNCH_RO_WAIT  seconds to wait for the tree (default 30;
+#                                 0 disables the wait, the probe still logs)
+: "${NEXUS_RECOVER_LAUNCH_RO_WAIT:=30}"
+[[ "$NEXUS_RECOVER_LAUNCH_RO_WAIT" =~ ^[0-9]+$ ]] || NEXUS_RECOVER_LAUNCH_RO_WAIT=30
+_recover_ro_wait_marker() { printf '%s/.nexus-recover-ro-wait.%s' "${TMPDIR:-/tmp}" "$$"; }
+_recover_wait_tree_writable() {
+    local name="$1" workdir="$2" waited=0 max="$NEXUS_RECOVER_LAUNCH_RO_WAIT"
+    [[ "$workdir" == "$NEXUS_ROOT" || "$workdir" == "$NEXUS_ROOT"/* ]] || return 0
+    declare -F nexus_path_writable >/dev/null 2>&1 || return 0
+    nexus_path_writable "$STATE_DIR" && return 0
+    if (( ${_RECOVER_RO_WAIT_ONCE:-0} )) && [[ -e "$(_recover_ro_wait_marker)" ]]; then
+        log "service '$name': the project tree is still READ-ONLY — launching without waiting again (the ${max}s wait was already spent in this run)"
+        return 1
+    fi
+    log "service '$name': the project tree is READ-ONLY right now (a mount repair in progress?) — waiting up to ${max}s so the supervisor does not start on the read-only parent mount"
+    while (( waited < max )); do
+        sleep 1
+        waited=$(( waited + 1 ))
+        if nexus_path_writable "$STATE_DIR"; then
+            log "service '$name': the project tree accepts writes again after ${waited}s — launching"
+            return 0
+        fi
+    done
+    # Only a recovery RUN (many launches) spends the wait once; a single
+    # launch (`svc.sh start`, jupyter-up, remote-up) has nothing to share it
+    # with, so it writes no marker (#1947 item 5: it leaked from those paths).
+    (( ${_RECOVER_RO_WAIT_ONCE:-0} )) && { : > "$(_recover_ro_wait_marker)"; } 2>/dev/null
+    log "service '$name': the project tree is still READ-ONLY after ${max}s — launching anyway; its relative writes may fail (EROFS) until the watcher restarts it as 'cwd read-only'"
+    return 1
+}
+
+# The root JupyterLab's workdir is a scratch directory of symlinks that a
+# purge may have deleted; it is re-creatable, so re-create it rather than skip
+# or fail the launch (your-org/your-nexus#560). No-op for any other workdir.
+_recover_heal_workdir() {
+    local name="$1" workdir="$2"
+    [[ -d "$workdir" ]] && return 0
+    "$_script_dir/jupyter-root-dir.sh" is-managed "$workdir" 2>/dev/null || return 0
+    "$_script_dir/jupyter-root-dir.sh" ensure >/dev/null 2>&1 \
+        && log "service '$name': re-created its scratch workdir $workdir"
+    return 0
+}
+
+# UPGRADE PATH for the root JupyterLab (your-org/your-nexus#560). A clone
+# that pulls this change may already run `jupyterlab` the old way, rooted at
+# $NEXUS_ROOT/work. Nothing happens at the pull: a running server keeps
+# running, and a launch that finds it SERVING (the version-aware restart's
+# hand-off, an adopted orphan) leaves the layout alone so the server is adopted,
+# never killed. The move happens at the next launch that has NO live server
+# (svc.sh restart, the watcher's revival, boot recovery): the idempotent
+# `jupyter-up.sh --root --no-start` rewrites the row to the scratch root, or
+# back to the work root when the scratch root cannot be prepared (then with one
+# warning; the service is never failed over it). State stays in work/.jupyter,
+# so the port, token, URL path and kernelspecs carry over. Prints the workdir to
+# launch in; on any doubt, the one it was given. Any other service, or a
+# jupyterlab row rooted somewhere this code does not manage: unchanged.
+_recover_jupyter_root_layout() {
+    local name="$1" workdir="$2" root work want new w n rest
+    if [[ "$name" != jupyterlab ]]; then printf '%s' "$workdir"; return 0; fi
+    root=$(cd "$NEXUS_ROOT" 2>/dev/null && pwd) || { printf '%s' "$workdir"; return 0; }
+    work="$root/work"
+    if [[ "$workdir" != "$work" ]] && ! "$_script_dir/jupyter-root-dir.sh" is-managed "$workdir" 2>/dev/null; then
+        printf '%s' "$workdir"; return 0
+    fi
+    if "$_script_dir/jupyter-health.sh" "$work" >/dev/null 2>&1; then
+        printf '%s' "$workdir"; return 0       # serving: adopt in place, move later
+    fi
+    want="$work"
+    if new=$("$_script_dir/jupyter-root-dir.sh" ensure 2>/dev/null) && [[ -n "$new" ]]; then want="$new"; fi
+    if [[ "$want" == "$workdir" ]]; then printf '%s' "$workdir"; return 0; fi
+    log "service '$name': moving the root JupyterLab from $workdir to $want (your-org/your-nexus#560)"
+    "$_script_dir/jupyter-up.sh" --root --no-start >&2 2>&1 \
+        || log "service '$name': jupyter-up.sh --root --no-start failed; launching in $workdir unchanged"
+    new=''
+    while IFS=$'\t' read -r n w rest; do
+        [[ "$n" == "$name" ]] && { new="$w"; break; }
+    done < <(_recover_parse_registry "$SERVICES_REGISTRY")
+    if [[ -n "$new" && -d "$new" ]]; then printf '%s' "$new"; else printf '%s' "$workdir"; fi
 }
 
 _recover_launch_service() {
     local name="$1" workdir="$2" launch="$3" logfile="$4"
+    workdir=$(_recover_jupyter_root_layout "$name" "$workdir")
+    _recover_heal_workdir "$name" "$workdir"
     command -v setsid >/dev/null 2>&1 || { log "setsid unavailable; cannot launch $name headless"; return 1; }
+    _recover_wait_tree_writable "$name" "$workdir" || true
     local svcdir="$STATE_DIR/services"
     mkdir -p "$svcdir" 2>/dev/null || true
     local pf lf inner
@@ -949,6 +1144,10 @@ recover_service() {
         log "service '$name': unhealthy but window present — leaving to its supervisor"
         echo window-present; return 0
     fi
+    if (( DRY_RUN != 1 )); then
+        _recover_heal_workdir "$name" "$workdir"
+        workdir=$(_recover_jupyter_root_layout "$name" "$workdir")
+    fi
     if [[ ! -d "$workdir" ]]; then
         log "service '$name': workdir missing ($workdir) — skipping"
         echo workdir-missing; return 0
@@ -1010,8 +1209,9 @@ recover_watcher() {
 # destructive:
 #   - already at the index               → no-op
 #   - index free                          → `tmux move-window`
-#   - index held by a DIFFERENT window    → leave the orchestrator put,
-#                                           log loudly (NEVER clobber)
+#   - index held by a DIFFERENT window    → `tmux swap-window`: the occupant
+#                                           takes the orchestrator's old slot,
+#                                           nothing is killed (#2055)
 # `move-window -d` so we don't yank the active-window selection. tmux
 # absent or window gone → silent no-op.
 _recover_pin_orchestrator_window() {
@@ -1049,7 +1249,11 @@ _recover_pin_orchestrator_window() {
     occupant=$(tmux list-windows -t "$sess" -F '#{window_index}|#{window_name}' 2>/dev/null \
                | awk -F'|' -v i="$ORCH_WINDOW_INDEX" '$1 == i { print $2; exit }')
     if [[ -n "$occupant" && "$occupant" != "$target" ]]; then
-        log "orchestrator: canonical index $ORCH_WINDOW_INDEX held by '$occupant' — NOT moving (orchestrator stays at $cur); free the slot to re-pin"
+        if tmux swap-window -d -s "$sess:$cur" -t "$sess:$ORCH_WINDOW_INDEX" 2>/dev/null; then
+            log "orchestrator: pinned to canonical window index $ORCH_WINDOW_INDEX by swapping with '$occupant' (it moves to $cur)"
+        else
+            log "orchestrator: canonical index $ORCH_WINDOW_INDEX held by '$occupant' — swap failed, orchestrator left at $cur"
+        fi
         return 0
     fi
     if tmux move-window -d -s "$sess:$cur" -t "$sess:$ORCH_WINDOW_INDEX" 2>/dev/null; then
@@ -1080,11 +1284,24 @@ recover_orchestrator() {
         return 0
     fi
     log "orchestrator: window '$target' absent — spawning FIRST (before workers) via $SPAWN_ORCH_BIN"
-    if "$SPAWN_ORCH_BIN" --target "$target" --reason "full-stack recovery (orchestrator-first, your-org/your-nexus#202)" >&2; then
-        log "orchestrator: spawned"
-    else
-        log "orchestrator: spawn-fresh-orchestrator exited nonzero (rc=$?) — the watcher's absent-target machinery remains the backstop"
-    fi
+    # --if-absent (your-org/nexus-code#1937 F4): the watcher relaunched just
+    # above runs a startup target guard that may be spawning this same window
+    # right now. The window-exists check above is unlocked and seconds old by
+    # the time spawn-fresh reaches `new-window`, so it cannot be the exclusion.
+    # With --if-absent spawn-fresh re-verifies under the orchestrator spawn
+    # lock every spawner shares, and exits 5 (nothing killed, nothing spawned)
+    # when the guard's spawn got there first, instead of killing that booting
+    # window and replacing it. STATE_DIR is passed so spawn-fresh's lock,
+    # spawn record and brief live in THIS state dir, the one the watcher and
+    # the dropped-worker manifest use.
+    local rc=0
+    STATE_DIR="$STATE_DIR" "$SPAWN_ORCH_BIN" --target "$target" --if-absent \
+        --reason "full-stack recovery (orchestrator-first, your-org/your-nexus#202)" >&2 || rc=$?
+    case "$rc" in
+        0) log "orchestrator: spawned" ;;
+        5) log "orchestrator: another spawner brought '$target' up first (spawn-fresh --if-absent rc=5); not replacing it" ;;
+        *) log "orchestrator: spawn-fresh-orchestrator exited nonzero (rc=$rc) — the watcher's absent-target machinery remains the backstop" ;;
+    esac
     _recover_pin_orchestrator_window "$target"
     return 0
 }
@@ -2244,6 +2461,10 @@ _recover_main() {
     # boot-recover, watcher-supervise-tick, remote-up). Refuse unless
     # NEXUS_PUBLIC_ENABLED=1. See monitor/_public-guard.sh.
     nexus_public_guard
+    # A recovery RUN spends the read-only launch wait once across all its
+    # launches (see _recover_wait_tree_writable); inherited by the
+    # `$(recover_service …)` subshells.
+    _RECOVER_RO_WAIT_ONCE=1
     while (( $# > 0 )); do
         case "$1" in
             # Per-turn refresh from bootstrap.sh: the watcher is already
@@ -2379,6 +2600,14 @@ _recover_main() {
                     n_skipped=$(( n_skipped + 1 ))
                     continue
                 fi
+                # An operator hold (your-org/nexus-code#1938): never started
+                # from here, whatever its state. A running one is left running.
+                local _hdesc
+                if _hdesc=$(_recover_hold_desc "$name"); then
+                    log "service '$name': HELD ($_hdesc) — NOT starting it; 'svc.sh release $name' ends the hold"
+                    n_skipped=$(( n_skipped + 1 ))
+                    continue
+                fi
                 outcome=$(recover_service "$name" "$workdir" "$launch" "$health" "$logfile")
                 case "$outcome" in
                     healthy)    n_healthy=$(( n_healthy + 1 )) ;;
@@ -2400,6 +2629,7 @@ _recover_main() {
     else
         recover_workers
     fi
+    rm -f "$(_recover_ro_wait_marker)" 2>/dev/null || true
     return 0
 }
 

@@ -101,9 +101,9 @@ build_remotes() {
     local seed="$WORK/assetseed"
     "$REAL_GIT" init --quiet "$seed"
     "$REAL_GIT" -C "$seed" checkout --quiet -b main 2>/dev/null || true
-    mkdir -p "$seed/assets/general"
+    mkdir -p "$seed/assets/9"
     printf 'asset repo readme\n'  > "$seed/README.md"
-    printf 'pre-existing\n'       > "$seed/assets/general/old.txt"
+    printf 'pre-existing\n'       > "$seed/assets/9/old.txt"
     "$REAL_GIT" -C "$seed" add -A
     "$REAL_GIT" -C "$seed" -c user.name=t -c user.email=t@t commit --quiet -m "asset seed"
     "$REAL_GIT" -C "$seed" push --quiet "$ASSET_BARE" main
@@ -320,7 +320,7 @@ new_case H
 plant_halfclone_stub "$PRIMARY"
 printf 'PAYLOAD FROM THE REFUSED UPLOAD\n' > "$WORK/refused.md"
 NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$WORK/refused.md" \
-    --repo-path assets/general/old.txt          # aimed at a path the asset repo already holds
+    --repo-path assets/9/old.txt          # aimed at a path the asset repo already holds
 assert_ne "the upload is refused" "$rc" "0"
 assert_eq "nothing of ours is left staged" \
     "$(ls "$PRIMARY"/assets.staging/*.req "$PRIMARY"/assets.staging/*.blob 2>/dev/null | wc -l)" "0"
@@ -329,10 +329,10 @@ assert_eq "nothing of ours is left staged" \
 rm -rf "$PRIMARY/assets"
 printf 'a totally unrelated figure\n' > "$WORK/unrelated.png"
 NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$WORK/unrelated.png" \
-    --repo-path assets/general/fig.png
+    --repo-path assets/9/fig.png
 assert_eq "the unrelated upload succeeds" "$rc" "0"
 assert_eq "the refused payload did NOT reach the live path" \
-    "$("$REAL_GIT" --git-dir="$ASSET_BARE" show main:assets/general/old.txt 2>&1)" "pre-existing"
+    "$("$REAL_GIT" --git-dir="$ASSET_BARE" show main:assets/9/old.txt 2>&1)" "pre-existing"
 assert_eq "the unrelated upload committed ONLY its own file" \
     "$("$REAL_GIT" --git-dir="$ASSET_BARE" log --oneline main 2>&1 | grep -c 'refused\.md')" "0"
 
@@ -356,7 +356,7 @@ echo '=== I: --repo naming the nexus code repo is REFUSED (the flag-collision ar
 new_case I
 _pin_origin "$PRIMARY"
 before=$(snapshot "$PRIMARY")
-NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --repo "$_NEXUS_REPO"
+NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --repo "$_NEXUS_REPO" --issue 1173
 assert_eq       "refuses with the destination code (7)"   "$rc" "7"
 assert_eq       "emits NO url"                            "$stdout" ""
 assert_eq       "no asset tree was even created"          "$([[ -e $PRIMARY/assets ]] && echo yes || echo no)" "no"
@@ -367,7 +367,7 @@ assert_contains "the refusal names the two meanings of --repo" "$stderr" "means 
 # this checkout's origin, so rule 2 cannot see it, and the asset would be
 # pushed into somebody else's repository. Without this, dropping rule 1 costs
 # exactly one message assertion and looks nearly harmless.
-NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --repo other-org/someone-elses-repo
+NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --repo other-org/someone-elses-repo --issue 1173
 assert_eq "--repo naming a THIRD repo is refused too (rule 2 cannot see it)" "$rc" "7"
 assert_eq "…and nothing was pushed anywhere"                                 "$stdout" ""
 
@@ -376,12 +376,12 @@ echo '=== J: the same destination via --asset-repo and via the env is REFUSED to
 # whatever supplied it — otherwise the fix is a spelling rule, not a guard.
 new_case J
 _pin_origin "$PRIMARY"
-NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --asset-repo "$_NEXUS_REPO"
+NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --asset-repo "$_NEXUS_REPO" --issue 1173
 assert_eq       "--asset-repo <own origin> refuses (7)"  "$rc" "7"
 assert_contains "…naming the checkout's own origin"      "$stderr" "OWN origin"
 _j_o=$(mktemp); _j_e=$(mktemp)
 ( cd "$CLONE" && env -u NEXUS_CONFIG NEXUS_ROOT="$PRIMARY" NEXUS_ASSET_REPO="$_NEXUS_REPO" \
-    PATH="$STUB_DIR:$PATH" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" ) >"$_j_o" 2>"$_j_e"
+    PATH="$STUB_DIR:$PATH" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --issue 1173 ) >"$_j_o" 2>"$_j_e"
 _j_rc=$?
 assert_eq "NEXUS_ASSET_REPO=<own origin> refuses (7) as well" "$_j_rc" "7"
 assert_eq "…and emits no url"                                "$(cat "$_j_o")" ""
@@ -404,7 +404,7 @@ assert_eq       "--asset-repo naming the asset repo works"  "$rc" "0"
 echo '=== L: a 7 is ATOMIC, and an unreadable origin SAYS so rather than passing quietly ==='
 new_case L
 _pin_origin "$PRIMARY"
-NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --repo "$_NEXUS_REPO"
+NR_ROOT="$PRIMARY" run_upload "$CLONE" "$CLONE/monitor/upload-asset.sh" "$PAYLOAD" --repo "$_NEXUS_REPO" --issue 1173
 assert_eq "a refused destination stages NOTHING" \
     "$(ls "$PRIMARY"/assets.staging/*.req "$PRIMARY"/assets.staging/*.blob 2>/dev/null | wc -l)" "0"
 # Origin removed: the rule cannot be evaluated. It must not silently pass — a

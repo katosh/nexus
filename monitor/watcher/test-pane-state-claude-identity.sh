@@ -675,7 +675,7 @@ assert_contains "#905 E3 the usage string NAMES the window-name key it accepts" 
 # the sentence the code now contradicts. The positive half of the claim is
 # witnessed by the drives above rather than by grepping for a marker.
 assert_not_contains "#905 CLAUDE.md no longer claims a name fails the lookup" \
-    "$(cat "$REPO_ROOT/CLAUDE.md")" "passing a name fails the lookup"
+    "$(cat "$REPO_ROOT/docs/reference/agent-traps.md")" "passing a name fails the lookup"
 
 # EXPECTED-COUNT GUARD (your-org/nexus-code#807). DERIVED, because §2's arms
 # legitimately skip where a private socket is unavailable — that IS an

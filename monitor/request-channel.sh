@@ -538,7 +538,14 @@ cmd_file() {
     local ts; ts=$(_chan_ts)
     local base="${ts}-${origin}-${safe_slug}"
     local stem="$base" n=0
-    while ! mkdir "$IDS_DIR/$stem" 2>/dev/null; do
+    # A taken stem fails at once and the next one is tried; a READ-ONLY inbox
+    # is waited out for a bounded few seconds (#1905) and then refused AS
+    # read-only. It used to burn 999 mkdirs and blame id exhaustion.
+    while ! nexus_ro_retry --label request-id "$IDS_DIR" mkdir "$IDS_DIR/$stem" 2>/dev/null; do
+        if declare -F _nexus_ro_retry_classify >/dev/null 2>&1 \
+           && [[ "$(_nexus_ro_retry_classify "$IDS_DIR")" == ro ]]; then
+            die "file: the inbox $IDS_DIR is READ-ONLY (see: monitor/ng degraded status) — NO request was filed"
+        fi
         n=$((n + 1))
         (( n > 999 )) && die "file: could not allocate a free id for $(_arg_excerpt "$base") after 999 tries"
         stem=$(printf '%s-%02d' "$base" "$n")
@@ -561,6 +568,23 @@ cmd_file() {
             "$stem" "$origin" "$kind" "$priority" "$reply" "$publish" "$bodyfile"; then
         rm -f "$bodyfile"; rmdir "$IDS_DIR/$stem" 2>/dev/null || true
         die "file: failed to publish $dest"
+    fi
+    # A SKEPTIC VERDICT FILED AS A REQUEST RECORDS NOTHING ON THE LEDGER
+    # (bundle 49 N2, 2026-11-03). The request reaches the orchestrator, but the
+    # target's `ng wrap-up --skeptic-satisfied` reads only `discharged` rows,
+    # which only `ng wrap-up --skeptic-role` writes; so the target could not
+    # release its gate and a plain wrap-up filed an adjudication request.
+    # Told, not refused: the request still carries the verdict to a human, and
+    # the channel form of the real verb needs no GitHub write either. Keyed on
+    # the body's own `skeptic-verdict:` line, which is what such a body states.
+    if [[ "$kind" == wrap-up ]] && grep -Eq '^[[:space:]]*([-*][[:space:]]+)?skeptic-verdict:' -- "$bodyfile"; then
+        {
+            printf 'request-channel: NOTE: this wrap-up request carries a skeptic-verdict line, but a\n'
+            printf '  request records NOTHING on the skeptic ledger: the target window cannot release\n'
+            printf '  its gate with --skeptic-satisfied on it. Record the verdict (no GitHub write) with\n'
+            printf '    ng wrap-up --reply-to <your spawn request id> <your report> --skeptic-role \\\n'
+            printf '        --skeptic-verdict <v> --skeptic-target <window> --skeptic-subject <the report you read>\n'
+        } >&2
     fi
     rm -f "$bodyfile"
     # Pre-create the per-request reply dir so the no-publish branch and the

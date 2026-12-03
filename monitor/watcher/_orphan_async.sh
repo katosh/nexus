@@ -242,12 +242,6 @@ _orphan_async_drop() {   # <window>
     return 0
 }
 
-_orphan_async_windows() {
-    local path; path=$(_orphan_async_state_path)
-    [[ -f "$path" ]] || return 0
-    awk -F'\t' 'NF>0 {print $1}' "$path" 2>/dev/null
-}
-
 # Post-wake cooldown. A missing/garbage stamp reads as "not in cooldown" —
 # the permissive direction, because failing to wake is the defect this file
 # exists to close, and an extra wake costs one paste.

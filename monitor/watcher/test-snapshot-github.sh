@@ -83,12 +83,14 @@ ISSUE_FIXTURE='{
             "nodes": [
               {
                 "databaseId": 1001,
+                "createdAt": "2026-10-24T19:00:01Z",
                 "author": {"login": "operator"},
                 "body": "fresh issue comment",
                 "reactions": {"nodes": []}
               },
               {
                 "databaseId": 1002,
+                "createdAt": "2026-10-24T19:00:02Z",
                 "author": {"login": "operator"},
                 "body": "already-eyes",
                 "reactions": {"nodes": [
@@ -97,6 +99,7 @@ ISSUE_FIXTURE='{
               },
               {
                 "databaseId": 1003,
+                "createdAt": "2026-10-24T19:00:03Z",
                 "author": {"login": "someone-else"},
                 "body": "non-user comment",
                 "reactions": {"nodes": []}
@@ -122,12 +125,14 @@ PR_FIXTURE='{
             "nodes": [
               {
                 "databaseId": 2001,
+                "createdAt": "2026-10-24T19:00:04Z",
                 "author": {"login": "operator"},
                 "body": "watcher should also unstick rate-limit prompts",
                 "reactions": {"nodes": []}
               },
               {
                 "databaseId": 2002,
+                "createdAt": "2026-10-24T19:00:05Z",
                 "author": {"login": "operator"},
                 "body": "self-rocket opt-out",
                 "reactions": {"nodes": [
@@ -143,6 +148,7 @@ PR_FIXTURE='{
                   "nodes": [
                     {
                       "databaseId": 2050,
+                      "createdAt": "2026-10-24T19:00:06Z",
                       "author": {"login": "operator"},
                       "body": "this regex misses the third option",
                       "path": "monitor/watcher/_unstick.sh",
@@ -241,6 +247,43 @@ assert_contains "pr_review line for #42" "$out" "pr_review=42 id=2050 author=ope
 assert_contains "pr_review body inlined" "$out" "this regex misses the third option"
 assert_contains "issue_new line for #7" "$out" "issue_new=7 id=7 author=operator"
 assert_contains "issue_new body inlined" "$out" "fresh issue body — please look at this"
+
+echo '=== #1953 item 6: the snapshot leaves a created_at sidecar for each emittable USER comment ==='
+# createdAt rides on the SAME query (no extra call). The sidecar population is
+# the emitted population restricted to USER_LOGIN authors: 1002 (bot EYES),
+# 1003 (other author) and 2002 (self-rocket) never reach the meta, so they get
+# none; issue_new=7 has no comment id at all.
+_cc="$STATE_DIR/comment-created"
+assert_contains "issue comment 1001: sidecar = its createdAt"    "$(cat "$_cc/1001" 2>/dev/null)" "2026-10-24T19:00:01Z"
+assert_contains "pr comment 2001: sidecar = its createdAt"       "$(cat "$_cc/2001" 2>/dev/null)" "2026-10-24T19:00:04Z"
+assert_contains "pr_review comment 2050: sidecar = its createdAt" "$(cat "$_cc/2050" 2>/dev/null)" "2026-10-24T19:00:06Z"
+_present=""; for _i in 1002 1003 2002 7; do [[ -e "$_cc/$_i" ]] && _present="$_present $_i"; done
+assert_contains "no sidecar for 1002/1003/2002/7 (filtered, foreign-author, or not a comment)" "[${_present}]" "[]"
+assert_not_contains "the emit stream carries no created token (the header is unchanged)" "$out" "created"
+
+echo '=== #1953 item 6: an existing sidecar is not rewritten; a malformed timestamp writes none ==='
+printf 'KEEP\n' > "$_cc/1001"
+_old_issue="$ISSUE_FIXTURE"
+ISSUE_FIXTURE=${ISSUE_FIXTURE/2026-10-24T19:00:03Z/not-a-time}
+ISSUE_FIXTURE=${ISSUE_FIXTURE/\"someone-else\"/\"operator\"}
+snapshot_github >/dev/null
+assert_contains "a non-empty sidecar is left alone (written once)" "$(cat "$_cc/1001" 2>/dev/null)" "KEEP"
+assert_contains "a malformed createdAt writes no sidecar" "$( [[ -e "$_cc/1003" ]] && echo present || echo absent )" "absent"
+ISSUE_FIXTURE="$_old_issue"; rm -f "$_cc/1001"
+
+echo '=== #1953 item 6: sidecars older than 7 days are aged out, at most once a day ==='
+mkdir -p "$_cc"   # so the plants below exist whether or not a snapshot created the dir
+printf '2026-01-01T00:00:00Z\n' > "$_cc/555"; touch -d '8 days ago' "$_cc/555"
+printf '2026-01-01T00:00:00Z\n' > "$_cc/556"; touch -d '6 days ago' "$_cc/556"
+rm -f "$_cc/.gc-stamp"
+_gh_record_comment_created <<<""
+assert_contains "an 8-day-old sidecar is deleted" "$( [[ -e "$_cc/555" ]] && echo present || echo absent )" "absent"
+assert_contains "a 6-day-old sidecar is kept"     "$( [[ -e "$_cc/556" ]] && echo present || echo absent )" "present"
+printf '2026-01-01T00:00:00Z\n' > "$_cc/557"; touch -d '8 days ago' "$_cc/557"
+_gh_record_comment_created <<<""
+assert_contains "the sweep is throttled: a second call within the day does not run it" \
+    "$( [[ -e "$_cc/557" ]] && echo present || echo absent )" "present"
+rm -f "$_cc/555" "$_cc/556" "$_cc/557"
 
 # ---- processed-comments dedup applies across all four sources ------
 

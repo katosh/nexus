@@ -181,10 +181,12 @@ ng pr create --head <b> [--base main] --title <t> --body-file <f>
               # auto-requests review from $github.user_login
               # opt-out: --no-reviewer; override: --reviewer <login>
 ng pr edit <n> [--title <t>] [--body-file <f>]
-ng pr merge <n> [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--delete-branch]
+ng pr merge <n> [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--verify-ci|--no-verify-ci <reason>] [--delete-branch]
+              # merges only if `ng ci-attempts <n>` exits 0, by DEFAULT (#1889); never gate on `gh pr checks` (#1885)
+              # --no-verify-ci <reason>: skip that check; the reason goes to the action log before the merge
 ng pr view <n>
 ng preflight <owner/repo>                    # bot installed on this repo? (yes/no)
-ng upload <path> [--repo-path <p>] [--message <m>] [--replace]   # exit 5: destination holds DIFFERENT content (#1639)
+ng upload <path> --issue N [--repo-path N/<sub>/<f>] [--message <m>] [--replace]   # exit 8: no --issue (assets/<N>/ only); exit 5: destination holds DIFFERENT content (#1639)
 ```
 
 Most pr / issue / show verbs accept `--repo OWNER/NAME` to target a
@@ -661,9 +663,9 @@ defaults to `github.repo`) and prints a SHA-pinned URL — `raw/<sha>/`
 shape for embed-friendly images / PDFs, `blob/<sha>/` for renderable
 `.md` and `.ipynb`. The URL pins to the post-push commit, so
 subsequent overwrites at the same path don't break older references.
-Pass `--issue N` to land under `assets/<N>/`; without it, sources
-under `reports/` cluster at `assets/reports/`, everything else at
-`assets/general/`.
+`--issue N` is required and lands the file under `assets/<N>/`;
+without it the upload is refused (exit 8). Project code, run records and
+data belong in the project's own repo (<your-org>/<your-nexus>#551).
 
 **Never** use `raw.githubusercontent.com/...`, `data:` URIs, signed
 Contents-API `?token=` URLs, third-party hosts, or bare
@@ -715,11 +717,23 @@ Nexus overview issue. Firehose = design failure.
 
 ## Capturing improvement ideas
 
-When an improvement to nexus-code surfaces — your own observation,
-a worker's `## Infrastructure Issues` section, or a user comment —
-file it as an issue on `<your-org>/nexus-code` immediately. Don't
-accumulate ideas in-process; the issue tracker is the durable,
-public backlog visible to every operator and fork.
+When a problem with the nexus surfaces — your own observation, a
+worker's report, or a user comment — choose the cheapest durable fix,
+in this order (operator instruction, 2026-11-19):
+
+1. **Behaviour.** The agent skipped an existing rule: tell it, done.
+2. **Instruction.** A rule or doc is missing, wrong or hard to find:
+   change that one sentence (a small docs PR; several can share one).
+3. **You handle it.** A rare or complicated case: resolve it yourself
+   or with the operator, and write nothing new. One-off cases do not
+   earn a rule, a guard or an issue.
+4. **Code.** A reproduced tool defect that will recur, or a rule that
+   has failed more than once despite being stated: file an issue on
+   `<your-org>/nexus-code` and dispatch a fix. A new guard, lint, hook or
+   test suite needs that recurrence evidence in the issue.
+
+Only step 4 files an issue. Don't accumulate step-4 items in-process;
+the issue tracker is the durable backlog.
 
 Before filing, run the pre-flight gate in
 `skills/nexus.self-fix/SKILL.md` "Before filing an issue or

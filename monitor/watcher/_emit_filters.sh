@@ -131,7 +131,10 @@ _filter_processed_comments() {
             while ((getline line < processed_file) > 0) {
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
                 if (line == "" || substr(line, 1, 1) == "#") continue
-                if (substr(line, 1, 8) == "comment:") {
+                if (substr(line, 1, 7) == "rocket:") {
+                    id_val = substr(line, 8)
+                    if (id_val != "") rocketed["id=" id_val] = 1
+                } else if (substr(line, 1, 8) == "comment:") {
                     id_val = substr(line, 9)
                     if (id_val != "") {
                         suppressed["id=" id_val] = 1
@@ -163,7 +166,13 @@ _filter_processed_comments() {
             # guard — it must NOT also suppress mentions, or the slow
             # "still on track?" re-feed of a 👀'd-but-not-🚀'd mention would
             # be killed before it ever surfaces. Pass mentions through.
-            if ($0 ~ /^(mention|cross_repo)=/) { next }
+            # A 🚀 (`rocket:<id>`) is DONE on every path, so a mention the bot
+            # has rocketed is dropped here too: a re-processed webhook delivery
+            # must not resurface it (example-showcase PR 3, 2026-11-30).
+            if ($0 ~ /^(mention|cross_repo)=/) {
+                if (match($0, /id=[^[:space:]]+/) && (substr($0, RSTART, RLENGTH) in rocketed)) drop = 1
+                next
+            }
             if (match($0, /id=[^[:space:]]+/)) {
                 id_token = substr($0, RSTART, RLENGTH)
                 if (id_token in suppressed) drop = 1
@@ -230,6 +239,7 @@ _filter_emit_cooldown() {
     mkdir -p "$hist_dir" 2>/dev/null || true
     local now
     now=$(date +%s)
+    _EMIT_LIVE_ACK_USED=0       # live reads made by THIS invocation (see _emit_live_acked)
     local header="" body_line=""
     local _flush_id _flush_sha _flush_meta_ts _flush_meta_sha _flush_path _flush_drop
     local line
@@ -320,14 +330,131 @@ _emit_cooldown_flush_decide() {
     if [[ -n "$sha" && "$sha" == "$meta_sha" ]] && (( now - meta_ts < cooldown )); then
         drop=1
     fi
+    # A RE-emit (this id was emitted before) asks GitHub first whether it has
+    # been acked since the staged snapshot was taken (#1955 item 3).
+    if (( drop == 0 && meta_ts > 0 )) && _emit_live_acked "$header"; then
+        drop=1
+    fi
     if (( drop == 0 )); then
         printf '%s\n' "$header"
         [[ -n "$body_line" ]] && printf '%s\n' "$body_line"
         if [[ -n "$sha" ]]; then
-            printf 'ts=%s\nbody_sha=%s\n' "$now" "$sha" > "$meta_path.tmp.$BASHPID" \
+            local _created_line=""
+            _emit_cooldown_created_at "$header" "$meta_path"
+            [[ -n "$_ECA_OUT" ]] && _created_line="created_at=${_ECA_OUT}"$'\n'
+            printf 'ts=%s\nbody_sha=%s\n%s' "$now" "$sha" "$_created_line" \
+                > "$meta_path.tmp.$BASHPID" \
                 && mv "$meta_path.tmp.$BASHPID" "$meta_path" 2>/dev/null || true
         fi
     fi
+}
+
+# _emit_live_acked <header> — rc 0 iff a LIVE read of the comment's reactions
+# shows it acked, by the same predicate `_snapshot_issue_comments` applies (a
+# ROCKET by anyone, or an EYES by a login other than USER_LOGIN). On rc 0 the id
+# is appended to processed-comments.txt, so `_filter_processed_comments` drops
+# it on every later cycle without asking again.
+#
+# WHY (your-org/nexus-code#1955 item 3, your-nexus#442 c6392294735). The staged
+# `github_poll.out` is refreshed every 600 s, and `comment_surface` re-reads it
+# every few seconds; once the 300 s cooldown lapses it re-emits whatever that
+# snapshot holds. An ack made AFTER the snapshot is invisible to it unless it
+# went through `ng react`, which also writes processed-comments.txt. Measured:
+# snapshot at 19:13:14, a bot 👀 posted with a raw `gh api` at 19:15:46, and the
+# comment re-emitted at 19:20:08 from the 19:13 snapshot. Every tool that posts
+# the bot's 👀 now clears the re-emit, not only `ng react`.
+#
+# SCOPE. Only a RE-emit asks (the caller passes only blocks with an earlier
+# emit stamp), so a comment's FIRST emit never waits on the network. Only the
+# in-$REPO comment shapes ask: `issue=`/`pr=` → issues/comments/<id>,
+# `pr_review=` → pulls/comments/<id>. `issue_new=` and the cross-repo mention
+# shapes are owned by their own paths (_reemit.sh).
+#
+# FAILURE DIRECTION: anything but a positive read (knob off, no REPO, gh
+# failure or timeout, unparseable answer) is rc 1, i.e. the re-emit goes out
+# exactly as before. A false "acked" would silence an operator comment; a
+# missed one costs one duplicate emit.
+#
+# OFF WHEN UNSET. `_config.sh` exports MONITOR_EMIT_LIVE_ACK_RECHECK=true for
+# the running watcher; a suite that sources this file directly gets no network
+# call unless it opts in. MONITOR_REEMIT_GH_CMD is the same test seam
+# `_reemit_reaction_state` uses; a shell FUNCTION of that name is called
+# directly (`timeout` cannot run one), a binary under `timeout`.
+_emit_live_acked() {
+    local header="$1" id="" api="" out="" gh_cmd="${MONITOR_REEMIT_GH_CMD:-gh}"
+    [[ "${MONITOR_EMIT_LIVE_ACK_RECHECK:-false}" == "true" && -n "${REPO:-}" ]] || return 1
+    [[ "$header" =~ (^|[[:space:]])id=([0-9]+)([[:space:]]|$) ]] || return 1
+    id="${BASH_REMATCH[2]}"
+    case "$header" in
+        issue=*|pr=*) api="repos/$REPO/issues/comments/$id/reactions" ;;
+        pr_review=*)  api="repos/$REPO/pulls/comments/$id/reactions" ;;
+        *)            return 1 ;;
+    esac
+    # BOUNDED PER INVOCATION. This filter runs inside `_run_bounded`'s 30 s cap
+    # (`_compose_gh_now`), and a cap overrun empties the WHOLE cycle's
+    # eligible-comments. So at most MAX reads of at most TIMEOUT seconds each
+    # (2 x 10 s by default); a candidate past the budget re-emits as before.
+    local max="${MONITOR_EMIT_LIVE_ACK_MAX_PER_RUN:-2}"
+    [[ "$max" =~ ^[0-9]+$ ]] || max=2
+    (( ${_EMIT_LIVE_ACK_USED:-0} < max )) || return 1
+    _EMIT_LIVE_ACK_USED=$(( ${_EMIT_LIVE_ACK_USED:-0} + 1 ))
+    local to="${MONITOR_EMIT_LIVE_ACK_TIMEOUT_SECONDS:-10}"
+    [[ "$to" =~ ^[0-9]+$ ]] && (( to > 0 )) || to=10
+    if declare -F "$gh_cmd" >/dev/null 2>&1; then
+        out=$("$gh_cmd" api "$api" 2>/dev/null) || return 1
+    else
+        out=$(timeout -k 2 "$to" "$gh_cmd" api "$api" 2>/dev/null) || return 1
+    fi
+    printf '%s' "$out" | jq -e --arg u "${USER_LOGIN:-}" '
+        type == "array"
+        and ([.[] | select(((.content // "") | ascii_downcase) == "rocket"
+                           or (((.content // "") | ascii_downcase) == "eyes"
+                               and (.user.login // "") != $u))] | length) > 0' \
+        >/dev/null 2>&1 || return 1
+    { printf 'comment:%s\n' "$id" >> "${STATE_DIR}/processed-comments.txt"; } 2>/dev/null || true
+    declare -F log >/dev/null 2>&1 \
+        && log "emit-cooldown: id=$id acked on GitHub since the staged snapshot (live reactions read) — re-emit dropped, cached in processed-comments.txt (#1955)"
+    return 0
+}
+
+# The comment's POSTED time for the meta's `created_at=` line, so
+# comment-to-emit latency is readable from the record (your-org/nexus-code
+# #1953 item 6). Sets `_ECA_OUT` to an ISO timestamp, or to EMPTY — the caller
+# then omits the line; an empty `created_at=` is never written. A variable, not
+# stdout, so the per-block cost stays fork-free.
+#
+# Source: the sidecar `$STATE_DIR/comment-created/<id>` that the snapshot
+# holding the timestamp wrote (`_gh_record_comment_created`, _github.sh, which
+# owns the path and the shape). When there is none — it was aged out, or this
+# emit came through a path that carries no timestamp — the value already in
+# the previous meta is kept, because a comment's created_at never changes and
+# the meta is rewritten on every re-emit.
+#
+# Never for a block whose `id=` is not a comment id: `issue_new=` (the issue
+# number) and a `src=body` mention (an issue/PR databaseId). Those keys could
+# otherwise read a sidecar written for an unrelated comment.
+# Same shape as `_GH_CREATED_ISO_RE` (_github.sh); repeated here so this file
+# still validates when sourced without _github.sh.
+_EMIT_CREATED_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+_emit_cooldown_created_at() {
+    local header="$1" meta_path="$2" id="" v="" line
+    _ECA_OUT=""
+    [[ "$header" == issue_new=* || "$header" == *" kind=issue_new "* \
+       || "$header" == *" src=body"* ]] && return 0
+    [[ "$header" =~ (^|[[:space:]])id=([0-9]+)([[:space:]]|$) ]] && id="${BASH_REMATCH[2]}"
+    if [[ -n "$id" ]]; then
+        { read -r v < "${STATE_DIR}/comment-created/$id"; } 2>/dev/null || v=""
+    fi
+    if ! [[ "$v" =~ $_EMIT_CREATED_ISO_RE ]]; then
+        v=""
+        if [[ -f "$meta_path" ]]; then
+            while IFS= read -r line; do
+                [[ "$line" == created_at=* ]] && { v="${line#created_at=}"; break; }
+            done < "$meta_path"
+        fi
+        [[ "$v" =~ $_EMIT_CREATED_ISO_RE ]] || v=""
+    fi
+    _ECA_OUT="$v"
 }
 
 # Body-INDEPENDENT per-comment re-emit backoff for cross-repo bot-mention

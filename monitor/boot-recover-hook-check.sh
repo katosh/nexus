@@ -182,7 +182,7 @@ def resolve_bin(cmd):
     return toks[0] if toks else ""
 
 try:
-    with open(sys.argv[1]) as fh:
+    with open(sys.argv[1], "rb") as fh:
         d = json.load(fh)
 except Exception as e:
     print("PARSE_ERROR\x1f%s" % e)

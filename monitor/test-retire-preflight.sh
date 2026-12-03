@@ -1560,6 +1560,22 @@ OUT=$(bash "$_nl/retire-preflight.sh" noobl1282 \
 assert_eq       "#1282(c) CONTROL: with the ledger present, the same run goes" "$RC" "0"
 assert_contains "#1282(c) CONTROL: …safe=1"              "$OUT" "safe=1"
 
+# ── 1e (#2098). an uncleared DECLARED EXCEPTION refuses; clearing releases ─
+echo "## 1e. declared wrap-up exception → NO-GO until cleared"
+reset_state
+mkdir -p "$STATE_DIR/declared-exceptions"
+printf 'async\t2026-11-19T10:00:00+00:00\tslurm 1234567 outlives me\tasyncrun:ar-abc123\n' > "$STATE_DIR/declared-exceptions/decl2098.tsv"
+run_preflight OUT RC decl2098 --pane-state idle
+assert_eq       "#2098 uncleared declared exception: exit 1" "$RC" "1"
+assert_contains "#2098 …names the kind and the why"  "$OUT" "async (declared 2026-11-19T10:00:00+00:00: slurm 1234567 outlives me"
+assert_contains "#2098 …and the clear command"        "$OUT" "ng exception clear decl2098 async --reason"
+: > "$STATE_DIR/declared-exceptions/decl2098.tsv"
+run_preflight OUT RC decl2098 --pane-state idle
+assert_eq       "#2098 file emptied (all rows cleared): exit 0" "$RC" "0"
+rm -f "$STATE_DIR/declared-exceptions/decl2098.tsv"
+run_preflight OUT RC decl2098 --pane-state idle
+assert_eq       "#2098 no file: exit 0" "$RC" "0"
+
 # ---- summary -------------------------------------------------------------
 echo
 printf 'retire-preflight: %d passed, %d failed\n' "$PASS" "$FAIL"

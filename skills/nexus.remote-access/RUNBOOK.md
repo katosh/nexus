@@ -284,6 +284,12 @@ Nothing is lost by skipping GitHub: the request + reply live in
 watcher log, the `reports/` write-up is unchanged, and the wrap-up event
 is on the action log carrying `reply-to=<id> channel=ok`.
 
+**`ng request reply` is TERMINAL** (`.claimed` → `.replied`); no later reply
+can use that request. Never ask a worker for an "interim" reply: one did, and
+the final deliverable lost its channel. Send progress as a tracking-issue
+comment or in your own session output, and keep `reply` for the final answer.
+Check `ng request --help` before assuming a non-terminal verb exists.
+
 Spawn-side detail (validation, both-surfaces mode, what gets injected):
 `skills/nexus.tmux-spawn/SKILL.md` → "Channel delivery".
 
@@ -358,13 +364,147 @@ No request channel, no orchestrator decision, no GitHub — a manual,
 operator-driven config change is the only path to relaxation.
 
 
+## File and repo transfer — off by default, granted per key
+
+A channel-only client can also upload files and keep bare git repos on this
+side (<your-org>/nexus-code#1963). It is **off for every key** until the
+sandbox operator grants it to one specific key. There is no config flag that
+turns it on for everyone, and a re-keyed or newly enrolled client starts off.
+
+**The verbs** (all through the same forced command, never a shell):
+
+| Client sends | Does |
+|---|---|
+| `file put <slug> [--sha256 <hex>] < data` | stores stdin as `files/<slug>`; prints `sha256=… bytes=… slug=…`; with `--sha256`, refuses a truncated transfer instead of storing it |
+| `file list` | lists the client's uploads (name, bytes, sha256) and quota use |
+| `file rm <slug>` | removes one of the client's uploads |
+| `repo init <name>` | creates the bare repo `repos/<name>.git` |
+| `repo list` | lists the client's repos |
+| `git push/clone ssh://<user>@<host>:<port>/<name>.git` | `git-receive-pack` / `git-upload-pack` on that repo |
+
+A slug is `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` with no `..`. A repo name is
+`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, with an optional `.git`. Anything else,
+including `/`, a leading `.` or `-`, or a second argument, is refused before
+any process runs.
+
+**Grant, check, revoke:**
+
+```bash
+monitor/ng remote transfer grant --principal alice                 # prints alice's enrolled key(s); grants NOTHING
+monitor/ng remote transfer grant --principal alice --fingerprint SHA256:…   # grants exactly that key (asks you to type the principal)
+monitor/ng remote transfer list                                    # who has it; flags a grant whose key is gone
+monitor/ng remote transfer revoke --principal alice                # off again (also done by `ng remote revoke`)
+```
+
+The grant lives in `principals_dir/transfer-grants` (`0600`, under
+`~/.claude`, like `authorized_keys`), as `<principal> <SHA256:fp> <time>`.
+The forced command matches it against the key sshd says authenticated this
+session. sshd reports that key only with `ExposeAuthInfo=yes`, which
+`remote-sshd-supervised.sh` now passes. **After upgrading, restart the
+`nexus-remote-ssh` service once.** Until then every transfer verb refuses
+with exit `15` and says why. Nothing outside nexus-code changes: there is no
+host sshd edit, the `authorized_keys` lines are unchanged, and no client
+re-enrolls.
+
+`grant` needs a terminal: it asks the operator to type the principal name,
+and with no TTY (an agent's tool shell) it refuses with exit 3. Run it in a
+shell pane inside the sandbox, not through an agent. That keeps a grant from
+happening as an agent's side effect, but it is not a security boundary
+against this sandbox's own agents. Any process running as the nexus user can write
+`transfer-grants`, exactly as it can write `authorized_keys`. The kernel
+sandbox remains the boundary.
+
+**Where data lands:** `<state>/remote/<principal>/{files,repos,.meta}`
+(`monitor.remote.transfer_store_dir`; default beside the request inbox). Every
+directory is `0700`, and every upload is `0600`, so no executable bit
+survives. `.meta/uploads.tsv` is the per-client ledger (time, slug, bytes,
+sha256, peer), and `.meta/repos.tsv` is the registry of channel-created repos.
+Every operation, accepted or refused, is also a line in `forced-command.log`.
+It records names, sizes, digests and ref updates, never content.
+
+**Uploads are DATA.** Nothing executes an upload, watches the directory, or
+acts on an upload by itself. A worker opens one only when a request names it
+("see file report.pdf"), and treats it like any untrusted input. A pushed repo
+is the same: clone it to read it, and do not run its code because it arrived.
+
+**Confinement:**
+
+- Everything is resolved from directory fds: `openat(O_NOFOLLOW|O_DIRECTORY)`
+  plus an `fstat` check (a directory, ours, not group/other-writable). A
+  symlink or special file on the path is refused, including one swapped in
+  while an upload is running. The directory's identity is re-checked by fd
+  before the upload is linked into place.
+- An upload is created `O_EXCL|O_NOFOLLOW` under a temporary name and
+  `link(2)`ed to its final name. It therefore never replaces, and never opens,
+  an existing entry: a planted symlink or FIFO there is a refusal.
+- Repos are bare, created only by `repo init`, and identified by the inode
+  recorded at creation. git runs with its working directory set to the
+  verified directory fd, a scrubbed environment (no `GIT_*`, no global or
+  system config), and these pins on the command line:
+  - `core.hooksPath=/dev/null`, a path that can never contain a hook;
+  - `receive.fsckObjects`;
+  - `receive.maxInputSize`.
+- Before every git operation the repo is re-verified. Any of these is a
+  refusal:
+  - a `hooks/` entry;
+  - alternates;
+  - a symlink or special file anywhere inside;
+  - a config key off the allowlist (`include.path` among them).
+
+**Limits** (`monitor.remote.transfer_*`, each with a `MONITOR_REMOTE_TRANSFER_*`
+env override):
+
+| Key | Default |
+|---|---|
+| `max_file_bytes` | 64 MiB |
+| `quota_bytes` | 512 MiB, files and repos together |
+| `max_files` | 1000 |
+| `max_repos` | 20 |
+| `max_push_bytes` | 256 MiB, capped by the remaining quota |
+| `timeout` | 1800 s per operation (an upload or a git push/fetch) |
+
+Exit codes: `15` not granted, `16` confinement refusal, `17` size or quota,
+`18` failed closed.
+
+**Known limits** (also in the PR):
+
+- A push may carry at most 1000 ref commands. The helper relays the push
+  stream and cuts it before the flush when there are more, so no ref is
+  written. Before the flush the relay admits only `shallow` lines and
+  `<old> <new> refs/…` commands. Anything else, including a `push-cert`
+  block (which receive-pack parses even unadvertised, and whose body lines
+  would become uncounted ref commands), is refused, so signed pushes are not
+  supported. At most 1000 `shallow` lines are admitted, since receive-pack
+  keeps each in memory. Repos are charged by allocated blocks, so many small ref files
+  cost what they occupy. A per-client entry ceiling (200,000) remains as a
+  backstop.
+- Every push is kept as a pack (`receive.unpackLimit=1`). Without that pin,
+  a small delta-heavy pack would be expanded into full loose objects: a
+  4.2 MB pack was measured stored as 100.7 MB.
+- The quota is checked before an operation, so one push can overshoot it by
+  its pack (at most `max_push_bytes`), the pack index, and up to 1000 ref
+  files. The overshoot is logged, and the next push is refused.
+- On the operation timeout the helper kills git's whole process group.
+  Leftovers of a killed push (quarantine dirs, index-pack temp files) are
+  removed by the next git operation on that repo, and the removal is logged.
+- Repo identity is the `(st_dev, st_ino)` recorded at init. A directory
+  deleted and recreated can be given the same inode number, and the identity
+  check cannot see that. The layout checks still refuse any stand-in that
+  does not reproduce the full pinned layout. Only a same-uid process can
+  forge that, and the sandbox, not this helper, is the boundary against it.
+- Repo removal is not a client verb. Remove a repo by request: delete
+  `repos/<name>.git` and append `<name>\tremoved\t-\t<time>` to
+  `.meta/repos.tsv`.
+
 ## Rotate / revoke
 
 - **Rotate**: re-run the enroll flow with a fresh key + a new token; the
   new line replaces the old for that principal (re-enroll overwrites).
+  A transfer grant is per KEY, so it does not follow the new key: grant
+  again if the client should keep transfer.
 - **Revoke immediately**: `monitor/ng remote revoke --principal alice`
-  removes that line — no service restart needed. List enrolled
-  principals (no key material) with `monitor/ng remote list`.
+  removes that line and any transfer grant — no service restart needed.
+  List enrolled principals (no key material) with `monitor/ng remote list`.
 
 
 ## Hard rules

@@ -199,6 +199,23 @@ se_transcript_for_session() {
 # Session-id of the agent in `window`, from the heartbeat its own hooks
 # write, falling back to the UserPromptSubmit stamp's session column.
 # `state_dir` is passed explicitly so this file needs no globals.
+#
+# THE COORDINATOR HAS NEITHER (your-org/nexus-code#1955 item 2). The
+# orchestrator runs `orchestrator-settings.json`, which installs no
+# worker-heartbeat hook, so `heartbeat/<window>.json` carries no session_id
+# (when it exists at all, `ng longjob` wrote it) and there is no user-prompt
+# stamp. Every `ng send orchestrator` therefore came back UNKNOWN, "no
+# session-id for window orchestrator". Its session-id IS recorded, by
+# `hooks/orchestrator-session-pin.sh` on every turn, in
+# `<state_dir>/orchestrator-session-id`, and the watcher's own paste to the
+# orchestrator already reads it there (main.sh, `_respawn_read_pin_sid`). So
+# the coordinator window, and ONLY it, falls back to the pin. Every other
+# window keeps the old answer: a worker must never resolve to the
+# orchestrator's session (spawn-worker.sh, `_resume_sid_allowed`).
+#
+# A STALE pin cannot manufacture a receipt: the content receipt answers `yes`
+# only when this message's exact bytes are in that transcript, so a pin naming
+# an older session reads `no`/`unknown`, which is what the caller got before.
 se_session_id_for_window() {
     local window="$1" state_dir="$2" sid="" hb="$2/heartbeat/$1.json"
     if [[ -f "$hb" ]] && command -v jq >/dev/null 2>&1; then
@@ -207,7 +224,34 @@ se_session_id_for_window() {
     if [[ -z "$sid" && -f "$state_dir/user-prompt/$window" ]]; then
         sid=$(head -1 "$state_dir/user-prompt/$window" 2>/dev/null | cut -f2) || sid=""
     fi
+    if [[ -z "$sid" && "$window" == "$(se_coordinator_window)" ]]; then
+        sid=$(se_orchestrator_pin_sid "$state_dir") || sid=""
+    fi
     [[ -n "$sid" ]] || return 1
+    printf '%s' "$sid"
+}
+
+# The coordinator window's name: env override, then config, then the default.
+# The same resolution as spawn-worker.sh's `_resume_coordinator_window` and the
+# watcher's TARGET, so the three agree on which window is the coordinator.
+se_coordinator_window() {
+    if [[ -n "${MONITOR_TARGET:-}" ]]; then
+        printf '%s' "$MONITOR_TARGET"
+    elif [[ -n "${NEXUS_ROOT:-}" && -x "$NEXUS_ROOT/config/load.sh" ]]; then
+        "$NEXUS_ROOT/config/load.sh" monitor.target_window orchestrator 2>/dev/null \
+            || printf 'orchestrator'
+    else
+        printf 'orchestrator'
+    fi
+}
+
+# se_orchestrator_pin_sid <state_dir> — the pinned orchestrator session-id,
+# rc 1 unless the pin holds exactly one canonical UUID.
+se_orchestrator_pin_sid() {
+    local pin="$1/orchestrator-session-id" sid=""
+    [[ -s "$pin" ]] || return 1
+    sid=$(head -n 1 "$pin" 2>/dev/null | tr -d '[:space:]')
+    [[ "$sid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || return 1
     printf '%s' "$sid"
 }
 

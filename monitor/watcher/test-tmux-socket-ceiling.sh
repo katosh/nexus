@@ -160,7 +160,7 @@ gp_population() {
     printf '%s\n' monitor/_tmux_socket.sh monitor/tmux-socket-fits.sh \
                   monitor/watcher/_test_helpers.sh monitor/watcher/run-tests.sh \
                   monitor/watcher/_shell_quotes.awk \
-                  monitor/watcher/test-claude-md-lstree-pathspec.sh
+                  monitor/watcher/test-claude-md-entry-budget.sh
     _tsc_realtmux
 }
 gp_handle "$@"
@@ -343,7 +343,7 @@ assert_contains    "§5 outcome 2: the refusal carries a remedy"               "
 # dispatching anything — otherwise every real-tmux suite in the list reddens
 # separately and each red invites its own wrong attribution.
 echo '=== §6 run-tests.sh refuses the whole run rather than dispatching doomed suites ==='
-cheap="$_test_dir/test-claude-md-lstree-pathspec.sh"
+cheap="$_test_dir/test-claude-md-entry-budget.sh"
 if [[ -r "$cheap" ]]; then
     r_out=$(TMUX_TMPDIR="$longd" bash "$RUNNER" "$cheap" 2>&1); r_rc=$?
     assert_eq       "§6 a too-long TMUX_TMPDIR refuses the run with exit 2" "$r_rc" "2"
@@ -352,7 +352,7 @@ if [[ -r "$cheap" ]]; then
 
     o_out=$(TMUX_TMPDIR="$longd" NEXUS_TMUX_SOCKET_CHECK=off bash "$RUNNER" "$cheap" 2>&1); o_rc=$?
     assert_eq       "§6 the documented override runs the suite anyway"      "$o_rc" "0"
-    assert_contains "§6 control — the override really dispatched it"        "$o_out" "test-claude-md-lstree-pathspec.sh"
+    assert_contains "§6 control — the override really dispatched it"        "$o_out" "test-claude-md-entry-budget.sh"
 else
     th_abort "§6 needs a cheap non-tmux suite to dispatch; $cheap is unreadable"
 fi
@@ -425,7 +425,7 @@ done < <(_tsc_realtmux)
 # 13/8 since your-org/nexus-code#1528 added test-tmux-selection-restore.sh, a
 # helper-sourcing real-tmux suite that calls th_require_tmux_socket (measured
 # with the file STAGED, per the note above).
-# 12/7 -> 13/8 (your-org/nexus-code#1550): test-claude-md-tmux-socket-selection.sh
+# 12/7 -> 13/8 (your-org/nexus-code#1550): a doc-block suite (since deleted)
 # is a new helper-sourcing real-tmux suite, and it now CALLS the precondition.
 # MERGED (#1553 onto dev 5875c560): the two +1s are DIFFERENT suites, so the
 # policed population is 14/9 (15/10 in the tree), confirmed by this suite's
@@ -437,11 +437,21 @@ done < <(_tsc_realtmux)
 # test-bootstrap-stub-claude.sh now sources the helpers for
 # `th_tmux_fixture_conf` and CALLS the precondition for its Case E socket;
 # the real-tmux total is unchanged, the residue below drops 5 -> 4.
-assert_eq "§8 this guard polices 15 real-tmux suites (16 in the tree, minus this one)" \
-          "$realtmux_n" "15"
-assert_eq "§8 …of which 11 source the helpers (12 of 16 including this one)" \
-          "$helper_n"   "11"
-assert_empty "§8 none of those 11 is missing the precondition"        "$unwired"
+# 15/11 -> 17/13 (your-org/nexus-code#1953): test-tmux-alias-cache.sh and
+# test-pane-state-combined-read.sh are new helper-sourcing real-tmux suites,
+# each on one private server behind th_require_tmux_socket.
+# 17/13 -> 18/14 (your-org/nexus-code#1962): test-agent-delivery.sh PART K
+# starts one private server behind th_require_tmux_socket (measured with the
+# file committed, on bundle 48).
+# 18/14 -> 19/15 (your-org/nexus-code#2016): test-cockpit-paste-guard.sh is a
+# new helper-sourcing real-tmux suite on one private server behind
+# th_require_tmux_socket (measured by this suite: got 19/15).
+# 19/15 -> 18/14: a deleted doc-block suite (weak point 2) left the population.
+assert_eq "§8 this guard polices 18 real-tmux suites (19 in the tree, minus this one)" \
+          "$realtmux_n" "18"
+assert_eq "§8 …of which 14 source the helpers (15 of 19 including this one)" \
+          "$helper_n"   "14"
+assert_empty "§8 none of those 14 is missing the precondition"        "$unwired"
 
 # THE PREDICATE MUST DISCRIMINATE, or the assertion above is the mention grep
 # again wearing a new name. Two controls on a planted pair: a file that only

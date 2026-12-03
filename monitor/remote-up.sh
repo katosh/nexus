@@ -79,6 +79,10 @@ done
 # ── registry row (6 fields: name·workdir·launch·health·log·policy) ─────
 ensure_registry_row() {
     local row
+    # Absolute paths only (your-org/nexus-code#1938): refuse to write a row
+    # the registry lint would flag.
+    _recover_row_lint "$SERVICE_NAME" "$NEXUS_ROOT" "$LAUNCH_BIN" "$LOGFILE" >&2 \
+        || die "refusing to register '$SERVICE_NAME': a relative path (see above)"
     printf -v row '%s\t%s\t%s\t%s\t%s\t%s' \
         "$SERVICE_NAME" "$NEXUS_ROOT" "$LAUNCH_BIN" "$HEALTH_BIN" "$LOGFILE" "emit-only"
     mkdir -p "$(dirname "$SERVICES_REGISTRY")"
@@ -604,6 +608,10 @@ cmd_up() {
     # idempotent — it would report `supervisor-alive` and leave that stale bind in
     # place — so a port change must stop the supervisor first, forcing a clean
     # relaunch that re-reads the now-recorded port.
+    # A HELD service is not started (or stopped for a restart) from here
+    # (#1947 item 4). Before the port-change stop, so a held service is never
+    # stopped and then left down.
+    _recover_hold_refusal "$SERVICE_NAME" || exit 77
     if (( PORT_CHANGED )); then
         say "restarting the supervisor so it binds the new port ($PORT_NEW)"
         stop_supervisor

@@ -45,7 +45,13 @@
 #   monitor/watcher/spawn-fresh-orchestrator.sh --target <window>
 #                                              [--reason <text>]
 #                                              [--previous-sid <sid>]
-#                                              [--fresh]
+#                                              [--fresh] [--if-absent]
+#
+#   --if-absent   the caller's premise is that the window is ABSENT
+#                 (bootstrap-recover step 1b), not that a live one is wedged:
+#                 omit --force-replace, so the shared helper re-verifies under
+#                 the orchestrator spawn lock and exits 5 instead of replacing
+#                 a window another spawner created meanwhile (#1937 F4).
 #
 # Env:
 #   NEXUS_ROOT                              required when not running
@@ -70,6 +76,9 @@
 #   2  tmux not on PATH
 #   3  tmux new-window failed
 #   4  paste step failed (window spawned, situation report not delivered)
+#   5  --if-absent only: the target was no longer absent (a live or a
+#      just-spawned orchestrator holds it); nothing was killed or spawned and
+#      NO cooldown is stamped, because nothing was attempted against it
 #
 # The cooldown marker is written even on rc>=3 — the caller's gate
 # treats "we tried" as the throttle signal, not "we succeeded". A
@@ -109,6 +118,7 @@ PREVIOUS_SID=""
 # Default to continue-by-default; `--fresh` opts in to the old
 # discard-context behaviour for true emergencies. See header.
 FRESH=0
+IF_ABSENT=0
 
 while (( $# > 0 )); do
     case "$1" in
@@ -116,7 +126,8 @@ while (( $# > 0 )); do
         --reason)       REASON="${2:-}"; shift 2 ;;
         --previous-sid) PREVIOUS_SID="${2:-}"; shift 2 ;;
         --fresh)        FRESH=1; shift ;;
-        -h|--help)      sed -n '2,75p' "$0"; exit 0 ;;
+        --if-absent)    IF_ABSENT=1; shift ;;
+        -h|--help)      sed -n '2,86p' "$0"; exit 0 ;;
         *) echo "spawn-fresh-orchestrator.sh: unknown flag: $1" >&2; exit 1 ;;
     esac
 done
@@ -433,7 +444,10 @@ if [[ "$RESUME_MODE" == "resume" && -n "$RESUME_SID" ]]; then
 else
     respawn_opts+=(--no-continue)
 fi
-respawn_opts+=(--prompt-file "$REPORT_FILE" --log-fn log --force-replace)
+respawn_opts+=(--prompt-file "$REPORT_FILE" --log-fn log)
+# --if-absent (#1937 F4): an absence-premised caller keeps the helper's
+# re-verify, which runs under the spawn lock every spawner shares.
+(( IF_ABSENT == 1 )) || respawn_opts+=(--force-replace)
 
 _respawn_orchestrator "$TARGET" "${respawn_opts[@]}"
 helper_rc=$?
@@ -448,6 +462,12 @@ helper_rc=$?
 case "$helper_rc" in
     0)  paste_rc=0 ;;
     4)  paste_rc=1 ;;
+    5)
+        # Only reachable with --if-absent: another spawner's window holds the
+        # target. The right outcome, not a failure to throttle.
+        log "target '$TARGET' is no longer absent (another spawn holds it); nothing killed, nothing spawned (--if-absent, your-org/nexus-code#1937)"
+        exit 5
+        ;;
     *)
         # Stamp cooldown so the caller doesn't loop on every poll.
         date +%s > "$COOLDOWN_FILE"

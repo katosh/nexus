@@ -466,12 +466,90 @@ ck "J5 CONTROL a transport declaring a real receipt still reports delivered (0)"
    "$(FAKE_TRANSPORTS=$'ok\tshell\tsubmit-stamp\tcaller' FAKE_SEND_ok=0 run "$W" --message hi >/dev/null 2>&1; echo $?)" "0"
 unset FAKE_TRANSPORTS
 
+# ===========================================================================
+echo "=== PART K: a window that runs NO agent harness is refused (#1962) ==="
+# ===========================================================================
+# 2026-10-26: `ng send services` pasted into the svc.sh cockpit TUI, whose
+# single-key commands killed it. The window had no descriptor and no heartbeat
+# and resolved to the generic-tmux floor. Here the floor adapter is the fake
+# (it LOGS a send instead of pasting), so every arm is safe even when the gate
+# is mutated away, and a send that should have been refused shows up in SENDLOG.
+# PART F left $HD/generic-tmux.sh a SYMLINK to the real adapter: a plain `cp`
+# onto it writes THROUGH the link into the tracked file. Remove the link first.
+rm -f "$HD/generic-tmux.sh"; cp "$HD/fake.sh" "$HD/generic-tmux.sh"
+NA=svc-cockpit
+# NEXUS_ROOT points at an empty dir so no config names a default harness.
+runk() { NEXUS_ROOT="$WORK/noroot" NEXUS_STATE_DIR="$ST" NEXUS_HARNESS_DIR="$HD" bash "$SEND" "$@" 2>&1; }
+# …and with NO tmux server to ask: $TMUX scrubbed, a private empty socket root.
+runk0() { env -u TMUX TMUX_TMPDIR="$WORK/k-notmux" NEXUS_ROOT="$WORK/noroot" NEXUS_STATE_DIR="$ST" NEXUS_HARNESS_DIR="$HD" bash "$SEND" "$@" 2>&1; }
+: > "$SENDLOG"; : > "$ST/machine-input.tsv"
+out=$(runk0 "$NA" --message 'quit please'); rc=$?
+ck  "K1 no descriptor, no heartbeat, no tmux to ask → REFUSED rc 1" "$rc" "1"
+ckc "K1b …saying nothing was sent" "$out" "NOTHING WAS SENT"
+ck  "K1c …and the transport was never invoked" "$(command grep -c . "$SENDLOG" | tr -d ' ')" "0"
+ck  "K1d …and no ledger row was stamped for it" \
+    "$(awk -F'\t' -v w="$NA" '$1==w{n++} END{print n+0}' "$ST/machine-input.tsv")" "0"
+: > "$SENDLOG"   # K2 counts only its own send
+out=$(runk0 "$NA" --message hi --force-raw); rc=$?
+ck  "K2 --force-raw is the explicit opt-in: the same send goes out" "$(command grep -c '^t1 ' "$SENDLOG" | tr -d ' ')" "1"
+: > "$SENDLOG"
+mkdir -p "$ST/heartbeat"; printf '{}\n' > "$ST/heartbeat/$NA.json"
+out=$(runk0 "$NA" --message hi); rc=$?
+ck  "K3 a heartbeat (the nexus hooks run there) is agent evidence → sent" "$(command grep -c '^t1 ' "$SENDLOG" | tr -d ' ')" "1"
+rm -f "$ST/heartbeat/$NA.json"
+
+# The process walk, against a PRIVATE tmux server (never the board): a
+# single-key reader stands in for the cockpit; a binary NAMED codex, run as a
+# CHILD of the pane shell, stands in for a hand-started agent session.
+. "$_test_dir/_tmux-fixture.sh"
+if ! command -v tmux >/dev/null 2>&1 || ! _krb=$(nx_real_tmux_bin 2>/dev/null) || [[ -z "$_krb" ]]; then
+    th_skip "K4-K7 need a real tmux binary (the process walk reads a live pane tree)"
+elif ! nx_tmux_fixture_init "$WORK"; then
+    th_skip "K4-K7: no short socket root for a private tmux server"
+else
+    KS="k1962-$$"; th_require_tmux_socket "$KS"; th_tmux_fixture_conf "$WORK/k.conf"
+    nx_write_tmux_shim "$WORK/kbin" "$_krb" "$KS" -f "$WORK/k.conf"
+    # The agent stand-in is a binary named `codex`: the gate matches it by the
+    # same exe-basename rule as claude, and no file named claude is planted.
+    mkdir -p "$WORK/kagent"; cp "$(command -v sleep)" "$WORK/kagent/codex"
+    "$WORK/kbin/tmux" -f "$WORK/k.conf" new-session -d -s k -n "$NA" \
+        "bash -c 'read -r -n1 k; printf %s \"\$k\" > $(printf '%q' "$WORK/k-read"); sleep 600'"
+    "$WORK/kbin/tmux" new-window -d -t k -n kagent \
+        "bash -c '$(printf '%q' "$WORK/kagent/codex") 600; :'"
+    if ! nx_assert_tmux_pinned "$WORK/kbin" "$TMUX_TMPDIR/tmux-$(id -u)/$KS"; then
+        printf '  FAIL: K: the tmux pin is displaced — refusing to drive send.sh at an unknown server\n' >&2
+        FAIL=$(( FAIL + 1 ))
+    else
+        # Let the agent stand-in exec (the pane shell forks it).
+        for _i in $(seq 1 50); do
+            _kp=$("$WORK/kbin/tmux" list-panes -t k:kagent -F '#{pane_pid}' 2>/dev/null)
+            [[ -n "$_kp" ]] && pgrep -P "$_kp" >/dev/null 2>&1 && break
+            sleep 0.1
+        done
+        : > "$SENDLOG"
+        out=$(PATH="$WORK/kbin:$PATH" runk "$NA" --message 'quit please'); rc=$?
+        ck  "K4 a live pane running a single-key reader, no agent in its tree → REFUSED rc 1" "$rc" "1"
+        ckc "K4b …naming the missing evidence" "$out" "no claude/codex process in the pane tree"
+        ck  "K4c …and 0 sends reached the transport" "$(command grep -c . "$SENDLOG" | tr -d ' ')" "0"
+        ck  "K4d …and the reader consumed no key" "$([[ -e "$WORK/k-read" ]] && echo read || echo untouched)" "untouched"
+        : > "$SENDLOG"   # K5 counts only its own send
+        out=$(PATH="$WORK/kbin:$PATH" runk kagent --message hi); rc=$?
+        ck  "K5 CONTROL a pane whose tree runs an agent (codex) binary passes the gate → sent" \
+            "$(command grep -c '^t1 ' "$SENDLOG" | tr -d ' ')" "1"
+        : > "$SENDLOG"
+        out=$(PATH="$WORK/kbin:$PATH" runk k-no-such-window --message hi); rc=$?
+        ck  "K6 a window name tmux does not know → REFUSED rc 1" "$rc" "1"
+        ckc "K6b …saying so" "$out" "no tmux window named k-no-such-window"
+    fi
+    nx_tmux_fixture_stop_servers
+fi
+
 # ── the assertion COUNT, compared EXACTLY (your-org/nexus-code#821 axis B) ──
 # A suite can lose assertions silently — an arm that stops running still
 # reports a clean green. A FLOOR does not catch that; only an exact comparison
 # does. Update this number deliberately when adding an arm; a mismatch is a
 # red, not a warning.
-EXPECTED_ASSERTIONS=60   # +1 at #1724: B4b (nothing was sent)
+EXPECTED_ASSERTIONS=73   # +1 at #1724: B4b (nothing was sent); +13 at #1962: PART K
 _run_total=$(( PASS + FAIL ))
 assert_eq "assertion count is exactly what this suite declares" "$_run_total" "$EXPECTED_ASSERTIONS"
 

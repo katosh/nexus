@@ -99,8 +99,8 @@ fi
 # OTHER FILES THAT MUST CARRY THE PATTERN EXEMPT BY MARKER, NOT BY FILENAME
 # (your-org/nexus-code#804). The self-exclusion above is a filename allowlist of
 # exactly one, and it stops working the moment a SECOND file legitimately needs
-# the literal — which `#804` produced: `test-claude-md-ancestor-timeline.sh`
-# executes the trap against a fixture to prove the CLAUDE.md entry still holds,
+# the literal — which `#804` produced: a suite (since deleted)
+# executed the trap against a fixture to prove a doc entry still held,
 # so the hazardous form is its subject matter. Widening the filename list is the
 # erosion this repo warns about elsewhere (`th_strip_heredocs`: "EXEMPT BY
 # MARKER, NOT BY FILENAME … applied to a scanner's own file, blinds the one file

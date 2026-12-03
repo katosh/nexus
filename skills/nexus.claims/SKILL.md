@@ -1,5 +1,5 @@
 ---
-description: "You are about to PUBLISH A CHECKABLE CLAIM — a count, a `path:line`, a timeline across refs, a set membership, a 'nobody has done this' — in an issue, a PR body, a comment, a report or a skeptic verdict. Covers this workspace's dominant defect family (a tool answering confidently, at rc 0, in a shape that reads as normal), what provenance makes a number re-derivable, the merge-shape taxonomy behind a 'PRs merged' denominator, why a predicate over source text for a runtime property must state which direction it errs in, and the cross-checks that agree with themselves and therefore verify nothing."
+description: "Before you publish a checkable claim (a count, a `path:line`, a timeline across refs, a merge denominator, an absence) in an issue, PR, comment, report or verdict: provenance and the cross-checks that actually verify."
 ---
 
 # nexus.claims — publishing a number somebody could check
@@ -32,6 +32,10 @@ well each survives review:
 **A stale number is the quietest member and is not in the table**,
 because it is not produced by a wrong tool at all: it is a correct
 measurement, carried across a change to one of its inputs.
+
+**A cluster SHARE is a count produced by its boundaries**: cross-tab the
+clusters against a second axis and carry the MERGE LADDER with the leaf
+(18% alone, 37% with its sibling, 49% with two more).
 
 ## Provenance — what makes a number re-derivable
 
@@ -89,6 +93,13 @@ Two detectors, both cheap, neither run at the time:
   against a suite declaring `27` is falsifiable with no tooling at all.
 - **Re-fetch immediately before quoting**, not once at session start —
   above all for a population your own actions have since joined.
+  **Caveat, when re-fetching to double-check a measurement of one object:**
+  that only works if the identifier selects the object you measured. For an
+  ignored job id, `latest`, a branch ref or a mutable URL (the
+  `gh run view --job` case in `nexus.bot`) the re-fetch is a different
+  measurement: keep the first bytes with their fetch time and compare.
+- **Clock times come from a clock** (`date` or a tool's output), never
+  from felt pace, which runs ahead of wall time in a long session.
 
 ### The cross-check that agrees with itself
 
@@ -98,6 +109,11 @@ computed on the same unnamed tree: it confirms the two agree, never that
 either describes the ref being claimed. **Reconciled numbers need their
 ref stated exactly as hard as raw ones, and arguably harder, because
 agreement reads as verification.**
+
+**A compare over a fixed field list checks only the fields its author
+thought of**: an older builder dropped two fields from every item while a
+12-field compare printed "unchanged". Diff the union of keys, plant a
+dropped field that must fail, and refuse an empty expected value.
 
 ## A series across refs is a TIMELINE only if the refs form a chain
 
@@ -140,7 +156,8 @@ The positive control, recorded because it is the shape to copy:
 `CHANGELOG.md` across seven merges — and its refs ARE a linear
 first-parent chain into `dev`, every one an ancestor of the next. Its
 non-monotonic reading therefore stands. Per-merge against a first-parent
-walk is sound; comparing branch TIPS is not.
+walk is sound; comparing branch TIPS is not. Dating a ref move, a
+working-tree edit or a change TYPE: `reference/causes-and-boundaries.md`.
 
 ## The DENOMINATOR is a count too — merge shapes
 
@@ -296,6 +313,10 @@ than being wrong, because a reader who checks the citation cannot tell
 whether the claim or the pointer is at fault. Fix the citation, not just
 the claim.)
 
+A textual census can pin MEMBERSHIP, never PLACEMENT or CONTROL FLOW:
+try MOVING the thing before hardening the guard
+(`reference/own-instruments.md`).
+
 ## A zero out of a parse pipeline is a claim about YOUR INTERPRETER
 
 The worked case is `datetime.fromisoformat` on Python 3.6.9
@@ -355,6 +376,80 @@ bytes and updates its mtime, and your own `git push` writes
 `refs/remotes/origin/<branch>` without fetching anything. Neither is a
 fetch time. `git fetch` first, or scope the claim to a sha and a date.
 See `<your-org>/nexus-code#814`.
+
+The converse holds too: a sha `cat-file -e` cannot resolve may be gc'd or
+never fetched locally while the forge still serves it. Before "that
+commit no longer exists", ask the API
+(`gh api repos/O/R/commits/<sha> --jq .sha`).
+
+## A Slurm disk counter is not a byte count until a control says so
+
+`sacct`'s `MaxDiskWrite` and `MaxDiskRead` are SAMPLED, per step, by the
+job-accounting plugin, and on this cluster they miss in BOTH directions
+(<your-org>/nexus-code#1955 item 7). `jobacct_gather/linux`,
+`JobAcctGatherFrequency=60`, Slurm 26.05, 2026-10-24. Rows 1-2 are as REPORTED
+on #1955, with no job id, and were not re-measured; rows 3-4 are known-bytes
+controls (jobs 1000104 and 1000105, four steps):
+
+| step | known bytes | `MaxDiskWrite` | `MaxDiskRead` |
+|---|---|---|---|
+| a 12-min project job (reported) | >= 7.54 GB written, 10.63 GB read | 7.34 GB (UNDER, >= 2.7%) | 11.90 GB (passed) |
+| another (reported) | 71.4 MB written | 50.2 MB (UNDER, 30%) | — |
+| 1000104.0-2: three 10-16 s steps, 512 MiB each (NFS write, local write, NFS `O_DIRECT` read) | 512 MiB per step | **0** | **0** |
+| 1000105.0: one 3-min step, 8 x 64 MiB `dd` from `/dev/zero` to NFS, 15 s apart | 512 MiB written (`TRESUsageOutTot` fs/disk = 524288K, exact), no file read | 554.6 MB (OVER, 3.3%) | 604.7 MB, for 512 MiB of `/dev/zero` reads |
+
+The third row is the sampling interval: a step shorter than the gather
+frequency is never sampled. The fourth reads slightly ABOVE the truth on its
+one sampled step, and its read counter reports "disk" for a step that read no
+file: it counts `dd`'s reads of `/dev/zero`, character I/O, as disk reads
+(`TRESUsageInTot` fs/disk = 537,175,177 B: the 512 MiB plus 0.3 MB). So,
+on n = 4 measured steps plus 2 reported jobs, a figure from these counters is
+neither a floor nor a ceiling: the misses that matter are UNDER (zero on short
+steps, up to 30% short in the reports), the one over-count is small, and the
+read counter cannot tell a device read from a file read.
+
+**Before you publish one, put a KNOWN-BYTES positive control in the same job
+and the same step shape** (a file of known size written and read back, timed
+past the gather frequency), and say how the counter did on it. Better, measure
+the bytes yourself: the output files' sizes, `du` before and after, or the
+worker's own `/proc/self/io`. Read your cluster's cadence first:
+`scontrol show config | grep -E 'JobAcctGather(Type|Frequency)'`.
+
+**Spawned pool workers are invisible to the step's counters**: a
+`ProcessPool(spawn)` job hashing 22.9 GB showed `TotalCPU` 7 s. For
+parquet the known-bytes control is the selected columns'
+`total_compressed_size`, not the file size.
+
+## A value in a message comes from output, never from memory
+
+The commonest recurring defect in long sessions: a sha, job id, node,
+timestamp or per-file count written from recall. A seen prefix feels like
+the whole value (recorded: an invented 64-hex tail, a pin one digit off,
+a job id guessed as "the next number", `+47/-4` after a `--stat`).
+
+- **Substitute, never type.** `id=$(sbatch --parsable …)`,
+  `H=$(git rev-parse HEAD)`, counts from `git diff --numstat`, times from
+  `$(date -u +%FT%TZ)`; generate table rows by a loop over output.
+  Abbreviating is typing too.
+- **Never put the producer and the message quoting it in one tool
+  batch.** Whatever is written there is fabricated: run, read, THEN send.
+- **Check every hex run of 8+ characters** (`[0-9a-f]{8,}`) against the
+  real values; a length-anchored check misses a mangled hash.
+- **Capture your own commit at once** (`git commit … && C=$(git rev-parse
+  HEAD)`): after a merge, `git log --no-merges -1` frequently returns someone else's.
+  Cite a sha with its subject and its FORM (bytes of which path).
+- **After a push, quote the `ls-remote` line.** Never rebase past a cited
+  sha; if it happened, tag each one now off-branch.
+
+## More hazards (reference files)
+
+- `reference/causes-and-boundaries.md`: before naming a CAUSE; the
+  boundary of a closure, absence or "does not touch X" claim; a record,
+  scope or gate; which code produced a result and when it changed;
+  premises; hedges and corrections.
+- `reference/own-instruments.md`: your own check is the least-reviewed
+  code in the room (what it reads, what it could have seen, why it must
+  never act).
 
 ## See also
 

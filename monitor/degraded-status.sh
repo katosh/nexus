@@ -11,6 +11,10 @@
 #             delivered or refused. This is where a note the orchestrator pane
 #             REFUSED (an operator draft in the box) can still be read.
 #   probe:    degraded-probe.sh over the registered surfaces, run now.
+#   recent:   the watcher's own incident rows (remounts, blips, outages) of the
+#             last 24 h, from fs-incidents.jsonl and its off-tree buffer
+#             (your-org/nexus-code#1923). History only: it never moves the exit
+#             code, because a blip that already healed is not an outage now.
 # plus the relocation pointer `ng degraded enter` writes, when one is in force.
 # A watcher that last said `degraded` while the probe now says OK has not yet
 # run its next cycle; the line says so rather than picking one.
@@ -91,6 +95,68 @@ echo "probe:"
 NEXUS_ROOT="$root" NEXUS_STATE_DIR="$STATE_DIR" bash "$_self_dir/degraded-probe.sh" --timeout "$timeout_s" | sed 's/^/  /'
 prc=${PIPESTATUS[0]}
 
+# RECENT INCIDENTS (your-org/nexus-code#1923). A read-only blip shorter than the
+# watcher's loop period heals before anything here can probe it: on 2026-10-22
+# a deploy died on EROFS at 12:37:07, between remount checks at 12:26:06 and
+# 12:46:54 (the loop period was 379-740 s at load ~200), and this verb printed
+# nothing, although the watcher HAD recorded both remounts. Its record is the
+# only trace a healed blip leaves, so it is shown. Another process's errno is
+# not observable from here at all; a remount row brackets WHEN the blip fell
+# (`last_ok` .. `detected`), never its length.
+_rw="${NEXUS_DEGRADED_RECENT_SECONDS:-86400}"; [[ "$_rw" =~ ^[0-9]+$ ]] || _rw=86400
+echo "recent (last ${_rw}s, the watcher's incident record):"
+_pend=$(_fs_incident_pending_dir 2>/dev/null) || _pend=""
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$_rw" "$STATE_DIR/fs-incidents.jsonl" "${_pend:+$_pend/fs-incidents.jsonl}" <<'PY' | sed 's/^/  /'
+import json, os, sys, time
+win = int(sys.argv[1]); now = time.time(); rows = []; bad = 0; read_any = False
+KEYS = ("detected", "recovered", "onset_before", "onset", "at", "ts")
+for i, f in enumerate(sys.argv[2:]):
+    if not f or not os.path.exists(f):
+        continue
+    try:
+        fh = open(f)
+    except OSError as e:
+        print("could not read %s: %s" % (f, e.strerror)); continue
+    read_any = True
+    with fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                bad += 1; continue
+            if not isinstance(d, dict):
+                bad += 1; continue
+            t = next((d[k] for k in KEYS if isinstance(d.get(k), (int, float))), None)
+            if t is None or now - t > win:
+                continue
+            rows.append((t, d, i == 1))
+if not read_any:
+    print("no incident record (fs-incidents.jsonl absent): nothing the watcher noticed is on file")
+elif not rows:
+    print("none recorded")
+rows.sort(key=lambda r: r[0])
+for t, d, buffered in rows[-20:]:
+    ev = d.get("event", "?")
+    extra = []
+    if ev == "fs-remount":
+        lo = d.get("last_ok")
+        extra.append("since last good probe %s" % (time.strftime("%H:%M:%S", time.localtime(lo)) if isinstance(lo, (int, float)) and lo > 0 else "?"))
+        extra.append("sentinel %s -> %s" % (d.get("sentinel_was", "?"), d.get("sentinel_now", "?")))
+        if d.get("context") == "watcher heartbeat ticker":
+            extra.append("seen by the heartbeat ticker")
+    elif isinstance(d.get("duration_seconds"), (int, float)):
+        extra.append("%ss" % d["duration_seconds"])
+    print("%s  %s%s%s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)), ev,
+                          ("  " + "; ".join(extra)) if extra else "", "  (buffered off-tree)" if buffered else ""))
+if len(rows) > 20:
+    print("(%d earlier row(s) in the window not shown)" % (len(rows) - 20))
+if bad:
+    print("%d unparseable row(s) skipped" % bad)
+PY
+else
+    echo "  python3 unavailable: cannot list the incident record"
+fi
 if [[ "$wmode" == degraded && "$prc" == 0 ]]; then
     echo "note: the watcher's last word is DEGRADED but every surface probes OK now; the watcher clears it on its next cycle."
 fi

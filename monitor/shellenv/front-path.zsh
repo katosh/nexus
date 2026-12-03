@@ -66,13 +66,16 @@ if [ -n "${NEXUS_ROOT:-}" ]; then
     _nx_locals="${NEXUS_LOCALS:-$NEXUS_ROOT/locals}"
     # Prepend in reverse of the desired final order, so the LAST prepend wins the
     # very-front slot. Final order:
-    #   ghwrap : notifywrap : pipwrap : tmuxwrap : locals/bin : …
-    [ -d "$_nx_locals/bin" ] && path=("$_nx_locals/bin" $path)
+    #   ghwrap : notifywrap : pipwrap : tmuxwrap : uvwrap : locals/bin : …
+    # `locals` in NEXUS_PATH_FRONT_OFF keeps a caller's stub ahead (#1925).
+    [ -d "$_nx_locals/bin" ] && ! _nx_front_off locals && path=("$_nx_locals/bin" $path)
     # Board-lethal tmux-kill guard (monitor/tmuxwrap) — your-org/nexus-code#892.
     # Refuses ONLY a positively-lethal kill against the board socket; every other
     # tmux call, including the hot `list-windows`/`display-message` path, passes
     # straight through. Fronted BEFORE pipwrap/notifywrap/ghwrap so those keep
     # the very-front slots.
+    # uv link-mode guard (monitor/uvwrap, your-org/your-nexus#541). Behind tmuxwrap.
+    [ -x "$NEXUS_ROOT/monitor/uvwrap/uv" ] && ! _nx_front_off uvwrap && path=("$NEXUS_ROOT/monitor/uvwrap" $path)
     [ -x "$NEXUS_ROOT/monitor/tmuxwrap/tmux" ] && ! _nx_front_off tmuxwrap && path=("$NEXUS_ROOT/monitor/tmuxwrap" $path)
     [ -x "$NEXUS_ROOT/monitor/pipwrap/pip" ] && ! _nx_front_off pipwrap && path=("$NEXUS_ROOT/monitor/pipwrap" $path)
     [ -x "$NEXUS_ROOT/monitor/notifywrap/sandbox-notify" ] && ! _nx_front_off notifywrap && path=("$NEXUS_ROOT/monitor/notifywrap" $path)

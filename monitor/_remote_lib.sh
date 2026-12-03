@@ -66,7 +66,7 @@ _remote_bind_address()  { _remote_cfg monitor.remote.bind_address   MONITOR_REMO
 # every operator's clone. The agent-sandbox shares the HOST network namespace,
 # so `bind_address:port` is a host-global resource on a shared HPC node: two
 # operators who both enable the channel contend for one socket, first-to-bind
-# wins, and the loser's supervisor can never start. Measured on clusterk87 with
+# wins, and the loser's supervisor can never start. Measured on node03 with
 # TWO foreign endpoints already up (`:22022`, `:22080`, both `uid:65534` — outside
 # this container's user+pid namespace). This is `#609` Defect 2, whose "at
 # minimum" remedy (refuse-to-enable + identity-aware health) shipped and whose
@@ -1069,6 +1069,9 @@ sandbox is the real boundary). You MAY:
   request fetch <id> status                                           YOUR request's state
   policy                                                              show this notice
   attach                                                              read-only tmux view ($attach)
+OFF unless this sandbox's operator granted transfer to YOUR KEY:
+  file put <slug> [--sha256 H] < data | file list | file rm <slug>   upload DATA (never executed)
+  repo init <name> | repo list                                        bare repos; then git push/pull
 You may NOT open a shell or run arbitrary commands; reads are confined to
 your own round-trip.
 
@@ -2471,6 +2474,24 @@ USAGE — you are the CONTROLLER; you pull, the channel answers:
   # received BEFORE the id line — compare with your local sha256sum and
   # re-file on mismatch (a mismatch means a truncated/partial transfer).
 
+FILES AND REPOS — OFF unless this sandbox's operator granted transfer to YOUR
+KEY (a refusal with exit 15 says it is off; ask your own operator). Uploads are
+DATA: nothing here executes them or acts on them on its own. A worker uses one
+only when a request of yours names it, so name it (e.g. "see file report.pdf").
+  # Upload (≤ the per-file limit and your quota; never replaces an existing
+  # name). Prints  sha256=… bytes=… slug=… . Pass your own digest and the
+  # server refuses a truncated transfer instead of storing it:
+  $connect file put report.pdf --sha256 \$(sha256sum < report.pdf | cut -d' ' -f1) < report.pdf
+  $connect file list
+  $connect file rm report.pdf
+  # A bare repo in YOUR namespace, then plain git over this same channel.
+  $connect repo init myproj
+  export GIT_SSH_COMMAND="ssh -i ~/.ssh/nexus-remote ${_REMOTE_EP_JUMP}$_REMOTE_EP_SSH_OPTS"
+  git push ssh://$user@$endpoint:$port/myproj.git main
+  git clone ssh://$user@$endpoint:$port/myproj.git
+  # The path names a repo you created with \`repo init\`, nothing else; no
+  # server-side hooks ever run, pushes are fsck-checked and size-bounded.
+
 NO CLIENT ACK NEEDED — you only READ. There is deliberately no \`request ack\`
 verb, and you never need one. The orchestrator acknowledges your request on ITS
 side (by replying), which is exactly what stops it re-surfacing. Your entire job
@@ -2830,6 +2851,45 @@ _remote_truthy() {
     case "$1" in true|TRUE|True|1|yes|on) return 0 ;; *) return 1 ;; esac
 }
 _remote_allow_attach() { _remote_truthy "$(_remote_allow_attach_raw)"; }
+
+# ── file + repo transfer (your-org/nexus-code#1963) ───────────────────
+# OFF unless the sandbox operator grants it PER CLIENT KEY. The grant is a
+# `<principal> <SHA256:fingerprint>` line in principals_dir/transfer-grants
+# (`ng remote transfer grant`), and the forced command checks it against the
+# key sshd reports for THIS session (ExposeAuthInfo → $SSH_USER_AUTH). There
+# is deliberately no config flag that enables it for everyone: a re-keyed or
+# newly enrolled client starts with transfer off.
+_remote_transfer_grants_file() { printf '%s/transfer-grants' "$(_remote_principals_dir)"; }
+
+# Where uploads and repos live: <store>/<principal>/{files,repos,.meta}.
+# Default <state>/remote, resolved like request-channel.sh resolves the
+# inbox's state dir, so data lands beside the requests that name it.
+_remote_transfer_store_dir() {
+    local d
+    d=$(_remote_cfg monitor.remote.transfer_store_dir MONITOR_REMOTE_TRANSFER_STORE_DIR "")
+    if [[ -z "$d" ]]; then
+        if [[ -n "${NEXUS_STATE_DIR:-}" ]]; then
+            d="$NEXUS_STATE_DIR/remote"
+        elif [[ -n "${NEXUS_ROOT:-}" ]]; then
+            d="$NEXUS_ROOT/monitor/.state/remote"
+        else
+            local root=""
+            [[ -x "$_REMOTE_CFG" ]] && root=$("$_REMOTE_CFG" nexus.root "" 2>/dev/null)
+            if [[ -n "$root" ]]; then d="$root/monitor/.state/remote"
+            else d="$_remote_lib_dir/.state/remote"; fi
+        fi
+    fi
+    case "$d" in "~"|"~/"*) d="$HOME/${d#\~/}";; esac
+    printf '%s' "$d"
+}
+
+# Limits, all bytes or counts; the helper refuses a non-positive integer.
+_remote_transfer_max_file_bytes() { _remote_cfg monitor.remote.transfer_max_file_bytes MONITOR_REMOTE_TRANSFER_MAX_FILE_BYTES 67108864; }
+_remote_transfer_quota_bytes()    { _remote_cfg monitor.remote.transfer_quota_bytes    MONITOR_REMOTE_TRANSFER_QUOTA_BYTES    536870912; }
+_remote_transfer_max_files()      { _remote_cfg monitor.remote.transfer_max_files      MONITOR_REMOTE_TRANSFER_MAX_FILES      1000; }
+_remote_transfer_max_repos()      { _remote_cfg monitor.remote.transfer_max_repos      MONITOR_REMOTE_TRANSFER_MAX_REPOS      20; }
+_remote_transfer_max_push_bytes() { _remote_cfg monitor.remote.transfer_max_push_bytes MONITOR_REMOTE_TRANSFER_MAX_PUSH_BYTES 268435456; }
+_remote_transfer_timeout()        { _remote_cfg monitor.remote.transfer_timeout        MONITOR_REMOTE_TRANSFER_TIMEOUT        1800; }
 
 # ── principal validation (un-spoofable provenance, §4.2 / §D.2) ────────
 # A principal names an authorized_keys entry; it becomes the request

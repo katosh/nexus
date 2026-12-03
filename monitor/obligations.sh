@@ -200,25 +200,27 @@ cmd_settle() {
         # F5). Both together select ONE edge: `resolve W --reviewer R` (#1848).
         [[ -n "$debtor" || -n "$creditor" ]] \
             || die "usage: obligations.sh settle <id> --reason \"…\"  |  settle (--debtor W | --creditor W) [--kind K] --reason \"…\""
-        local _id _d _c _k
+        local _id _d _c _k _st
+        _ol_load
         while IFS= read -r _id; do
             [[ -n "$_id" ]] || continue
             if [[ -n "$debtor" ]]; then
-                _d=$(obl_get "$STATE_DIR" "$_id" debtor)
+                _ol_get _d "$_id" debtor
                 [[ "$_d" == "$debtor" ]] || continue
             fi
             if [[ -n "$creditor" ]]; then
-                _c=$(obl_get "$STATE_DIR" "$_id" creditor)
+                _ol_get _c "$_id" creditor
                 [[ "$_c" == "$creditor" ]] || continue
             fi
             if [[ -n "$kind" ]]; then
-                _k=$(obl_get "$STATE_DIR" "$_id" kind)
+                _ol_get _k "$_id" kind
                 [[ "$_k" == "$kind" ]] || continue
             fi
             # Only settle what is still open. Re-settling a settled edge
             # would append a second, later settlement whose reason
             # overwrites the true one in the last-wins read.
-            [[ -n "$(obl_get "$STATE_DIR" "$_id" settled_at)" ]] && continue
+            _ol_get _st "$_id" settled_at
+            [[ -n "$_st" ]] && continue
             ids+=("$_id")
         done < <(obl_ids "$STATE_DIR")
         if (( ${#ids[@]} == 0 )); then
@@ -307,12 +309,13 @@ cmd_note() {
     else
         [[ -n "$debtor" ]] || die "usage: obligations.sh note <id> --text \"…\"  |  note --debtor W [--creditor W] --text \"…\""
         local _id _d _c
+        _ol_load
         while IFS= read -r _id; do
             [[ -n "$_id" ]] || continue
-            _d=$(obl_get "$STATE_DIR" "$_id" debtor)
+            _ol_get _d "$_id" debtor
             [[ "$_d" == "$debtor" ]] || continue
             if [[ -n "$creditor" ]]; then
-                _c=$(obl_get "$STATE_DIR" "$_id" creditor)
+                _ol_get _c "$_id" creditor
                 [[ "$_c" == "$creditor" ]] || continue
             fi
             ids+=("$_id")
@@ -379,6 +382,66 @@ cmd_reviews() {
     obl_reviews "$STATE_DIR" "$from" "$to" "$kind" "$since"
 }
 
+# _ol_load — the filter fields of EVERY record in ONE awk (your-org/nexus-code#1924).
+# `list`, `settle` and `note` used to fork an `obl_get` awk per field per record
+# BEFORE filtering, so their cost grew with the ledger's whole history: 560
+# records, 4,028 processes and 260 s for one `list --all --creditor` at load ~100,
+# past every 60 s bound that asks it (the #1852 F2 refusals). Same semantics as
+# obl_get: the LAST line of a key wins, and an empty value is empty. A record
+# the batch did not answer (an empty or unreadable file, or awk failing) is
+# absent from _OL_HAVE, and its caller reads it per field, exactly as before.
+# THAT FALLBACK IS SAID ON STDERR (skeptic F2 on #1948): it gives the right
+# answer at the old cost, so without a line nothing would show the batch had
+# stopped working. One `warn` when the whole batch fails, and one per record
+# the batch skipped although it is readable and non-empty.
+declare -gA _OL_D=() _OL_C=() _OL_K=() _OL_S=() _OL_HAVE=() _OL_WARNED=()
+_OL_BATCH=0 _OL_DIR=""
+_ol_load() {
+    _OL_D=(); _OL_C=(); _OL_K=(); _OL_S=(); _OL_HAVE=(); _OL_WARNED=(); _OL_BATCH=0
+    local rows id d c k st dir
+    dir=$(obl_dir "$STATE_DIR"); _OL_DIR=$dir
+    rows=$(find "$dir" -maxdepth 1 -type f -name '*.rec' -readable -print0 2>/dev/null \
+            | xargs -0 -r awk -F'\t' '
+                # A value holding the US separator would shift every later
+                # column (skeptic F1 on #1948: a live edge dropped from
+                # --creditor, the release-permitting direction). Such a record
+                # is NOT emitted, so its caller reads it with obl_get.
+                function emit() {
+                    if ((d c k st) ~ /\037/) return
+                    n = f; sub(/^.*\//, "", n); sub(/\.rec$/, "", n)
+                    printf "%s\037%s\037%s\037%s\037%s\n", n, d, c, k, st
+                }
+                FNR == 1 { if (f != "") emit(); f = FILENAME; d = c = k = st = "" }
+                $1 == "debtor" { d = $2 }     $1 == "creditor" { c = $2 }
+                $1 == "kind" { k = $2 }       $1 == "settled_at" { st = $2 }
+                END { if (f != "") emit() }' 2>/dev/null) || {
+        [[ -d "$dir" ]] && warn "the one-awk batch read of $dir failed; every record is read per field, the slow path (your-org/nexus-code#1924)"
+        return 0; }
+    while IFS=$'\037' read -r id d c k st; do
+        [[ -n "$id" ]] || continue
+        _OL_D[$id]=$d; _OL_C[$id]=$c; _OL_K[$id]=$k; _OL_S[$id]=$st; _OL_HAVE[$id]=1
+    done <<<"$rows"
+    _OL_BATCH=1
+    return 0
+}
+# _ol_get <var> <id> <debtor|creditor|kind|settled_at> — the batch value into
+# <var> with no fork; a record the batch did not answer is read with obl_get.
+_ol_get() {
+    if [[ -n "${_OL_HAVE[$2]:-}" ]]; then
+        case "$3" in
+            debtor)     printf -v "$1" '%s' "${_OL_D[$2]}"; return 0 ;;
+            creditor)   printf -v "$1" '%s' "${_OL_C[$2]}"; return 0 ;;
+            kind)       printf -v "$1" '%s' "${_OL_K[$2]}"; return 0 ;;
+            settled_at) printf -v "$1" '%s' "${_OL_S[$2]}"; return 0 ;;
+        esac
+    fi
+    if (( _OL_BATCH )) && [[ -z "${_OL_WARNED[$2]:-}" && -r "$_OL_DIR/$2.rec" && -s "$_OL_DIR/$2.rec" ]]; then
+        _OL_WARNED[$2]=1
+        warn "record $2 is not in the batch read (a value holding 0x1f?); reading it per field (your-org/nexus-code#1924)"
+    fi
+    printf -v "$1" '%s' "$(obl_get "$STATE_DIR" "$2" "$3")"
+}
+
 cmd_list() {
     local want_live=0 want_all=0 want_tsv=0 debtor="" creditor="" kind=""
     _argloop_prev_4=-1; while (( $# > 0 )); do (( $# != _argloop_prev_4 )) || _argloop_stuck "$1"; _argloop_prev_4=$#
@@ -401,11 +464,10 @@ cmd_list() {
     # time (_obl_flatten), so it cannot split a row; an empty subject is an
     # empty last field, never a missing one.
     (( want_tsv == 1 )) || printf '%-11s  %-18s  %-18s  %-16s  %s\n' STATE DEBTOR CREDITOR KIND ID
+    _ol_load
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
-        d=$(obl_get "$STATE_DIR" "$id" debtor)
-        c=$(obl_get "$STATE_DIR" "$id" creditor)
-        k=$(obl_get "$STATE_DIR" "$id" kind)
+        _ol_get d "$id" debtor; _ol_get c "$id" creditor; _ol_get k "$id" kind
         [[ -n "$debtor"   && "$d" != "$debtor"   ]] && continue
         [[ -n "$creditor" && "$c" != "$creditor" ]] && continue
         [[ -n "$kind"     && "$k" != "$kind"     ]] && continue

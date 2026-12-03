@@ -2,7 +2,7 @@
 # test-codex-busy-phases.sh — a REAL Codex worker through every busy phase the
 # skeptic probed (your-org/nexus-code#1640, skeptic F1/F2), as a regression
 # suite. Derived from the skeptic's sk-probe-busy-phases.sh / sk-probe-bgterm.sh
-# (report reports/codexharnesssk_2026-09-26_133401_codex-harness-skeptic.md).
+# (report reports/example-skeptic_2026-01-02_000000_codex-harness-skeptic.md).
 #
 # THE PROPERTY, per phase: while Codex is WORKING no sample may be
 # kill-authorised (bk_pane_kill_authorized — the allowlist retire uses), and

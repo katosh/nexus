@@ -1645,6 +1645,133 @@ $OUT"
 fi
 unset STUB_JOBS
 
+echo "== ng ci-attempts: a body-edit run SHADOWS the real one (#1885 item 11) =="
+#
+# Measured on #1883: after a PR body edit `gh pr checks` returned rc 0 while the
+# `tests` run 39199217393 at the same head was still in_progress, because the
+# `edited` run is fully SKIPPED and NEWEST. This verb reads every run at the
+# head sha. These cases pin that, and the two clearance rules added for it:
+# a required workflow (default tests.yml) must have a `success` run when the
+# audit did not run, and a non-skipped non-verdict run withholds the clearance
+# unless a NEWER run of its workflow succeeded. runs_json gives ids in list
+# order, so a later spec is the newer run.
+_cia() {  # _cia <label> <want-rc> <grep-or-""> <ref> [extra args --] <spec>…
+    local label="$1" want="$2" pat="$3" ref="$4"; shift 4
+    local -a extra=()
+    while (( $# )) && [[ "$1" != -- ]]; do extra+=("$1"); shift; done
+    [[ "${1:-}" == -- ]] && shift
+    runs_json "$#" "$@" > "$STUB_RUNS"
+    run_it "$ref" ${extra[@]+"${extra[@]}"}
+    if (( RC == want )) && { [[ -z "$pat" ]] || grep -qF -- "$pat" <<<"$OUT"; }; then
+        ok "$label"
+    else
+        bad "1885 $label" "expected rc $want${pat:+ and '$pat'}, got rc=$RC:
+$OUT"
+    fi
+}
+printf 'monitor/ng\n' > "$STUB_CHANGED"
+_cia "T40 PR: the shadow (skipped) beside the IN-FLIGHT tests run is NOT CLEARED (rc 3) — the #1883 shape" \
+    3 "it has not finished" 739 -- "tests.yml::in_progress" "tests.yml:skipped" "tests-slow-integration.yml:success"
+_cia "T41 PR: the shadow ALONE is a missing verdict (rc 4), named by the audit" \
+    4 "NO-VERDICT: tests.yml" 739 -- "tests.yml:skipped" "tests-slow-integration.yml:success"
+_cia "T42 sha: the shadow ALONE no longer clears — required workflow tests.yml has no success (rc 4)" \
+    4 "no run of the required workflow(s)" "$SHA" -- "tests.yml:skipped" "tests-slow-integration.yml:success"
+_cia "T43 sha: EVERY run skipped is not a clearance (rc 4; was rc 0, quantified over nothing)" \
+    4 "tests.yml at this head concluded \`success\`" "$SHA" -- "tests.yml:skipped" "tests-slow-integration.yml:skipped"
+_cia "T44 sha: the shadow beside the in-flight run is still NOT CONCLUDED (rc 3)" \
+    3 "it has not finished" "$SHA" -- "tests.yml::in_progress" "tests.yml:skipped"
+_cia "T45 sha CONTROL: the shadow beside the real green tests run clears (rc 0) — the rule keys on success, not on the shadow's presence" \
+    0 "every completed run at this head that RETURNED A VERDICT" "$SHA" -- "tests.yml:skipped" "tests.yml:success"
+_cia "T46 sha: a CANCELLED run with no newer success withholds the clearance (rc 4)" \
+    4 "docs.yml (cancelled, run 101)" "$SHA" -- "tests.yml:success" "docs.yml:cancelled"
+_cia "T47 sha: a cancelled run SUPERSEDED by a newer success of its workflow clears (rc 0) — the cancel-in-progress shape" \
+    0 "RETURNED A VERDICT" "$SHA" -- "tests.yml:success" "docs.yml:cancelled" "docs.yml:success"
+_cia "T48 sha: an OLDER success does not supersede a newer cancel (rc 4)" \
+    4 "docs.yml (cancelled, run 102)" "$SHA" -- "tests.yml:success" "docs.yml:success" "docs.yml:cancelled"
+_cia "T49 sha: --require-workflow none drops the rule for a head that needs no tests run (rc 0)" \
+    0 "RETURNED A VERDICT" "$SHA" --require-workflow none -- "tests.yml:skipped" "tests-slow-integration.yml:success"
+_cia "T50 sha: --require-workflow names the workflow it requires, replacing the default (rc 4, docs.yml named)" \
+    4 "docs.yml at this head concluded" "$SHA" --require-workflow docs.yml -- "tests.yml:success"
+OUT=$(PATH="$TMP/bin:$PATH" bash "$SCRIPT" "$SHA" --repo your-org/nexus-code --require-workflow 2>&1); RC=$?
+if (( RC == 2 )) && grep -qF -- '--require-workflow needs a workflow file name' <<<"$OUT"; then
+    ok "T51 --require-workflow with no value is refused (rc 2), never a silent default"
+else
+    bad "1885 T51" "expected rc 2 refusal, got rc=$RC: $OUT"
+fi
+
+echo "== ng pr merge verifies CI by DEFAULT, on the #1883 shadow, end to end (#1889 F1) =="
+#
+# T40 pins the VERB's answer on the #1883 shape. That protects a merge only if
+# the merge ASKS, and as #1885 shipped it the merge asked only under
+# --verify-ci, so a bare `ng pr merge` went straight to the PUT on exactly this
+# head. These cases drive the REAL `ng` through its PRODUCTION resolution of
+# the checker (no NG_CI_ATTEMPTS_CMD seam): a fixture nexus whose monitor/ holds
+# ng and SYMLINKS to the real ci-head-attempts.sh family, which resolves its
+# siblings by the dirname AS INVOKED (see SHADOW above). The `gh` in front of
+# this suite's stub answers only the two calls the merge itself makes, the PR
+# GET and the merge PUT, and logs every call so a PUT is countable.
+FN="$TMP/fake-nexus"
+( . "$_test_dir/watcher/_test_helpers.sh"; setup_fake_nexus "$FN" --repo your-org/nexus-code ) \
+    || { bad "1889 setup" "setup_fake_nexus failed"; FN=""; }
+if [[ -n "$FN" ]]; then
+    for _f in ci-head-attempts.sh ci-observed-runs.jq ci-attempt-history.sh ci-trigger-audit.py \
+              ci-run-execution.sh _merge_ref_base.sh; do
+        ln -sf "$_test_dir/$_f" "$FN/monitor/$_f"
+    done
+    mkdir -p "$TMP/mbin"
+    cat > "$TMP/mbin/gh" <<MGH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$TMP/merge-calls"
+case "\$*" in
+  *"-X PUT"*"/pulls/739/merge"*) printf '{"sha":"merged0001","merged":true}'; exit 0 ;;
+  "api /repos/your-org/nexus-code/pulls/739") printf '{"head":{"ref":"b","sha":"$SHA"}}'; exit 0 ;;
+esac
+exec "$TMP/bin/gh" "\$@"
+MGH
+    chmod +x "$TMP/mbin/gh"
+    _merge() {  # _merge <spec>… -- [ng args] → sets OUT, RC, PUTS
+        local -a specs=()
+        while (( $# )) && [[ "$1" != -- ]]; do specs+=("$1"); shift; done
+        [[ "${1:-}" == -- ]] && shift
+        runs_json "${#specs[@]}" "${specs[@]}" > "$STUB_RUNS"
+        : > "$TMP/merge-calls"
+        OUT=$(env -u NEXUS_ROOT -u NEXUS_CONFIG -u NG_CI_ATTEMPTS_CMD -u NEXUS_WORKER_WINDOW \
+                  NEXUS_STATE_DIR="$FN/monitor/.state" PATH="$TMP/mbin:$TMP/bin:$PATH" \
+                  bash "$FN/monitor/ng" pr merge 739 --repo your-org/nexus-code "$@" 2>&1)
+        RC=$?
+        PUTS=$(grep -c -e '-X PUT' "$TMP/merge-calls")
+    }
+    _merge "tests.yml::in_progress" "tests.yml:skipped" "tests-slow-integration.yml:success" --
+    if (( RC == 1 && PUTS == 0 )) && grep -qF 'REFUSED by --verify-ci (the default)' <<<"$OUT" \
+       && grep -qF 'exited 3' <<<"$OUT"; then
+        ok "T52 a BARE ng pr merge on the #1883 shadow is REFUSED (the checker said rc 3) and NO PUT is sent"
+    else
+        bad "1889 T52" "expected rc 1, 0 PUTs and the default's rc-3 refusal, got rc=$RC puts=$PUTS:
+$OUT"
+    fi
+    _merge "tests.yml:success" "tests.yml:skipped" "tests-slow-integration.yml:success" --
+    if (( RC == 0 && PUTS == 1 )) && grep -qF -- '--verify-ci CLEARED' <<<"$OUT"; then
+        ok "T53 CONTROL: the same bare merge with the tests run GREEN beside the shadow clears and merges (one PUT) — T52 is the verdict, not a merge that cannot succeed"
+    else
+        bad "1889 T53" "expected rc 0, 1 PUT and CLEARED, got rc=$RC puts=$PUTS:
+$OUT"
+    fi
+    # The log is emptied first so T54 reads ONLY its own row: a T52 regression
+    # that merged without verifying would write an opt-out row of its own, and
+    # T54 must not flip on that (measured with mutation-gate on the default).
+    : > "$FN/monitor/.state/action-log.jsonl"
+    _merge "tests.yml::in_progress" "tests.yml:skipped" "tests-slow-integration.yml:success" -- \
+        --no-verify-ci "operator-approved: CI blocked"
+    _nv=$(jq -r 'select(.event=="pr-merge-no-verify-ci") | .reason' "$FN/monitor/.state/action-log.jsonl" 2>/dev/null)
+    if (( RC == 0 && PUTS == 1 )) && [[ "$_nv" == "operator-approved: CI blocked" ]] \
+       && ! grep -q 'actions/runs?head_sha=' "$TMP/merge-calls"; then
+        ok "T54 --no-verify-ci <reason> merges the same head WITHOUT asking CI, and the opt-out is in the action log"
+    else
+        bad "1889 T54" "expected rc 0, 1 PUT, no runs read and a logged reason, got rc=$RC puts=$PUTS reason=[$_nv]:
+$OUT"
+    fi
+fi
+
 echo
 if (( FAIL == 0 )); then
     printf 'ALL TESTS PASSED (%d)\n' "$PASS"

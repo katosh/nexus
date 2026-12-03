@@ -401,7 +401,7 @@ def parse_workflow(path):
     (a push-only or schedule-only workflow gates no PR and is not audited).
     """
     try:
-        with open(path, "r") as fh:
+        with open(path, "rb") as fh:
             doc = yaml.safe_load(fh)
     except Exception as exc:
         raise Refusal("%s: unparseable (%s)" % (path, exc))
@@ -1112,20 +1112,22 @@ def audit(workflows_dir, base_ref, changed_files, observed, self_workflow):
         trig = parse_workflow(full)
 
         # --- self-integrity ------------------------------------------------
-        # The guard is only load-bearing while it is itself unfilterable. A
-        # future edit adding `branches:`/`paths:` to it would trigger-gap the
-        # trigger-gap detector out of existence, silently and permanently.
+        # The guard is only load-bearing while every PR to `main` reaches it. A
+        # `paths:` filter, or a `branches:` filter without `main`, would
+        # trigger-gap the trigger-gap detector out of existence.
         if self_workflow and name == self_workflow:
             if trig is None:
                 findings.append(("SELF-BROKEN", name,
                                  "the ci-signal workflow declares no "
                                  "pull_request trigger; it cannot guard anything"))
             else:
-                if trig["branches"] is not None:
+                # Since 2026-11-19 CI runs for base `main` only (operator, CI
+                # budget): a filter that admits `main` is the policy, not a gap.
+                if trig["branches"] is not None and not branch_matches(trig["branches"], "main"):
                     findings.append(("SELF-BROKEN", name,
-                                     "ci-signal declares `branches: %s` — the "
-                                     "guard must run on EVERY base or it shares "
-                                     "the blind spot it exists to detect"
+                                     "ci-signal declares `branches: %s`, which "
+                                     "excludes `main` — the guard must run on "
+                                     "every PR to `main`, where CI runs"
                                      % (trig["branches"],)))
                 if trig["paths"] is not None:
                     findings.append(("SELF-BROKEN", name,

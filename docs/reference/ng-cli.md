@@ -149,6 +149,7 @@ of a usage line.
 | `ng guards-for-diff` | which guards read the files you changed (pre-push) | [→](#ng-guards-for-diff) |
 | `ng upload <file>` | push asset to asset repo, print pinned URL | [→](#ng-upload) |
 | `ng wrap-up <n> <report>` | end-of-task hand-off (upload + comment + rocket + log + retain) | [→](#ng-wrap-up) |
+| `ng exception clear <window> <kind> --reason …` | orchestrator/operator only: clear a wrap-up `--declare-exception` row so `retire-preflight` releases the window | [→](#ng-wrap-up) |
 | `ng wrap-up-check <window>` | verify a worker's wrap-up obligations before closing | [→](#ng-wrap-up-check) |
 | `ng skeptic <sub>` | worker↔skeptic comms channel + nudge (delegator) | [→](#ng-skeptic) |
 | `ng skeptic-arm\|-obligations\|-evidence\|-orphans\|-disposition` | skeptic pending-marker bookkeeping | [→](#skeptic-bookkeeping-verbs) |
@@ -556,6 +557,7 @@ Merge a PR via REST. Prints the merge commit SHA.
 ```
 ng pr merge <n> [--squash|--merge|--rebase] [--sha <verified-head>]
                 [--base-sha <verified-base>|--verify-base]
+                [--verify-ci|--no-verify-ci <reason>]
                 [--delete-branch] [--repo <owner>/<name>]
 ```
 
@@ -586,6 +588,48 @@ moved *conflictingly*. It accepts a base that advanced and still merges
 check that fired on every merge would block the board every time the
 base moved during a review, and a gate that always fires is a gate
 somebody disables.
+
+**Checking CI at the merge, not before it (the default).** `gh pr checks`
+is not a CI verdict here. After a PR body or title edit, `tests.yml` runs again
+for the `edited` event with every job skipped, and that run is the newest at
+the head, so `gh pr checks` reports it. Measured on `#1883`: rc 0 while the
+real `tests` run at the same head was still `in_progress`
+(`<your-org>/nexus-code#1885`). So the verb runs `ng ci-attempts <n>` itself,
+right before the PUT, and merges only on its exit 0. That verb reads
+EVERY run at the head sha: a non-skipped run must be completed `success`, the
+expected bands must be present, and without the audit at least one `tests.yml`
+run must have succeeded. Any other exit (3 still running, 4 a missing or
+unconcluded verdict, 5 red, …) refuses the merge and quotes the verdict line.
+
+This is the DEFAULT (`<your-org>/nexus-code#1889`), unlike `--verify-base`. As
+`#1885` shipped it, the check ran only under `--verify-ci`, so a bare merge
+went straight to the PUT on exactly the `#1883` shape. `--verify-ci` is still
+accepted and changes nothing. To merge without the check (CI blocked by
+billing, a repo with no workflows), pass `--no-verify-ci <reason>`: the reason
+is required, and it is written to the action log as a
+`pr-merge-no-verify-ci` event naming the repo, PR and head BEFORE the PUT. If
+that write fails, the merge is refused. Passing both flags is a usage error
+(`64`).
+
+**A repo with NO CI refuses every bare merge.** On a repo with no workflows
+(the operator's asset repo, for one) `ng ci-attempts` exits `2` (cause
+undetermined, not a pass), so a bare `ng pr merge <n>` there refuses, by design:
+the verb cannot tell "no CI exists" from "CI did not report". Merge such a PR
+with `ng pr merge <n> --no-verify-ci "<reason>"`, a sentence saying why no
+check applies (`<your-org>/nexus-code#1893` S3). The reason must be words: a
+value that starts with `-` (`--no-verify-ci --squash`) or holds no word
+character is refused with `64`, because the audit row would otherwise record a
+flag name as the justification (S5).
+
+**A nexus-code PR to `dev` has no CI either** (since 2026-11-19, CI budget:
+every workflow runs for `main` only). Merge it with
+`ng pr merge <n> --no-verify-ci "<local job id and result>"`; the promotion PR
+from `dev` to `main` is where CI runs and where a bare `ng pr merge` applies.
+
+**A raw `gh pr merge` is UNGUARDED.** It checks no run at the head and pins no
+head; the PATH-front `gh` shim prints a warning to stderr and lets it run
+(`<your-org>/nexus-code#1893` S4). If you must use it, run
+`ng ci-attempts <n>` first and merge only on its exit `0`.
 
 A missing flag value is refused, not defaulted — `ng pr merge 42 --sha`
 exits **`64`** (EX_USAGE) rather than merging unpinned, and so does
@@ -774,9 +818,9 @@ link.
 | Path | When |
 |---|---|
 | `assets/<N>/<basename>` | `--issue N` is passed (e.g. `assets/13/fig.png`) |
-| `assets/reports/<basename>` | uploading from `reports/` |
-| `assets/general/<basename>` | everything else |
-| `<free-form>` | `--repo-path <path>` overrides the default placement |
+| `assets/<N>/<sub>/<basename>` | `--repo-path <N>/<sub>/<basename>` (must stay under `assets/<N>/`) |
+
+No `--issue` and no `--repo-path` is REFUSED (exit 8). **What may be committed:** only artefacts of ONE GitHub issue, under `assets/<issue-N>/` (figures, reports, rendered exports). No project code, run records, datasets, project docs or secrets: those belong in the project's own repo. `ng upload` without `--issue N` is REFUSED (exit 8). There is no size ceiling except GitHub's hard per-file limit (100 MiB = 104,857,600 bytes, measured at a symlink's target): a larger file is REFUSED (exit 9) before anything is staged; publish it as a release asset instead (`gh release create <tag> <file> --repo <asset repo> --latest=false`; ask the orchestrator first). See <your-org>/<your-nexus>#551.
 
 A `--repo-path` without a leading `assets/` gets one — every push
 lands under `assets/`.
@@ -815,12 +859,38 @@ acting); `7` REFUSED, wrong destination repository (the two rules
 above). Both `4` and `7` are decided before anything is staged and
 before any git verb runs.
 
+When `github.upload_scan_patterns` is set, every text source (no NUL byte,
+whatever its extension) is scanned first (`ng scan-print --check --normalised`);
+a hit refuses with `upload refused: scan positive`, exit 1, before any git work.
+A PNG, JPEG, GIF or WebP image is scanned as raw bytes (its tEXt/EXIF text);
+rendered pixels cannot be grepped, so ship a figure with its scanned SVG or
+caption text. An archive or other binary,
+PDF included, refuses.
+`ng wrap-up` uploads through this script. Unset by default.
+
 **Example**
 
 ```bash
 monitor/ng upload diagram.png --issue 13
 # → https://github.com/<your-org>/<your-instance>-nexus-assets/raw/<sha>/assets/13/diagram.png
 ```
+
+### `ng scan-print`
+
+Print a file only when a scan rule finds nothing in it
+(`monitor/scan-print.sh`).
+
+```
+ng scan-print [--check] [--normalised] <pattern-file> <file> [<first>[,<last>]]
+```
+
+Counts matching lines first (`grep -a -c -i -E -f`, whole file, whatever the
+range). Count 0: prints the range (`N` is line N only; no range prints the
+file), exit 0. Count above 0: stdout empty, stderr names the count and the
+file, exit 3. `--check` prints nothing. `--normalised` also counts on a copy
+with letters upper-cased and each `-`, space and U+2010 to U+2015 mapped to
+`_`. Exit 2: usage, unreadable file, no non-blank pattern line, bad range.
+It never prints a pattern or a matched line.
 
 ---
 
@@ -1003,7 +1073,7 @@ ng wrap-up <issue> <report-path>
           [--trigger-repo <owner>/<name>]
           [--comment-body-file <path> | --no-comment]
           [--allow-stub]
-          [--guards | --no-guards-preflight] [--strict-guards]
+          [--guards] [--strict-guards]
           [--retain <reason> | --no-retain]
           <skeptic flags — see below>
 
@@ -1019,7 +1089,7 @@ ng wrap-up --explain [<window>]
 **Skeptic flags** — producer side (the worker being reviewed):
 
 ```
-[--skeptic-decision require|deny --skeptic-rationale <why>]
+[--skeptic-decision require|deny|satisfied --skeptic-rationale <why>]
 [--skeptic-waive <reason>]
 [--skeptic-satisfied --skeptic-satisfied-by <report-path|sha256>]
 [--skeptic-contradicted <what>]
@@ -1063,6 +1133,18 @@ invoking tmux window; off-tmux runs are recorded under `_no-window`.
 A run that exits from inside a parse refusal leaves a record without an
 `rc:` footer, and `--last` says so.
 
+**Declared exceptions.** `--declare-exception "<fanout|async|disposition>: <why>"`
+(repeatable) turns the matching refusal (Step 0e fan-out count, Step 0c
+unsettled async waits, Step 0d disposition conflict) into a WARNING: the
+wrap-up proceeds, the link comment gains a "Declared exceptions" block, and
+one row per kind (kind, timestamp, why, what was left uncleared) is written
+to `monitor/.state/declared-exceptions/<window>.tsv`. `retire-preflight`
+(check 1e) refuses the window while any row remains; clear one with
+`ng exception clear <window> <kind> --reason "<why>"` (logged as
+`exception-cleared`). Clearing is the orchestrator's or operator's: it is
+refused when `NEXUS_WORKER_WINDOW` is set, like `ng skeptic resolve`. If the row
+cannot be written, the refusal stands. No declaration, no change: the refusals are as before.
+
 **Steps**
 
 0. **Pre-flight `ng report-check`** — refuse stubs (`--allow-stub`
@@ -1077,7 +1159,9 @@ A run that exits from inside a parse refusal leaves a record without an
    upload/comment/rocket/log) when:
    - an `auto`-mode worker reaches wrap-up **undecided** and
      `monitor.skeptic.enforce_auto_decision` is on — record a choice
-     with `--skeptic-decision require|deny --skeptic-rationale "<why>"`;
+     with `--skeptic-decision require|deny|satisfied --skeptic-rationale "<why>"`
+     (`satisfied` only when a verdict or resolution is already on the
+     window's ledger and nothing is outstanding, #1889);
    - a `require`-mode worker tries `--skeptic-decision deny` (the
      requirement is mandatory; only an operator may release it);
    - `--skeptic-waive` is attempted from inside a worker context
@@ -1143,12 +1227,13 @@ A run that exits from inside a parse refusal leaves a record without an
    [`ng guards-for-diff`](#quick-reference)'s selector and names every
    selected guard the report never mentions. **Advisory by default**;
    `--strict-guards` turns an unreported selection into a refusal
-   (return 1). It is expensive (~80 s measured), so the automatic arm
-   fires only for a wrap-up that plainly describes nexus-code work —
-   cwd inside a repository carrying `monitor/guards-for-diff.sh`
-   **and** the report under the primary's reports corpus. `--guards`
-   forces it; `--no-guards-preflight` or `NG_WRAPUP_GUARDS_PREFLIGHT=0`
-   skips it. Every non-selector outcome (selector exit `2`/`3`, the
+   (return 1; implies `--guards`). It is expensive (80-600 s measured)
+   and advisory, so it is **opt-in**: it runs only with `--guards` or
+   `--strict-guards`. `NG_WRAPUP_GUARDS_PREFLIGHT=0` skips it even then;
+   `--no-guards-preflight` is an accepted no-op. A missing skeptic
+   decision (auto mode, enforce on) is refused *before* this step and
+   before any network call, with the same text and exit code as before.
+   Every non-selector outcome (selector exit `2`/`3`, the
    `NG_WRAPUP_GUARDS_TIMEOUT` expiry, a missing binary) prints
    **UNMEASURED / not a clearance** and returns 0 — it never converts
    "could not look" into "looked and it was fine".

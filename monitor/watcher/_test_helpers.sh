@@ -692,8 +692,7 @@ th_kill_own_child() {
 #     test-zsh-modifier-lint). Harmless for a reason that has nothing to do
 #     with the `/` guard, which an earlier draft credited: a caller standing
 #     in `$REPO_ROOT` is never standing in the mktemp root it passes.
-#   * EIGHT cd into a real mktemp fixture dir (test-claude-md-ancestor-timeline
-#     `$FIX`, test-claude-md-count-provenance `$FIX`, test-force-push-check
+#   * SIX cd into a real mktemp fixture dir (test-force-push-check
 #     `$TMP`, test-infra-review-recursion `$T`, test-respawn-loop-integration
 #     `$F`, test-tmux-lookup-sigpipe `$PTMP`, and both
 #     test-integration/*.sh `$HARNESS_DIR`). These are the ones that WOULD
@@ -1515,8 +1514,26 @@ fi
 # trap, so this installs one only when none exists at source time, and
 # `th_trap_exit` below chains for suites that want both. run-tests.sh closes
 # the rest of the gap by giving every suite a private TMPDIR it deletes.
+# HEARTBEAT LOCK FILES STAY OUT OF /dev/shm (your-org/nexus-code#1943).
+# monitor/_hb_rmw.sh takes its flock on `/dev/shm/nexus-hb-locks-<uid>/…` and
+# never removes the file, because unlinking a flock file another process holds
+# open splits the lock (the #1935 race). Suites whose heartbeat lives in a temp
+# state dir therefore left one file per run there: 612 counted by the bundle-43
+# skeptic, 2358 on 2026-11-02. So a suite that has not chosen a lock dir gets one
+# under its own TMPDIR (run-tests.sh gives each suite a private, reaped TMPDIR),
+# removed again by the reaper below when the suite's trap still runs it. Every
+# process of one suite inherits the export, so locking within the suite is
+# unchanged. A suite that tests the default path unsets it (test-hb-rmw.sh).
+if [[ -z "${NEXUS_HB_LOCK_DIR:-}" ]]; then
+    _TH_HB_LOCK_DIR="${TMPDIR:-/tmp}/th-hb-locks-$$"
+    export NEXUS_HB_LOCK_DIR="$_TH_HB_LOCK_DIR"
+fi
 _th_reap_own_tmp() {
     rm -f "${_TH_LEDGER:-}" "${_TH_PORTS_FILE:-}" 2>/dev/null || true
+    # Only the dir THIS file chose, and only by its exact name.
+    [[ -n "${_TH_HB_LOCK_DIR:-}" && "$_TH_HB_LOCK_DIR" == */th-hb-locks-"$$" ]] \
+        && rm -rf -- "$_TH_HB_LOCK_DIR" 2>/dev/null
+    return 0
 }
 # th_trap_exit <command> — append <command> to the EXIT trap without losing
 # whatever handler is already installed (the helper's reaper, or the suite's).
@@ -2245,21 +2262,4 @@ th_assert_stub_reached() {
     printf '  FAIL: %s\n' "ISOLATION CONTROL — the code under test would reach ${got:-<nothing>}, not this fixture's stub $want; every assertion about recorded $tool calls below is about THAT binary (your-org/nexus-code#1188)" >&2
     _th_fail
     return 1
-}
-
-# ── CLAUDE.md BLOCK COVERAGE BOUNDARY (your-org/nexus-code#1239) ────────────
-#
-# th_claude_md_block_coverage MARKER...
-#
-# Print, in THIS suite's own output, how much of the CLAUDE.md entry the
-# named block(s) sit in is actually executed by a fenced block — and how much
-# is UNCHECKED prose. One line per marker, asserting nothing: its job is to
-# stop a green from being read as coverage of the paragraph a reader acts on.
-# The arithmetic lives in `claude-md-block-coverage.sh` (shared with the
-# aggregate report in `test-claude-md-block-coverage.sh` §3), so the two
-# cannot drift apart. Call it AFTER `gp_handle "$@"` in a suite that declares
-# a population — `gp_handle` exits on `--population` and anything printed
-# before it is read as a population row.
-th_claude_md_block_coverage() {
-    bash "$(dirname "${BASH_SOURCE[0]}")/claude-md-block-coverage.sh" "$@" 2>/dev/null || true
 }

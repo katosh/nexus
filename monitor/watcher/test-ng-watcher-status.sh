@@ -338,20 +338,24 @@ sd=$(setup_state sched-live --heartbeat live)
 # Seed a watcher-scheduler.jsonl that simulates a tick's worth of
 # fires. Two ticks: the second tick is the one that "last" wins for
 # each task. Includes both sync and async-done phases to verify the
-# extractor sees both shapes.
+# extractor sees both shapes. The async-done rows carry the trailing `load1`
+# key (a number, and `null` when /proc/loadavg was unreadable;
+# your-org/nexus-code#1953 item 6), which the extractor must read past.
 cat > "$sd/watcher-scheduler.jsonl" <<'JSONL'
 {"ts":"2026-05-22T07:00:00-07:00","task":"heartbeat","rc":0,"elapsed_ms":12,"next_fire":1779462005,"phase":"sync"}
 {"ts":"2026-05-22T07:00:00-07:00","task":"target_window","rc":0,"elapsed_ms":50,"next_fire":1779462002,"phase":"sync"}
 {"ts":"2026-05-22T07:00:00-07:00","task":"snapshot_local","rc":0,"elapsed_ms":0,"next_fire":1779462030,"phase":"async-start"}
-{"ts":"2026-05-22T07:00:01-07:00","task":"snapshot_local","rc":0,"elapsed_ms":1000,"next_fire":1779462030,"phase":"async-done"}
+{"ts":"2026-05-22T07:00:01-07:00","task":"snapshot_local","rc":0,"elapsed_ms":1000,"next_fire":1779462030,"phase":"async-done","load1":null}
 {"ts":"2026-05-22T07:00:01-07:00","task":"compose_emit","rc":0,"elapsed_ms":0,"next_fire":1779462060,"phase":"async-start"}
-{"ts":"2026-05-22T07:00:02-07:00","task":"compose_emit","rc":0,"elapsed_ms":2000,"next_fire":1779462060,"phase":"async-done"}
+{"ts":"2026-05-22T07:00:02-07:00","task":"compose_emit","rc":0,"elapsed_ms":2000,"next_fire":1779462060,"phase":"async-done","load1":97.25}
 JSONL
 run_ng out err rc "$sd" watcher-status --scheduler
 assert_eq        "exit 0 on --scheduler with telemetry"  "$rc" "0"
 assert_contains  "scheduler header (telemetry path)"     "$out" "scheduler: telemetry"
 assert_contains  "compose_emit listed"                   "$out" "compose_emit"
 assert_contains  "compose_emit shows last-fire phase"    "$out" "phase=async-done"
+assert_contains  "compose_emit elapsed read past a trailing load1 (#1953)" "$out" "elapsed_ms=2000"
+assert_contains  "snapshot_local elapsed read past load1:null (#1953)"     "$out" "elapsed_ms=1000"
 assert_contains  "snapshot_local listed"                 "$out" "snapshot_local"
 assert_contains  "target_window listed"                  "$out" "target_window"
 assert_contains  "heartbeat listed"                      "$out" "heartbeat"

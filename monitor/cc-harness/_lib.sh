@@ -368,6 +368,19 @@ cch_write_settings() {
 }
 
 # Bring up the run: tmpdir, mock backend, isolated config + tmux socket.
+# A SETUP CRASH MEASURED NOTHING (your-org/nexus-code#1966). Every gate
+# scenario calls `cch_setup` bare, so a mock that never started surfaced later
+# as an unbound CCH_MOCK_PORT, rc 1, and the gate read it as the candidate
+# FAILING: a false red the apply step can attribute to the candidate. Under the
+# gate (CCH_GATE=1) the scenario exits 69 here instead, which gate.sh reports as
+# UNMEASURED (still red, never a verdict on the candidate). Outside the gate the
+# caller keeps `return 1` and decides for itself.
+_cch_setup_unmeasured() {
+    [[ "${CCH_GATE:-}" == 1 ]] || return 0
+    echo "cch_setup: the harness never came up, so this scenario measured NOTHING about the candidate — exit 69 (UNMEASURED), not a failure (#1966)" >&2
+    exit 69
+}
+
 cch_setup() {
     CLAUDE_BIN=$(cch_resolve_claude) || { echo "cch_setup: no claude binary" >&2; return 1; }
     export CLAUDE_BIN
@@ -516,11 +529,13 @@ cch_setup() {
         if (( waited > 50 )); then
             echo "cch_setup: mock backend never advertised a port" >&2
             cat "$CCH_DIR/mock.stderr" >&2 || true
+            _cch_setup_unmeasured
             return 1
         fi
         kill -0 "$CCH_MOCK_PID" 2>/dev/null || {
             echo "cch_setup: mock backend died on startup" >&2
             cat "$CCH_DIR/mock.stderr" >&2 || true
+            _cch_setup_unmeasured
             return 1
         }
     done
@@ -966,11 +981,26 @@ wait_for() {
     # This runs ONLY on the failure path, so it cannot perturb a passing
     # scenario, and it is best-effort: a window that has gone away simply
     # yields nothing rather than turning a test failure into a harness error.
-    if [[ "$1" == "cch_state_is" && -n "${2:-}" ]]; then
+    #
+    # A scenario's OWN window predicate (one whose second word is the window,
+    # like cch_state_is) is named in CCH_WAIT_WIN_PREDICATES, a space-separated
+    # list: without it, a local wrapper such as respawn-verify's idle_or_ghost
+    # (#2093) failed with no `observed:` line at all, and four CI reds on
+    # 2.1.333 could not say which state the pane was in (your-org/nexus-code#2158).
+    local _wf_win=""
+    if [[ -n "${2:-}" ]]; then
+        case " cch_state_is ${CCH_WAIT_WIN_PREDICATES:-} " in
+            *" $1 "*) _wf_win="$2" ;;
+        esac
+    fi
+    if [[ -n "$_wf_win" ]]; then
         local observed
-        observed=$(cch_pane_state "$2" 2>/dev/null) || observed=""
+        observed=$(cch_pane_state "$_wf_win" 2>/dev/null) || observed=""
         if [[ -n "$observed" ]]; then
             printf '         observed: %s\n' "$observed" >&2
+            # The rows themselves, for a state the classifier may not know.
+            cch_capture "$_wf_win" | sed -e '/^[[:space:]]*$/d' | tail -n 12 \
+                | sed -e 's/^/         | /' >&2
             case "$observed" in
                 *overlay=bypass-permissions*)
                     printf '         ^ the pane is wedged on the Bypass Permissions modal, NOT slow.\n' >&2

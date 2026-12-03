@@ -1128,13 +1128,14 @@ reconcile "$ROOT"
     && pass "single-flight: armed watchdog marker blocks a second hand-off" \
     || fail "reconcile stacked a hand-off while one was armed"
 
-# R7. single-flight: a live detached restart pid → no fire.
+# R7. a stale or reused restart-orchestrator.pid (#2115) neither blocks nor is read:
+#     the verb's flock is the claim. A live pid in the file must not stop the hand-off.
 ROOT="$WORK/rec7"; make_reconcile_root "$ROOT" "2.1.186" "2.1.195" "2.1.186"
-printf '%s\n' "$$" > "$ROOT/monitor/.state/restart-orchestrator.pid"   # this test shell — alive
+printf '%s\n' "$$" > "$ROOT/monitor/.state/restart-orchestrator.pid"   # this test shell — alive, unrelated
 reconcile "$ROOT"
-[[ ! -e "$ROOT/apply.log" ]] \
-    && pass "single-flight: a live detached restart pid blocks a second hand-off" \
-    || fail "reconcile stacked a hand-off while a restart pid was live"
+[[ -e "$ROOT/apply.log" ]] \
+    && pass "a live pid in a leftover restart-orchestrator.pid does not block the hand-off (#2115)" \
+    || fail "reconcile was blocked by a leftover restart-orchestrator.pid"
 
 # R8. cooldown: a second immediate call does NOT re-fire.
 ROOT="$WORK/rec8"; make_reconcile_root "$ROOT" "2.1.186" "2.1.195" "2.1.186"
@@ -1262,10 +1263,14 @@ make_apply_root() {
 echo "install" >> "$calls"
 exit \${INSTALL_RC:-0}
 EOF
-    # watcher-restart stub
-    cat > "$root/watcher-restart" <<EOF
+    # svc.sh stub (your-org/nexus-code#1931): a cc update must never restart
+    # the watcher. The apply resolves `$NEXUS_ROOT/monitor/svc.sh`, so a
+    # reintroduced `svc.sh restart watcher` lands HERE and is recorded as
+    # `watcher-restart`, which every no-watcher-restart assertion greps for.
+    mkdir -p "$root/monitor"
+    cat > "$root/monitor/svc.sh" <<EOF
 #!/usr/bin/env bash
-echo "watcher-restart" >> "$calls"
+case "\$*" in *restart*watcher*) echo "watcher-restart" >> "$calls" ;; *) echo "svc.sh \$*" >> "$calls" ;; esac
 exit 0
 EOF
     # spawn stub: records, then arms the watchdog marker (simulating
@@ -1337,7 +1342,7 @@ case "$1" in
 esac
 exit 0
 EOF
-    chmod +x "$root/install" "$root/watcher-restart" "$root/spawn" \
+    chmod +x "$root/install" "$root/monitor/svc.sh" "$root/spawn" \
              "$root/pane-state" "$root/claude" "$root/tmux"
     # session pin + transcript
     local sid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -1458,8 +1463,6 @@ SURF_OK="--surface-evidence 2a=gate --surface-evidence 2b=gate \
 # CC_AUTO_GATE_PR_CMD=true → the deployment gate's PR probe (nexus-code
 # #512) reports "no open restart-path PRs" (rc 0, no output); the gate's
 # own behaviours are exercised explicitly in the G-cases below.
-# CC_AUTO_INVARIANT_TRIES=1 bounds the post-restart invariant's settle
-# loop so a fixture never waits out the production 5×2s window.
 # tmux_stub_with_watchdog <root> — `make_apply_root`'s tmux, plus the restart
 # watchdog's window ON THE BOARD, as a real spawn leaves it. `make_apply_root`'s
 # own stub lists `orchestrator` alone, and the arm-wait loop reads a non-empty
@@ -1491,7 +1494,6 @@ apply_env() {
     local root="$1"
     echo NEXUS_ROOT="$root" \
         CC_AUTO_INSTALL_CMD="$root/install" \
-        CC_AUTO_WATCHER_RESTART_CMD="$root/watcher-restart" \
         CC_AUTO_SPAWN_CMD="$root/spawn" \
         CC_AUTO_PANE_STATE_CMD="$root/pane-state" \
         CC_AUTO_CLAUDE_BIN="$root/claude" \
@@ -1501,7 +1503,6 @@ apply_env() {
         CC_AUTO_GATE_PR_ACTIVITY_CMD=true \
         CC_AUTO_CHANGELOG_FETCH_CMD="$root/fetch-changelog" \
         CC_AUTO_REGISTRY_FETCH_CMD="$root/fetch-registry" \
-        CC_AUTO_INVARIANT_TRIES=1 \
         CC_AUTO_IDLE_WAIT_SECONDS=2 CC_AUTO_IDLE_POLL_SECONDS=1 \
         CC_AUTO_ARM_WAIT_SECONDS=2 CC_AUTO_ARM_POLL_SECONDS=1
 }
@@ -1520,8 +1521,8 @@ if (( rc == 0 )); then pass "safe run exits 0"; else fail "safe run rc=$rc: $(ta
     && pass "local pin written to candidate" || fail "local pin wrong/missing"
 seq=$(grep -v '^pane-state\|^tmux list-windows' "$ROOT/calls.log" | tr '\n' '|')
 case "$seq" in
-    "install|watcher-restart|spawn -n cc-restart-watchdog"*"|tmux kill-window -t :=orchestrator|")
-        pass "safe ordering: install → watcher-restart → watchdog spawn → kill" ;;
+    "install|spawn -n cc-restart-watchdog"*"|tmux kill-window -t :=orchestrator|")
+        pass "safe ordering: install → watchdog spawn → kill, with NO watcher restart (#1931)" ;;
     *)  fail "safe ordering wrong: $seq" ;;
 esac
 grep -q $'\tsafe-bumped-restart-handoff\t' "$auto/decisions.tsv" 2>/dev/null \
@@ -2303,6 +2304,66 @@ env $(apply_env "$ROOT") FETCH_RC=1 bash "$APPLY" safe \
     && pass "refused: upstream changelog fetch failed (no fallback to the supplied file)" \
     || fail "fetch failure did not refuse"
 
+# (g3b) THE DEFAULT FETCH PATH, over 1 MiB (your-org/nexus-code#1900).
+#      Every other case stubs CC_AUTO_CHANGELOG_FETCH_CMD, so the real
+#      `gh api` form was never exercised — and upstream crossing 1 MB made
+#      it decode 0 bytes at rc 0. Here the override is EMPTY and a fake
+#      `gh` behaves like the contents API: `.content` is empty above 1 MB
+#      (`encoding: none`), and only the raw media type returns the bytes.
+#      The upstream copy is padded past 1 MiB with a release below the
+#      delta, so the counts are unchanged and only the size differs.
+make_contents_api_gh() {
+    local root="$1" raw_works="$2"
+    {
+        cat "$root/upstream-changelog.md"
+        printf '\n## 1.0.0\n\n'
+        local i; for (( i = 0; i < 24000; i++ )); do
+            printf -- '- Padding entry %05d for an old release below the delta\n' "$i"
+        done
+    } > "$root/upstream-big.md"
+    cat > "$root/gh" <<EOF
+#!/usr/bin/env bash
+echo "gh \$*" >> "$root/gh-calls.log"
+[[ "\$1" == api ]] || exit 1
+case "\$*" in
+  *'Accept: application/vnd.github.raw'*)
+      [[ "$raw_works" == 1 ]] && cat "$root/upstream-big.md"; exit 0 ;;
+  *'.size'*) echo "\$(wc -c < "$root/upstream-big.md") none" ;;
+  *'.content'*) echo "" ;;
+esac
+EOF
+    printf '#!/usr/bin/env bash\necho tok-test\n' > "$root/mint"
+    chmod +x "$root/gh" "$root/mint"
+}
+ROOT="$WORK/a13c7d"; make_apply_root "$ROOT" "2.1.150" "2.1.160"
+make_contents_api_gh "$ROOT" 1
+big=$(wc -c < "$ROOT/upstream-big.md")
+env $(apply_env "$ROOT") CC_AUTO_CHANGELOG_FETCH_CMD= CC_AUTO_GH="$ROOT/gh" \
+    CC_AUTO_MINT_CMD="$ROOT/mint" CC_AUTO_RESTART_INLINE=1 bash "$APPLY" safe \
+    --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $CL_SURF \
+    $(cl_ok) > "$ROOT/out.log" 2>&1
+rc=$?
+(( big > 1048576 )) && (( rc == 0 )) \
+    && grep -q 'Accept: application/vnd.github.raw' "$ROOT/gh-calls.log" \
+    && [[ "$(cat "$ROOT/monitor/.state/cc-version-local" 2>/dev/null)" == 2.1.160 ]] \
+    && pass "default gh fetch reads a ${big}-byte (>1 MiB) changelog via the raw media type" \
+    || fail "default fetch over 1 MiB did not pass (size=$big rc=$rc): $(tail -2 "$ROOT/out.log")"
+
+# (g3c) same API, but the raw fetch comes back EMPTY (the #1900 shape):
+#      still refused, and the refusal names the size limit rather than
+#      "retry, or fix the token".
+ROOT="$WORK/a13c7e"; make_apply_root "$ROOT" "2.1.150" "2.1.160"
+make_contents_api_gh "$ROOT" 0
+env $(apply_env "$ROOT") CC_AUTO_CHANGELOG_FETCH_CMD= CC_AUTO_GH="$ROOT/gh" \
+    CC_AUTO_MINT_CMD="$ROOT/mint" bash "$APPLY" safe \
+    --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $CL_SURF \
+    $(cl_ok) > "$ROOT/out.log" 2>&1
+(( $? == 3 )) && [[ ! -e "$ROOT/monitor/.state/cc-version-local" ]] \
+    && grep -q 'could not fetch' "$ROOT/out.log" \
+    && grep -q 'encoding=none: the file is over the 1 MB inline limit' "$ROOT/out.log" \
+    && pass "refused: empty fetch of an over-1MB changelog, refusal names the cause" \
+    || fail "empty over-1MB fetch: wrong rc or refusal text: $(tail -1 "$ROOT/out.log")"
+
 # (g4) NESTED BULLETS COUNT. An indented sub-bullet used to be invisible
 #      to the parser: not counted into M, never demanded in the ledger,
 #      and the run accepted — a sub-entry describing a behaviour change
@@ -2657,10 +2718,10 @@ acc_rows()  { local n; n=$(grep -c $'\topaque-release-accepted\t' "$(CL_DEC "$1"
 # escalation's words, and a positive control below proves notify.log is live.
 no_human() { [[ ! -e "$1/comments.log" && ! -e "$1/filed.log" ]] \
     && ! grep -qiE 'human disposition|opaque-release escalation|ESCALATION \(opaque' "$1/notify.log" 2>/dev/null; }
-# bumped <root> — the bump path was REACHED, not merely rc 0: the pin moved,
-# the install and the watcher restart ran.
+# bumped <root> — the bump path was REACHED, not merely rc 0: the pin moved
+# and the install ran (and, #1931, the watcher was NOT restarted).
 bumped() { [[ "$(cat "$1/monitor/.state/cc-version-local" 2>/dev/null)" == "2.1.160" ]] \
-    && grep -qx 'install' "$1/calls.log" && grep -qx 'watcher-restart' "$1/calls.log"; }
+    && grep -qx 'install' "$1/calls.log" && ! grep -qx 'watcher-restart' "$1/calls.log"; }
 not_bumped() { [[ ! -e "$1/monitor/.state/cc-version-local" ]] && ! grep -qx 'install' "$1/calls.log"; }
 
 # (o1) N-1 consecutive UNDISPOSITIONED refusals (default cap 3 → two fires):
@@ -4123,7 +4184,7 @@ env $(apply_env "$ROOT") CC_AUTO_GATE_PR_CMD="$ROOT/gate-prs" bash "$APPLY" safe
 rc=$?
 auto="$ROOT/monitor/.state/cc-auto-update"
 if (( rc == 0 )) && [[ "$(cat "$ROOT/monitor/.state/cc-version-local" 2>/dev/null)" == "2.1.160" ]] \
-   && grep -q '^install$' "$ROOT/calls.log" && grep -q '^watcher-restart$' "$ROOT/calls.log" \
+   && grep -q '^install$' "$ROOT/calls.log" && ! grep -q '^watcher-restart$' "$ROOT/calls.log" \
    && grep -q $'\trestart-path-pr-noted\tpr=PR503 activity=live' "$auto/decisions.tsv" \
    && grep -q $'\tdeployment-gate\t.*restart_path_prs=PR503' "$auto/decisions.tsv" \
    && ! grep -q 'deferred-pending' "$auto/decisions.tsv"; then
@@ -4464,7 +4525,7 @@ printf '#!/usr/bin/env bash\nprintf "%%s\\t%%s\\n" 503 "%s"\n' "$(date -Is -d '3
 chmod +x "$ROOT/gate-prs" "$ROOT/gate-act"
 rc=$(gate_run "$ROOT" CC_AUTO_GATE_PR_CMD="$ROOT/gate-prs" CC_AUTO_GATE_PR_ACTIVITY_CMD="$ROOT/gate-act" CC_AUTO_RESTART_INLINE=1)
 auto="$ROOT/monitor/.state/cc-auto-update"
-(( rc == 0 )) && gate_applied "$ROOT" && grep -q '^watcher-restart$' "$ROOT/calls.log" \
+(( rc == 0 )) && gate_applied "$ROOT" && ! grep -q '^watcher-restart$' "$ROOT/calls.log" \
    && grep -q $'\trestart-path-pr-noted\tpr=PR503 activity=live' "$auto/decisions.tsv" \
    && [[ "$(gate_row "$ROOT")" == *"restart_path_prs=PR503"* ]] \
    && ! grep -q 'safe-deferred' "$auto/decisions.tsv" \
@@ -5287,8 +5348,12 @@ o7b_post=$(tr -dc '0-9' < "$auto/gate-defer-streak" 2>/dev/null)
     && pass "#1492 O7b: a --no-restart run that FAILED to deliver (rc=$o7brc) leaves the streak intact ($o7b_pre) — cleared on delivery, not on intent" \
     || fail "#1492 O7b: a failed bump changed the streak ($o7b_pre -> ${o7b_post:-cleared}, rc=$o7brc) — the escalation counter reset having delivered nothing"
 
-# G4. post-restart invariant: TWO live watcher groups for this root after
-#     the restart → rc 31, orchestrator restart NOT handed off (no kill).
+# G4. A CC UPDATE NEVER TOUCHES THE WATCHER (your-org/nexus-code#1931; operator
+#     2026-10-23: "this is a cc update, not a nexus update"). Two live
+#     watcher-shaped groups for this root used to be the post-restart
+#     invariant's rc 31. There is no watcher restart now, so there is no
+#     invariant: the bump completes (rc 0), nothing is recorded as a watcher
+#     restart, and BOTH planted watcher processes are still alive afterwards.
 ROOT="$WORK/g4"; make_apply_root "$ROOT" "2.1.150" "2.1.160"
 mkdir -p "$ROOT/monitor/watcher"
 printf '#!/usr/bin/env bash\nsleep 30\n' > "$ROOT/monitor/watcher/main.sh"
@@ -5297,15 +5362,17 @@ setsid bash "$ROOT/monitor/watcher/main.sh" & g4_p1=$!
 setsid bash "$ROOT/monitor/watcher/main.sh" & g4_p2=$!
 sleep 1
 env $(apply_env "$ROOT") bash "$APPLY" safe \
-    --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $SURF_OK $(cl_ok) >/dev/null 2>&1
+    --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $SURF_OK $(cl_ok) > "$ROOT/out.log" 2>&1
 rc=$?
+g4_alive=0; kill -0 "$g4_p1" 2>/dev/null && g4_alive=$((g4_alive+1)); kill -0 "$g4_p2" 2>/dev/null && g4_alive=$((g4_alive+1))
 kill "$g4_p1" "$g4_p2" 2>/dev/null; wait "$g4_p1" "$g4_p2" 2>/dev/null
 auto="$ROOT/monitor/.state/cc-auto-update"
-if (( rc == 31 )) && ! grep -q "kill-window -t :=orchestrator" "$ROOT/calls.log" \
-   && grep -q $'\tsafe-bumped-restart-invariant-violated\t' "$auto/decisions.tsv"; then
-    pass "duplicate watcher groups post-restart → invariant violation (rc 31, no Step 5b)"
+if (( rc == 0 )) && (( g4_alive == 2 )) && ! grep -q 'watcher-restart' "$ROOT/calls.log" \
+   && ! grep -q 'restart-invariant' "$ROOT/out.log" \
+   && ! grep -q $'\tsafe-bumped-restart-invariant-violated\t' "$auto/decisions.tsv" 2>/dev/null; then
+    pass "#1931 a cc update never touches the watcher: rc 0, no watcher restart, both live watcher groups untouched"
 else
-    fail "post-restart invariant wrong (rc=$rc)"
+    fail "#1931 the cc update touched the watcher (rc=$rc alive=$g4_alive calls=$(tr '\n' '|' < "$ROOT/calls.log" | cut -c1-200))"
 fi
 
 # ===== apply: compat-pr branch =============================================
@@ -6380,18 +6447,18 @@ fi
 grep -q 'restart-hold written' "$ROOT/out.log" && pass "#1438 …and the note says the reconcile is held (not merely 'agents keep their binary')" \
     || fail "#1438 note does not mention the hold: $(grep 'safe: --no-restart' "$ROOT/out.log" | cut -c1-160)"
 grep -q 'watcher-restart' "$ROOT/calls.log" && fail "#1438 --no-restart restarted the watcher" || pass "#1438 --no-restart: no watcher restart ran"
-# (3) gate × --no-orchestrator-restart: the watcher restart still runs, so the
-#     gate STAYS — same live restart-path PR, still rc 30, no pin.
+# (3) gate × --no-orchestrator-restart: a cc update no longer restarts the
+#     watcher (#1931), so this path restarts NOTHING and the gate is skipped,
+#     exactly as under --no-restart.
 ROOT="$WORK/h1438b"; make_apply_root "$ROOT" "2.1.150" "2.1.160"; make_gate_tmux "$ROOT"; make_gate_pane_stub "$ROOT" absent
 h1438_pr_stubs "$ROOT"
 env $(apply_env "$ROOT") CC_AUTO_TMUX="$ROOT/tmux" CC_AUTO_GATE_PR_CMD="$ROOT/h1438-pr" CC_AUTO_GATE_PR_ACTIVITY_CMD="$ROOT/h1438-act" \
     bash "$APPLY" safe --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $SURF_OK $(cl_ok) --no-orchestrator-restart > "$ROOT/out.log" 2>&1
 rc=$?
-# #1657: the gate has no deferring arm left, so "the gate STAYS" is observed as
-# the gate having RUN (its record rows), not as a deferral.
-if (( rc == 0 )) && grep -q $'\tdeployment-gate\t' "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" 2>/dev/null \
-   && grep -q $'\tpr-under-active-review-noted\tpr=PR991' "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" 2>/dev/null; then
-    pass "#1438/#1657 gate × --no-orchestrator-restart: the gate STILL RUNS (its rows are written) — a watcher restart is still a restart; nothing defers"
+if (( rc == 0 )) && ! grep -q $'\tdeployment-gate\t' "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" 2>/dev/null \
+   && grep -q 'deployment gate SKIPPED' "$ROOT/out.log" \
+   && ! grep -q 'watcher-restart' "$ROOT/calls.log"; then
+    pass "#1931 gate × --no-orchestrator-restart: the gate is SKIPPED (no gate row) — nothing restarts on this path, not even the watcher"
 else
     fail "#1438 gate × --no-orchestrator-restart wrong (rc=$rc)"
 fi
@@ -6407,7 +6474,7 @@ if (( rc == 0 )) && grep -q "safe-bumped-no-orch-restart" "$auto/decisions.tsv" 
 else
     fail "#1438 pin-absent × --no-orchestrator-restart: rc=$rc rows=$(cut -f1-4 "$auto/decisions.tsv" 2>/dev/null | tail -2 | tr '\n' ' ')"
 fi
-grep -q 'watcher-restart' "$ROOT/calls.log" && pass "#1438 …and the watcher restart DID run first" || fail "#1438 --no-orchestrator-restart skipped the watcher restart"
+grep -q 'watcher-restart' "$ROOT/calls.log" && fail "#1931 --no-orchestrator-restart restarted the watcher" || pass "#1931 …and NO watcher restart ran"
 [[ -f "$auto/restart-hold" ]] && grep -q '^until_version=2.1.160$' "$auto/restart-hold" \
     && pass "#1438 --no-orchestrator-restart writes the hold too" || fail "#1438 --no-orchestrator-restart wrote no hold"
 # (5) CONTROL: the bare verb writes NO hold (its own restart is the release).
@@ -6415,10 +6482,124 @@ ROOT="$WORK/h1438d"; make_apply_root "$ROOT" "2.1.150" "2.1.160"
 env $(apply_env "$ROOT") CC_AUTO_RESTART_INLINE=1 bash "$APPLY" safe --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $SURF_OK $(cl_ok) > "$ROOT/out.log" 2>&1
 rc=$?; auto="$ROOT/monitor/.state/cc-auto-update"
 if (( rc == 0 )) && [[ ! -f "$auto/restart-hold" ]]; then
-    pass "#1438 CONTROL: the bare safe verb still restarts and writes NO hold"
+    pass "#1438 CONTROL: the bare safe verb still restarts the orchestrator and writes NO hold"
 else
     fail "#1438 CONTROL: bare safe rc=$rc hold=$([[ -f "$auto/restart-hold" ]] && echo present || echo absent)"
 fi
+
+# ===== PR #2098 Q2: the routine runs without anyone driving it ==============
+# Operator: "keep but I should not need to drive it. This should be fully
+# automaic." Three properties: (A) a FINISHED evaluator's window closes on
+# its own; (B) a routine adoption rings no bell; (C) a rollback files one
+# bot issue.
+echo "== #2098 Q2: fully automatic (retire finished evaluator, quiet adoption, rollback issue) =="
+
+q2_root() {   # $1=root — a tick root whose daily fire is already consumed today
+    make_root "$1" "2.1.150"
+    mkdir -p "$1/monitor/.state/cc-auto-update"
+    printf '%s\n' "$DAY" > "$1/monitor/.state/cc-auto-update/last-fire-date"
+    printf '%s\n' "$(epoch_at 05:00)" > "$1/monitor/.state/cc-auto-update/evaluator-spawned-at"
+}
+q2_last_eval() {   # $1=auto $2=HH:MM of the recorded outcome
+    printf 'candidate=2.1.160\ndecision=block\ndate=%s\ndetail=class=compat\n' \
+        "$(date -d "$DAY $2" -Is)" > "$1/last-eval"
+}
+Q2_TMUX_LOG=""
+tmux() { [[ -n "$Q2_TMUX_LOG" ]] && printf '%s\n' "$*" >> "$Q2_TMUX_LOG"; return 0; }
+
+# (A1) outcome recorded after the spawn + idle past the grace -> closed.
+ROOT="$WORK/q2a1"; q2_root "$ROOT"; auto="$ROOT/monitor/.state/cc-auto-update"
+q2_last_eval "$auto" 05:10
+make_pane_stub "$ROOT/pane-state" "state=idle active=1 window=4 name=cc-auto-update"
+CC_AUTO_PANE_STATE_CMD="$ROOT/pane-state"; Q2_TMUX_LOG="$ROOT/tmux.log"; _WINDOW_ALIVE=1
+NEXUS_TEST_NOW=$(epoch_at 05:12) run_tick "$ROOT" fetch_ok
+[[ ! -s "$Q2_TMUX_LOG" ]] \
+    && pass "Q2 A1: the first idle reading after the outcome starts the grace, it does not close" \
+    || fail "Q2 A1: closed with no grace: $(cat "$Q2_TMUX_LOG")"
+NEXUS_TEST_NOW=$(epoch_at 05:18) run_tick "$ROOT" fetch_ok
+if grep -qx 'kill-window -t :=cc-auto-update' "$Q2_TMUX_LOG" 2>/dev/null \
+   && grep -q $'\tevaluator-window-retired\t' "$auto/decisions.tsv" 2>/dev/null \
+   && [[ ! -e "$auto/evaluator-spawned-at" ]]; then
+    pass "Q2 A1: a finished evaluator idle 360 s is closed by exact name, recorded, and its spawn marker consumed"
+else
+    fail "Q2 A1: finished evaluator not retired: tmux=$(cat "$Q2_TMUX_LOG" 2>/dev/null) rows=$(cut -f3 "$auto/decisions.tsv" 2>/dev/null | tr '\n' ' ')"
+fi
+
+# (A2) POTENCY / the dangerous direction: no outcome since THIS spawn (the
+#      last-eval is the previous round's) -> never closed, however idle.
+ROOT="$WORK/q2a2"; q2_root "$ROOT"; auto="$ROOT/monitor/.state/cc-auto-update"
+q2_last_eval "$auto" 04:30
+make_pane_stub "$ROOT/pane-state" "state=idle active=1 window=4 name=cc-auto-update"
+CC_AUTO_PANE_STATE_CMD="$ROOT/pane-state"; Q2_TMUX_LOG="$ROOT/tmux.log"; _WINDOW_ALIVE=1
+for t in 05:12 05:20 05:28; do NEXUS_TEST_NOW=$(epoch_at "$t") run_tick "$ROOT" fetch_ok; done
+[[ ! -s "$Q2_TMUX_LOG" ]] && ! grep -q 'evaluator-window-retired' "$auto/decisions.tsv" 2>/dev/null \
+    && pass "Q2 A2: an evaluator with no outcome recorded since its spawn is never closed" \
+    || fail "Q2 A2: closed an evaluator that had not recorded an outcome: $(cat "$Q2_TMUX_LOG" 2>/dev/null)"
+
+# (A3) a WORKING pane with an outcome recorded (writing its report) is never
+#      closed.
+ROOT="$WORK/q2a3"; q2_root "$ROOT"; auto="$ROOT/monitor/.state/cc-auto-update"
+q2_last_eval "$auto" 05:10
+make_pane_stub "$ROOT/pane-state" "state=busy active=1 window=4 name=cc-auto-update"
+CC_AUTO_PANE_STATE_CMD="$ROOT/pane-state"; Q2_TMUX_LOG="$ROOT/tmux.log"; _WINDOW_ALIVE=1
+for t in 05:12 05:20 05:28; do NEXUS_TEST_NOW=$(epoch_at "$t") run_tick "$ROOT" fetch_ok; done
+[[ ! -s "$Q2_TMUX_LOG" ]] \
+    && pass "Q2 A3: a working evaluator is not closed even after its outcome is recorded" \
+    || fail "Q2 A3: a busy evaluator was closed"
+
+# (A4) the fire path writes the spawn marker the retire keys on.
+ROOT="$WORK/q2a4"; make_root "$ROOT" "2.1.150"
+SPAWN_LOG="$ROOT/spawned.log"; make_spawn_stub "$ROOT/spawn" "$SPAWN_LOG"
+CC_AUTO_SPAWN_CMD="$ROOT/spawn"; _WINDOW_ALIVE=0; Q2_TMUX_LOG=""
+FETCH_VERSION="2.1.160"
+NEXUS_TEST_NOW=$(epoch_at 05:00) run_tick "$ROOT" fetch_ok
+[[ -e "$SPAWN_LOG" && "$(cat "$ROOT/monitor/.state/cc-auto-update/evaluator-spawned-at" 2>/dev/null)" == "$(epoch_at 05:00)" ]] \
+    && pass "Q2 A4: a fire records evaluator-spawned-at = the fire time" \
+    || fail "Q2 A4: spawn=$([[ -e "$SPAWN_LOG" ]] && echo yes || echo no) marker=$(cat "$ROOT/monitor/.state/cc-auto-update/evaluator-spawned-at" 2>/dev/null)"
+_WINDOW_ALIVE=0; Q2_TMUX_LOG=""
+tmux() { return 1; }
+
+# (B) a routine adoption rings no bell. CONTROL in the same fixture family:
+#     the #1475 case above proves the PATH-front stub records a refusal.
+ROOT="$WORK/q2b"; make_apply_root "$ROOT" "2.1.150" "2.1.160"
+mkdir -p "$ROOT/nbin"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/notify.log"\n' "$ROOT" > "$ROOT/nbin/sandbox-notify"
+chmod +x "$ROOT/nbin/sandbox-notify"
+env $(apply_env "$ROOT") PATH="$ROOT/nbin:$PATH" CC_AUTO_RESTART_INLINE=1 bash "$APPLY" safe \
+    --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $SURF_OK $(cl_ok) > "$ROOT/out.log" 2>&1
+rc=$?
+if (( rc == 0 )) && [[ "$(cat "$ROOT/monitor/.state/cc-version-local" 2>/dev/null)" == "2.1.160" ]] \
+   && grep -q $'\tsafe-bumped-restart' "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" \
+   && ! grep -q 'applied' "$ROOT/notify.log" 2>/dev/null; then
+    pass "Q2 B: a routine adoption (pin bumped, orchestrator restarted) sends no bell"
+else
+    fail "Q2 B: rc=$rc notify=$(cat "$ROOT/notify.log" 2>/dev/null || echo '<none>')"
+fi
+
+# (C) a rollback rings the bell AND files one bot issue on the surface repo.
+printf '#!/usr/bin/env bash\nprintf "%%s|%%s\\n" "$1" "$(head -c 400 "$2" | tr "\\n" " ")" >> "%s/issue.log"\necho https://github.com/OWNER/REPO/issues/4242\n' "$ROOT" > "$ROOT/rb-issue"
+chmod +x "$ROOT/rb-issue"
+env $(apply_env "$ROOT") PATH="$ROOT/nbin:$PATH" CC_AUTO_ROLLBACK_ISSUE_CMD="$ROOT/rb-issue" \
+    bash "$APPLY" rollback --reason "q2 proof" > "$ROOT/rb.log" 2>&1
+rc=$?
+if (( rc == 0 )) && [[ "$(wc -l < "$ROOT/issue.log" 2>/dev/null)" == "1" ]] \
+   && grep -q 'rollback from 2.1.160 (rolled-back)' "$ROOT/issue.log" \
+   && grep -q $'\trollback-issue-filed\t.*issues/4242' "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" \
+   && grep -q 'ROLLED BACK' "$ROOT/notify.log" 2>/dev/null; then
+    pass "Q2 C: a rollback files exactly one issue, records it, and rings the bell"
+else
+    fail "Q2 C: rc=$rc issue=$(cat "$ROOT/issue.log" 2>/dev/null || echo '<none>') tail=$(tail -2 "$ROOT/rb.log")"
+fi
+# (C2) without the seam, a fixture root has no mint-token.sh: nothing reaches
+#      the network and the miss is recorded, never fatal.
+ROOT="$WORK/q2c2"; make_apply_root "$ROOT" "2.1.150" "2.1.160"
+env $(apply_env "$ROOT") CC_AUTO_RESTART_INLINE=1 bash "$APPLY" safe \
+    --candidate 2.1.160 --gate-evidence "$ROOT/gate.log" --surfaces-clear $SURF_OK $(cl_ok) >/dev/null 2>&1
+env $(apply_env "$ROOT") CC_AUTO_GH=false bash "$APPLY" rollback > "$ROOT/rb.log" 2>&1
+rc=$?
+(( rc == 0 )) && grep -q $'\trollback-issue-unfiled\t' "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" \
+    && pass "Q2 C2: a rollback whose issue cannot be filed still completes (rc 0) and records the miss" \
+    || fail "Q2 C2: rc=$rc rows=$(cut -f3 "$ROOT/monitor/.state/cc-auto-update/decisions.tsv" | tr '\n' ' ')"
 
 
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"

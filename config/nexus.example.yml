@@ -66,6 +66,10 @@ github:
   # `main` branch under `assets/...`.
   # asset_repo: your-org/yourname-nexus-assets
 
+  # Pattern file (one extended regex per line). When set, `ng upload` and
+  # `ng wrap-up` refuse a .md/.txt/.tsv/.csv/.json file that matches it.
+  # upload_scan_patterns: /path/to/patterns.txt
+
   # Your GitHub App (one per operator). Create at
   # https://github.com/settings/apps/new (or
   # https://github.com/organizations/<your-org>/settings/apps/new for
@@ -1079,6 +1083,13 @@ monitor:
   #   un-acked comment per cooldown window. Default true. Env:
   #   MONITOR_REEMIT_LIVE_RECHECK.
   reemit_live_recheck: true
+  #   emit_live_ack_recheck: before an in-repo eligible comment is RE-emitted
+  #   from the staged GitHub snapshot (refreshed every 600 s), read its live
+  #   reactions; a bot EYES or any ROCKET drops the re-emit. Catches an ack
+  #   posted after the snapshot by any tool, not only `ng react`. At most one
+  #   API call per comment per emit_cooldown_seconds; a failed read re-emits
+  #   as before (<your-org>/nexus-code#1955).
+  emit_live_ack_recheck: true
   #   processed_comments_max_entries: bound on the append-only
   #   processed-comments.txt 👀/🚀-ack cache (nexus-code#360). The cache is a
   #   propagation-lag / cadence bridge over the LIVE reaction query that is
@@ -1118,9 +1129,25 @@ monitor:
   # Per-window allowance ADDED to that budget for the per-emit workspace
   # renders (render_idle_prelude / the inline full-state render), which probe
   # every worker pane and so cost O(windows): measured ~1.3 s per live window
-  # at loadavg ~40 (<your-org>/nexus-code#1406). budget = base + windows × this.
-  # 0 restores the constant budget. Env: MONITOR_RENDER_SECONDS_PER_WINDOW.
-  render_seconds_per_window: 2
+  # at loadavg ~40 (<your-org>/nexus-code#1406), and 3.3–4.95 s at load 109–123
+  # with the state dir on NFS (<your-org>/nexus-code#1698; probes run 4 at a time
+  # since then, so this is per-window classification work). budget = base +
+  # windows × this; 17 windows → 105 s. 0 restores the constant budget.
+  # Env: MONITOR_RENDER_SECONDS_PER_WINDOW.
+  render_seconds_per_window: 5
+  # How many pane-state.sh probes the workspace render runs at once, in the
+  # background while it classifies the windows it already has (#1698). A probe
+  # is ~1 s CPU but 5–7 s wall on a loaded node. 1 = the old serial path.
+  # Env: MONITOR_PROBE_PARALLEL.
+  probe_parallel: 4
+  # Ceiling (s) on ALL workspace renders in one compose_emit fire together: one
+  # pool, ending this long after the fire starts, so render time cannot push a
+  # fire past its 300 s watchdog whatever the window count (#1987). Derived from
+  # the maxima of 1,197 live fires, at most two renders a fire: 19 s before +
+  # (80 + 2) s of renders + 2×7 s + 166 s after = 281 s; each fire replayed with
+  # full-share renders: worst 262 s. 0 = no ceiling.
+  # Env: MONITOR_RENDER_BUDGET_MAX_SECONDS.
+  render_budget_max_seconds: 80
 
   # Worker notifications log size cap in bytes (issue #76). The
   # default `Notification` hook (see "## Worker hooks" in
@@ -1625,14 +1652,14 @@ monitor:
     # hand-off until the worker has recorded a skeptic decision (the
     # wrap-up gate). Default true. Env: MONITOR_SKEPTIC_ENFORCE_AUTO_DECISION.
     enforce_auto_decision: true
-    # Minimum substantive NEW findings in a skeptic pass to warrant a
-    # further recursive pass. Floored at 1 — a 0 would recommend a
-    # second pass even on a clean run, defeating the diminishing-returns
+    # Minimum substantive NEW findings for a skeptic to owe its next pass
+    # on the reviewed party's answer. Floored at 1 — a 0 would ask for
+    # another pass even on a clean run, defeating the diminishing-returns
     # rule. Default 1. Env: MONITOR_SKEPTIC_FINDINGS_THRESHOLD.
     findings_threshold: 1
-    # Recursion cap on the skeptic chain. Depth strictly increments and
-    # is capped, so the chain ends after at most max_depth+1 passes.
-    # Default 3. Env: MONITOR_SKEPTIC_MAX_DEPTH.
+    # Depth cap for skeptics of skeptics (each spawned only on pushback;
+    # a skeptic's own passes never increment depth). At the cap the
+    # orchestrator decides (#2039). Default 3. Env: MONITOR_SKEPTIC_MAX_DEPTH.
     max_depth: 3
     # Per-call ceiling (seconds) for `skeptic-channel.sh await`: a single
     # blocking call is bounded by this then exits (exit 4); the worker
@@ -1838,6 +1865,20 @@ monitor:
     # client SEE every pane (worker output, paths) read-only — never inject.
     # Env: MONITOR_REMOTE_ALLOW_ATTACH.
     allow_attach: false
+    # File + repo transfer (`file put|list|rm`, `repo init|list`, git push/
+    # clone to channel-created bare repos; <your-org>/nexus-code#1963). There
+    # is NO on-switch here on purpose: transfer is OFF for every key until
+    # the sandbox operator grants one key with `ng remote transfer grant`
+    # (a line in principals_dir/transfer-grants). The knobs below only bound
+    # what a granted key may store. Store: <state>/remote/<principal>/ when
+    # empty. Each has a MONITOR_REMOTE_TRANSFER_<NAME> env override.
+    transfer_store_dir: ""
+    transfer_max_file_bytes: 67108864    # 64 MiB per upload
+    transfer_quota_bytes: 536870912      # 512 MiB per client, files + repos
+    transfer_max_files: 1000
+    transfer_max_repos: 20
+    transfer_max_push_bytes: 268435456   # 256 MiB per push (capped by remaining quota)
+    transfer_timeout: 1800               # seconds per transfer operation (upload or git)
     # Where the host key + authorized_keys + pending enrollment tokens live.
     # OP-ONLY (0700), OUTSIDE the GitHub-tracked $SANDBOX_PROJECT_DIR tree so
     # `ng upload`/`ng wrap-up` can never reach it. Env: MONITOR_REMOTE_PRINCIPALS_DIR.

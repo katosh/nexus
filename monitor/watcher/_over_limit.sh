@@ -71,9 +71,6 @@
 #     Row-existence alone is NOT sufficient (your-org/nexus-code#592) — a row
 #     is a prediction, and a stale one silently severs the operator's channel.
 #
-#   _over_limit_keys
-#     One key per line. Caller iterates to dispatch wake checks.
-#
 #   _over_limit_scan_panes <target_window>
 #     Probe the orchestrator pane + every worker pane via pane-state.sh.
 #     For each pane returning state=over-limit, _over_limit_record it.
@@ -589,13 +586,6 @@ _over_limit_load() {
     awk -F'\t' -v k="$key" '$1 == k { print; found=1; exit } END { exit !found }' "$path"
 }
 
-_over_limit_keys() {
-    local path
-    path=$(_over_limit_state_path)
-    [[ -f "$path" ]] || return 0
-    awk -F'\t' 'NF>=1 && $1 != "" { print $1 }' "$path"
-}
-
 # Is the orchestrator's emit channel suppressed?
 #
 # The gate is NOT "a row exists" (your-org/nexus-code#592). A row is a
@@ -629,7 +619,25 @@ _over_limit_orchestrator_paused() {
     staleness="${MONITOR_OVER_LIMIT_OBSERVATION_STALENESS_SECONDS:-600}"
     [[ "$staleness" =~ ^[0-9]+$ ]] || staleness=600
     now=$(date +%s)
-    (( now - observed <= staleness ))
+    (( now - observed <= staleness )) || return 1
+    ! _over_limit_orchestrator_active_since_notice
+}
+
+# rc 0 iff the orchestrator's activity marker (`orchestrator-heartbeat`, touched
+# on PostToolUse and Stop only) is newer than the notice: the row's first_seen or
+# its StopFailure stamp's ts, whichever is later. A session that is working has
+# resumed, whatever its scrollback still renders (#2015). Absent marker, row or
+# stamp ts: rc 1, the hold stands.
+_over_limit_orchestrator_active_since_notice() {
+    local row r_key window role token reset_epoch first_seen rest mark notice ts
+    row=$(_over_limit_load _orchestrator) || return 1
+    IFS=$'\t' read -r r_key window role token reset_epoch first_seen rest <<<"$row"
+    [[ "$first_seen" =~ ^[0-9]+$ ]] || return 1
+    notice=$first_seen
+    ts=$(jq -r '.ts // empty' "$(_over_limit_stamp_dir)/$window.json" 2>/dev/null) || ts=""
+    [[ "$ts" =~ ^[0-9]+$ ]] && (( ts > notice )) && notice=$ts
+    mark=$(stat -c %Y "${STATE_DIR:-.}/orchestrator-heartbeat" 2>/dev/null) || return 1
+    [[ "$mark" =~ ^[0-9]+$ ]] && (( mark > notice ))
 }
 
 # Atomic rewrite: read all rows, replace any with matching key, append

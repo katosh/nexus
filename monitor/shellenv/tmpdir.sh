@@ -49,6 +49,14 @@
 # ~55 bytes plus the key before the socket's own name. In-process
 # sub-agents share their parent's shell, so they share its TMPDIR: they need
 # `mktemp` names, which no environment variable can provide.
+# TZ-ONLY MODE (#1885 item 10). With NEXUS_SHELLENV_TZ_ONLY non-empty the
+# TMPDIR half below is SKIPPED and only the time-zone block at the end runs.
+# The service launch prelude (bootstrap-recover.sh:_recover_service_env_prelude)
+# uses it so every supervised service gets the agent shells' TZ whatever its
+# caller had, without this file re-deriving a service's TMPDIR. Not
+# re-indented, to keep the TMPDIR block's history readable; it ends at the
+# matching `fi  # NEXUS_SHELLENV_TZ_ONLY`.
+if [ -z "${NEXUS_SHELLENV_TZ_ONLY:-}" ]; then
 _nx_tk=''
 _nx_tprev=''
 if [ -n "${NEXUS_TMPDIR_AGENT:-}" ]; then
@@ -94,20 +102,20 @@ if [ -z "${TMPDIR:-}" ]; then
         _nx_mode=''
         [ -d "$_nx_td" ] && _nx_mode=$(stat -c '%a' "$_nx_td" 2>/dev/null)
         if [ -d "$_nx_td" ] && [ ! -L "$_nx_td" ] && [ ! -L "$_nx_tp" ] && [ -O "$_nx_td" ] \
-           && [ -O "$_nx_tp" ] && [ "$_nx_mode" = 700 ] && [ ! -L "$_nx_td/agent-$_nx_tk" ]; then
+           && [ -O "$_nx_tp" ] && { [ "$_nx_mode" = 700 ] || [ "$_nx_mode" = 1700 ]; } && [ ! -L "$_nx_td/agent-$_nx_tk" ]; then
             _nx_ok=1
             _nx_tp=$_nx_td
             _nx_td="$_nx_td/agent-$_nx_tk"
             [ -d "$_nx_td" ] || ( umask 077 && mkdir "$_nx_td" ) 2>/dev/null || :
         fi
     fi
-    # A PRE-EXISTING dir must be private too: mode exactly 0700 (skeptic on
-    # PR #1630: a 0777 one was accepted). One `stat` fork, and only on this
+    # A PRE-EXISTING dir must be private too: mode 0700, or 1700 (the sticky bit grants
+    # nothing to others; #1989) (skeptic on PR #1630: a 0777 one was accepted). One `stat` fork, and only on this
     # unset/empty path.
     _nx_mode=''
     [ "$_nx_ok" = 1 ] && [ -d "$_nx_td" ] && _nx_mode=$(stat -c '%a' "$_nx_td" 2>/dev/null)
     if [ "$_nx_ok" = 1 ] && [ -d "$_nx_td" ] && [ ! -L "$_nx_td" ] && [ ! -L "$_nx_tp" ] \
-       && [ -O "$_nx_td" ] && [ -O "$_nx_tp" ] && [ -w "$_nx_td" ] && [ "$_nx_mode" = 700 ]; then
+       && [ -O "$_nx_td" ] && [ -O "$_nx_tp" ] && [ -w "$_nx_td" ] && { [ "$_nx_mode" = 700 ] || [ "$_nx_mode" = 1700 ]; }; then
         TMPDIR=$_nx_td
         export TMPDIR
     elif [ -n "$_nx_tprev" ]; then
@@ -122,6 +130,7 @@ if [ -z "${TMPDIR:-}" ]; then
     unset _nx_tb _nx_tu _nx_tp _nx_td _nx_ok _nx_mode
 fi
 unset _nx_tk _nx_tprev
+fi  # NEXUS_SHELLENV_TZ_ONLY
 
 # ONE LOCAL TIME ZONE FOR EVERY RUNTIME IN THE AGENT (nexus-code bundle 22).
 # With TZ unset, the system glibc reads /etc/localtime (PDT here), but the
@@ -144,6 +153,10 @@ unset _nx_tk _nx_tprev
 # the libc case. Set only when TZ is UNSET: an empty TZ is the caller's explicit
 # UTC, and any set value is the caller's choice. NEXUS_TZ_LOCALTIME overrides
 # the path so a suite can use a fixture. Slurm jobs do not get this prelude.
+# SUPERVISED SERVICES DO (#1885 item 10): after the 2026-10-18 host reboot the
+# watcher ran with no TZ, and the services its recovery relaunched inherited
+# that, so a brew-Python service stamped its log in UTC. The launch prelude now
+# sources this file in TZ-only mode (see the top of the file).
 _nx_tzf=${NEXUS_TZ_LOCALTIME:-/etc/localtime}
 if [ -z "${TZ+x}" ] && [ -e "$_nx_tzf" ]; then
     _nx_tzr=$(readlink -f "$_nx_tzf" 2>/dev/null)

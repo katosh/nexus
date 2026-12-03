@@ -184,6 +184,12 @@ export NEXUS_I_ACCEPT_NO_SANDBOX="${NEXUS_I_ACCEPT_NO_SANDBOX:-1}"
 # probe (which also covers `bash monitor/watcher/test-X.sh` run directly).
 export NEXUS_NOTIFY_QUIET=1
 
+# No suite writes rows into pane-state.sh's side-by-side log (your-nexus#559):
+# a suite driving a private tmux server with the ambient NEXUS_ROOT would
+# otherwise log its synthetic windows into the live state dir. The suite that
+# tests the log sets NEXUS_PS_SHADOW=1 itself.
+export NEXUS_PS_SHADOW=0
+
 _self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The repo tree this runner belongs to, with a TRAILING SLASH so the prefix test
 # in `_rt_path_in_repo` cannot match a sibling directory whose name merely starts
@@ -1225,7 +1231,7 @@ export -f _rt_declared_assertions
 # capture is now case-INSENSITIVE in `SKIPPED`. `th_summary_and_exit` emits the
 # uppercase spelling, but the corpus does not only contain it —
 # `git grep -n "failed, %d skipped"` over `:(glob)monitor/watcher/*.sh` at
-# `5de291f` finds `test-claude-md-618-remedies.sh:297` emitting
+# `5de291f` finds a suite emitting
 # `=== summary: %d passed, %d failed, %d skipped (…) ===`. So the ABSENCE of
 # the annotation used to mean "no UPPERCASE SKIPPED on a summary line" while
 # being read as "this green covers everything it ran" — a predicate narrower
@@ -1771,7 +1777,7 @@ run_one() {
     local log_base="$out_file"
     if [[ -n "${KEEP_LOGS_DIR:-}" ]]; then
         local parent; parent=$(basename "$(dirname "$test_path")")
-        log_base="$KEEP_LOGS_DIR/${parent}__${name}"
+        log_base="$KEEP_LOGS_DIR/${parent}__${name}${_RT_LOG_SUFFIX:-}"
     fi
     # WHICH SUITE THIS IS, carried into the child's environment so anything it
     # leaks can name its producer (your-org/nexus-code#720). The band runs at
@@ -1929,19 +1935,23 @@ run_one() {
     # nexus's work/ — every secondary clone an agent runs a band from — then
     # resolves to ITSELF, as it does in CI, instead of to the operator's
     # primary, whose production state its fixtures would otherwise write.
+    # HEARTBEAT LOCKS (your-org/nexus-code#1943): monitor/_hb_rmw.sh never
+    # unlinks its flock files (unlinking a held one splits the lock), so a
+    # suite left one per run in /dev/shm/nexus-hb-locks-<uid>. Each suite's go
+    # in its private root instead, and are reaped with it below.
     if [[ "${PER_TEST_TIMEOUT:-0}" =~ ^[0-9]+$ ]] && (( ${PER_TEST_TIMEOUT:-0} > 0 )); then
         # Hard per-test ceiling (#499). TERM first so the test's own EXIT
         # trap can reap its fixture processes; KILL 15 s later if it
         # ignores that. rc=124 is timeout's TERM verdict, 137 the
         # KILL escalation — both are TIMEOUT, never a pass.
         NEXUS_TEST_SUITE="$suite_tag" TMPDIR="$_rt_tmp" TMUX_TMPDIR="$_rt_tt" \
-        NEXUS_TEST_FENCE="$_rt_tmp" env "${_rt_scrub[@]}" \
+        NEXUS_TEST_FENCE="$_rt_tmp" NEXUS_HB_LOCK_DIR="$_rt_tmp/hb-locks" env "${_rt_scrub[@]}" \
         timeout -k 15 "$PER_TEST_TIMEOUT" "${TEST_INTERPRETER:-bash}" "$test_path" \
             </dev/null >"$log_base.out" 2>"$log_base.err"
         rc=$?
     else
         NEXUS_TEST_SUITE="$suite_tag" TMPDIR="$_rt_tmp" TMUX_TMPDIR="$_rt_tt" \
-        NEXUS_TEST_FENCE="$_rt_tmp" env "${_rt_scrub[@]}" \
+        NEXUS_TEST_FENCE="$_rt_tmp" NEXUS_HB_LOCK_DIR="$_rt_tmp/hb-locks" env "${_rt_scrub[@]}" \
         "${TEST_INTERPRETER:-bash}" "$test_path" </dev/null >"$log_base.out" 2>"$log_base.err"
         rc=$?
     fi
@@ -3594,6 +3604,60 @@ else
     done
 fi
 
+# RERUN-ONCE (your-org/nexus-code#2027): every failed suite is rerun once,
+# serially, after the band. Red twice stays RED. Red then green is FLAKY: its
+# first-run sidecars are replaced by the rerun's (the tally counts it a PASS)
+# and it is listed by `_rt_flaky_report`, exit 0. A real rare race reads FLAKY.
+_rt_flaky=()
+_rt_flaky_report() {
+    (( ${#_rt_flaky[@]} > 0 )) || return 0
+    printf '\n!!! FLAKY: %d suite(s) failed once, then PASSED on a serial rerun (exit 0; not clean, fix the test):\n' "${#_rt_flaky[@]}"
+    printf '!!!   FLAKY %s\n' "${_rt_flaky[@]}"
+    [[ "${1:-}" == final ]] && printf '::warning::FLAKY suites (red, then green on rerun): %s\n' "${_rt_flaky[*]}"
+    return 0
+}
+# Not under --require-run (a red stays red there); at most 5 reruns (chosen: more
+# reds than that are not flakes); none once the --max-seconds budget is spent.
+_rt_n_red=$(find "$run_dir" -name '*.failed' 2>/dev/null | grep -c .) || _rt_n_red=0
+if (( require_run == 1 || budget_stopped == 1 )) || [[ -n "$_rt_runner_signal" ]]; then
+    :
+elif (( _rt_n_red > 5 )); then
+    printf '  %d red: too many to be flakes, no rerun\n' "$_rt_n_red"
+else
+    for _rt_ff in "$run_dir"/*.failed; do
+        [[ -f "$_rt_ff" ]] || continue
+        [[ -z "$_rt_runner_signal" ]] || break
+        _rt_first=${_rt_ff%.failed}
+        # A TIMEOUT is not rerun: it would cost a second ceiling and a second
+        # ledger row (test-run-tests-bounded T1).
+        [[ -s "$_rt_first.timedout" ]] && continue
+        _rt_tp=$(head -n1 "$_rt_ff")
+        [[ -n "$_rt_tp" ]] || continue
+        _rt_re=$(mktemp -p "$run_dir" re-XXXXXX) || continue
+        printf '  RERUN %s (red once; serial retry)\n' "${_rt_tp##*/}"
+        # ONE SUITE = ONE LEDGER ROW, THE LAST DECIDES (your-org/nexus-code#2148):
+        # the rerun appends its own row, so drop the first run's, or the ledger
+        # holds selected+1 rows and every reader of it counts a suite twice.
+        if [[ -n "${TALLY_FILE:-}" && -s "$TALLY_FILE" ]]; then
+            _rt_tmp=$(mktemp -p "$run_dir" tally-XXXXXX) \
+                && awk -F'\t' -v p="$_rt_tp" '$1 != p' "$TALLY_FILE" > "$_rt_tmp" \
+                && cat "$_rt_tmp" > "$TALLY_FILE"
+            rm -f "${_rt_tmp:-}"
+        fi
+        _RT_LOG_SUFFIX=.rerun run_one "$_rt_tp" "$_rt_re" || true
+        if [[ -e "$_rt_re.failed" ]]; then
+            rm -f "$_rt_re".*
+        else
+            rm -f "$_rt_first".*
+            for _rt_s in "$_rt_re".*; do
+                [[ -e "$_rt_s" ]] && mv "$_rt_s" "$_rt_first.${_rt_s##*.}"
+            done
+            _rt_flaky+=("$_rt_tp")
+        fi
+    done
+fi
+_rt_flaky_report
+
 end_ns=$(date +%s%N)
 total=$(awk -v s="$start_ns" -v e="$end_ns" 'BEGIN{printf "%.2f", (e-s)/1e9}')
 
@@ -4786,6 +4850,7 @@ if (( ${#_rt_census_defects[@]} + ${#_rt_unreachable[@]} > 0 )); then _rt_exit 1
 # sidecars in both arms; under --resume an earlier invocation's are not seen, so
 # a resumed sweep UNDER-reports this (the direction `nocount`, `vacuous` and
 # `falsepass` already err in). The one --require-run caller keeps no ledger.
+_rt_flaky_report final
 _rt_selfskipped=()
 while IFS= read -r line; do
     [[ -n "$line" ]] && _rt_selfskipped+=("$line")

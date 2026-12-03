@@ -240,8 +240,8 @@ last, and you can race the workflow.
 
 Workflows that fire on PRs:
 
-- **`ci-signal.yml`** — runs on **every** PR into **every**
-  base, with no `branches:` and no `paths:` filter. See
+- **`ci-signal.yml`** — runs on every PR into `main` (since
+  2026-11-19; before that into every base), with no `paths:` filter. See
   "Zero checks is not green" below; it is the reason that
   section exists.
 - **`tests.yml`** — `bash -n` over every `monitor/**/*.sh`, then
@@ -270,18 +270,26 @@ Workflows that fire on PRs:
   touching `monitor/**`, `config/**` or the workflow itself, and it
   **blocks** — its verdict is a diff against the tolerated-red ledger
   `monitor/slow-band-known-red.tsv` via `monitor/slow-band-drift.sh`. The expensive half, **`SLOW +
-  integration band (scheduled)`**, runs the full suite with both gates
-  on, nightly (`cron: '0 7 * * *'`) plus `workflow_dispatch`, and does
-  not gate a PR. See [Tests](tests.md#slow--integration-band).
+  integration band (dispatch)`**, runs the full suite with both gates
+  on, on `workflow_dispatch` only (the nightly run was removed 2026-11-19),
+  and does not gate a PR. See [Tests](tests.md#slow--integration-band).
 - **`conflict-markers.yml`** — refuses a PR carrying leftover merge
-  conflict markers. Like `ci-signal.yml` it carries **no `paths:` and no
-  `branches:` filter**, deliberately: a marker can land in any tracked
+  conflict markers. Like `ci-signal.yml` it carries **no `paths:` filter**
+  and, since 2026-11-19, `branches: [main]` only: a marker can land in any tracked
   byte, and the one that reached `dev` landed in `CHANGELOG.md`, which
   matches no other workflow's `paths:` (<your-org>/nexus-code#774). Its
   `pull_request` leg checks out the merge preview, so it also reddens a
   PR that would merge *into* a dirty base.
 
 ### Zero checks is not green
+
+**Since 2026-11-19 every workflow here runs for `main` only** (the
+`pull_request` and `push` legs filter `branches: [main]`; no nightly), so a PR
+to `dev` collects zero checks by design. Its evidence is a local test run,
+named in `ng pr merge <n> --no-verify-ci "<job id and result>"`; CI runs on
+the promotion PR from `dev` to `main`. Policy:
+`skills/nexus.self-fix/reference/merge-and-ci-policy.md`. The rest of this
+section still holds for that promotion PR.
 
 `on: pull_request: branches: [main, dev]` filters the PR's
 **base** branch, not its head. A PR whose base is a *feature*

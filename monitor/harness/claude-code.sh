@@ -42,7 +42,7 @@ _cc_registry_for_window() {
         NEXUS_CC_REG="$f" python3 - "$window" <<'PY' 2>/dev/null && { printf '%s' "$f"; return 0; }
 import json,os,sys
 try:
-    d=json.load(open(os.environ["NEXUS_CC_REG"]))
+    d=json.load(open(os.environ["NEXUS_CC_REG"], "rb"))
 except Exception:
     sys.exit(1)
 sys.exit(0 if d.get("name")==sys.argv[1] else 1)
@@ -92,7 +92,7 @@ liveness)
     NEXUS_CC_REG="$reg" python3 - <<'PY'
 import json,os,socket,sys
 try:
-    d=json.load(open(os.environ["NEXUS_CC_REG"]))
+    d=json.load(open(os.environ["NEXUS_CC_REG"], "rb"))
 except Exception:
     sys.exit(2)
 p=d.get("messagingSocketPath")

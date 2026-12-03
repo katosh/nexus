@@ -195,6 +195,10 @@ _run_claude() {
         args+=( --name "$WINDOW" )
     fi
     [[ -n "$SETTINGS_PATH" ]] && args+=( --settings "$SETTINGS_PATH" )
+    # Grep/Glob back, real grep/find in the shell: exported by the launcher from
+    # monitor/shellenv/agent-shell.sh (your-org/nexus-code#1949). Repeated on
+    # every --continue respawn, like --settings.
+    [[ -n "${NEXUS_AGENT_TOOLS_ARG:-}" ]] && args+=( "$NEXUS_AGENT_TOOLS_ARG" )
     # Per-worker model pin (issue #433). Appended on the first call
     # AND every --continue respawn so the pin survives restarts.
     # Empty MODEL = inherit the ambient default, args unchanged.

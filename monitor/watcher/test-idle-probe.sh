@@ -876,16 +876,19 @@ seed_engagement_log_matching_activity
 seed_frozen_child bgc2 120 500
 export MOCK_PANE_STATE_bgc2=working-background
 export MOCK_BG_SHELLS_bgc2=1 MOCK_BG_RELIABLE_bgc2=1 MOCK_BG_CPU_bgc2=500
+export MOCK_BG_CMD_bgc2='zsh:sbatch_--wait_job.sh'
 run_probe_capture out rc 'list_really_idle_workers'
 assert_contains "frozen past base → idle-children-clarify" "$out" \
     $'bgc2\tidle-children-clarify'
 assert_contains "clarify detail points at worker-health.sh" "$out" \
     "worker-health.sh"
+assert_contains "…and the clarify row NAMES the child it is about (#1955)" "$out" \
+    "[child: zsh:sbatch_--wait_job.sh]"
 
 # (a3) After the first nudge, a fresh cycle before the next interval →
 #      idle-awaiting-job (exempt, informational).
 rm -f "$STATE_DIR/idle-state.tsv"; : > "$LOG"; clear_bg_state
-unset MOCK_PANE_STATE_bgc2 MOCK_BG_SHELLS_bgc2 MOCK_BG_RELIABLE_bgc2 MOCK_BG_CPU_bgc2
+unset MOCK_PANE_STATE_bgc2 MOCK_BG_SHELLS_bgc2 MOCK_BG_RELIABLE_bgc2 MOCK_BG_CPU_bgc2 MOCK_BG_CMD_bgc2
 export MOCK_TMUX_WINDOWS="$(printf 'bgc3|%s' "$OLD_TS")"
 seed_engagement_log_matching_activity
 seed_frozen_child bgc3 120 500
@@ -1143,8 +1146,12 @@ unset MOCK_PANE_STATE_bgw6 MOCK_BG_SHELLS_bgw6 MOCK_BG_RELIABLE_bgw6 \
 # (b7) NEGATIVE CONTROL for (b6): the same shape with a NON-protocol child
 #      (a real orphaned job) MUST still surface. Without this, (b6) could be
 #      passing because the detector was switched off wholesale.
+#      (b7)-(b9) date the wrap-up AFTER the child (NOW-60 vs NOW-120, or
+#      NOW-5000 for b9): since #1961 a child set that STARTED after the wrap-up
+#      is new work, so only a child that predates the hand-off is the
+#      inconsistency these cases are about.
 rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
-echo '{"ts":"2026-05-10T12:00:00-07:00","event":"wrap-up","issue":"13","window":"bgw7","report":"bgw7_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
+echo '{"ts":"'"$(date -d "@$(( NOW - 60 ))" --iso-8601=seconds)"'","event":"wrap-up","issue":"13","window":"bgw7","report":"bgw7_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
 export MOCK_TMUX_WINDOWS="$(printf 'bgw7|%s' "$OLD_TS")"
 seed_engagement_log_matching_activity
 seed_frozen_child bgw7 120 500
@@ -1165,7 +1172,7 @@ unset MOCK_PANE_STATE_bgw7 MOCK_BG_SHELLS_bgw7 MOCK_BG_RELIABLE_bgw7 \
 # (b8) MIXED set: one protocol await loop + one real job → still surfaces, and
 #      reports the count of children that need a DECISION (1), not the raw 2.
 rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
-echo '{"ts":"2026-05-10T12:00:00-07:00","event":"wrap-up","issue":"14","window":"bgw8","report":"bgw8_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
+echo '{"ts":"'"$(date -d "@$(( NOW - 60 ))" --iso-8601=seconds)"'","event":"wrap-up","issue":"14","window":"bgw8","report":"bgw8_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
 export MOCK_TMUX_WINDOWS="$(printf 'bgw8|%s' "$OLD_TS")"
 seed_engagement_log_matching_activity
 seed_frozen_child bgw8 120 500
@@ -1187,7 +1194,7 @@ unset MOCK_PANE_STATE_bgw8 MOCK_BG_SHELLS_bgw8 MOCK_BG_RELIABLE_bgw8 \
 #      otherwise hold the window exempt forever. Past the ABSOLUTE ceiling the
 #      window surfaces again, with the loop named.
 rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
-echo '{"ts":"2026-05-10T12:00:00-07:00","event":"wrap-up","issue":"15","window":"bgw9","report":"bgw9_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
+echo '{"ts":"'"$(date -d "@$(( NOW - 60 ))" --iso-8601=seconds)"'","event":"wrap-up","issue":"15","window":"bgw9","report":"bgw9_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
 export MOCK_TMUX_WINDOWS="$(printf 'bgw9|%s' "$OLD_TS")"
 seed_engagement_log_matching_activity
 seed_frozen_child bgw9 120 500
@@ -1213,6 +1220,144 @@ fi
 unset _saved_ceiling
 unset MOCK_PANE_STATE_bgw9 MOCK_BG_SHELLS_bgw9 MOCK_BG_RELIABLE_bgw9 \
       MOCK_BG_CPU_bgw9 MOCK_BG_OLDEST_START_bgw9 MOCK_BG_INFRA_bgw9 MOCK_BG_CMD_bgw9
+: > "$LOG"
+
+# ---- (b13)-(b16): a RETAINED window's post-wrap-up work (#1961) ----
+#
+# A retained skeptic wrapped up, then received a follow-up turn from its peer
+# (delivered over the skeptic channel, which writes NO machine-submit stamp, so
+# (b3)'s supersession never fires) and ran its potency harness in a background
+# shell. The older wrap-up was read as the window's current state and the
+# harness reported as `wrapped-with-children ... inconsistency ... or close`,
+# four times in one morning. The child's start time is what separates the two
+# shapes, so each pair below holds everything else fixed and moves only it.
+_b13_wrap_ts=$(date -d "@$(( NOW - 600 ))" --iso-8601=seconds)
+_b13_turn_ts=$(date -d "@$(( NOW - 300 ))" --iso-8601=seconds)
+
+# (b13) wrap-up, THEN a delivered turn, THEN the child → new work, no emit.
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+{
+    echo '{"ts":"'"$_b13_wrap_ts"'","event":"wrap-up","issue":"18","window":"bgr1-sk","report":"bgr1-sk_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}'
+    echo '{"ts":"'"$_b13_turn_ts"'","event":"skeptic-ask","window":"bgr1-sk","from":"bgr1"}'
+} > "$LOG"
+export MOCK_TMUX_WINDOWS="$(printf 'bgr1-sk|%s' "$OLD_TS")"
+seed_engagement_log_matching_activity
+seed_frozen_child bgr1-sk 120 500
+export MOCK_PANE_STATE_bgr1_sk=working-background
+export MOCK_BG_SHELLS_bgr1_sk=1 MOCK_BG_RELIABLE_bgr1_sk=1 MOCK_BG_CPU_bgr1_sk=500
+export MOCK_BG_OLDEST_START_bgr1_sk="$(( NOW - 240 ))"   # after the turn
+export MOCK_BG_INFRA_bgr1_sk=0
+export MOCK_BG_CMD_bgr1_sk='bash:pilot_audit_potency.sh'
+run_probe_capture out rc 'list_really_idle_workers'
+assert_not_contains "post-wrap-up child on a retained window → NOT wrapped-with-children (#1961)" "$out" \
+    "wrapped-with-children"
+run_probe_capture out rc 'render_full_state_snapshot'
+assert_not_contains "snapshot: post-wrap-up child → NOT wrapped-with-children (#1961)" "$out" \
+    "wrapped-with-children"
+
+# (b14) CONTROL for (b13): the same window, the same turn, but the child was
+#       started BEFORE the wrap-up and is still alive → the inconsistency is
+#       kept. Without it (b13) could pass because the detector was switched off.
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+export MOCK_BG_OLDEST_START_bgr1_sk="$(( NOW - 900 ))"   # before the wrap-up
+run_probe_capture out rc 'list_really_idle_workers'
+assert_contains "child predating the wrap-up still surfaces (#1961 control)" "$out" \
+    $'bgr1-sk\twrapped-with-children'
+run_probe_capture out rc 'render_full_state_snapshot'
+assert_contains "snapshot: child predating the wrap-up still surfaces (#1961 control)" "$out" \
+    "bgr1-sk wrapped-with-children"
+
+# (b15) An UNKNOWN child start (0, an older pane-state) keeps the pre-#1961
+#       reading: wrapped, so the inconsistency surfaces.
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+export MOCK_BG_OLDEST_START_bgr1_sk=0
+run_probe_capture out rc 'list_really_idle_workers'
+assert_contains "unknown child start → still wrapped-with-children (#1961)" "$out" \
+    $'bgr1-sk\twrapped-with-children'
+
+# (b16) A LATER wrap-up re-anchors: the follow-up's child outliving the
+#       retained window's SECOND wrap-up is an inconsistency again.
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+export MOCK_BG_OLDEST_START_bgr1_sk="$(( NOW - 240 ))"
+echo '{"ts":"'"$(date -d "@$(( NOW - 60 ))" --iso-8601=seconds)"'","event":"wrap-up","issue":"18","window":"bgr1-sk","report":"bgr1-sk_2026-05-10_130000_followup.md","upload":"ok","comment":"ok","rocket":"ok"}' >> "$LOG"
+run_probe_capture out rc 'list_really_idle_workers'
+assert_contains "child outliving the LATEST wrap-up surfaces (#1961)" "$out" \
+    $'bgr1-sk\twrapped-with-children'
+unset MOCK_PANE_STATE_bgr1_sk MOCK_BG_SHELLS_bgr1_sk MOCK_BG_RELIABLE_bgr1_sk \
+      MOCK_BG_CPU_bgr1_sk MOCK_BG_OLDEST_START_bgr1_sk MOCK_BG_INFRA_bgr1_sk MOCK_BG_CMD_bgr1_sk
+
+# (b17)/(b18) The #1961 start-time test must NOT pre-empt the arms whose child
+# starts after the wrap-up BY DESIGN: `ng wrap-up` arms the skeptic gate, and
+# the worker THEN starts its `skeptic-channel await` loop. The first #1964 cut
+# tested child start before the park and protocol-wait arms, so a parked worker
+# read as `idle-children-clarify` and its snapshot as `idle-awaiting-job`
+# (ncbundle47-sk F1). Variants of (b4) and (b6)/(b10) with a POST-wrap-up child,
+# asserting the exact positive classification.
+#
+# (b17) = (b4) with a post-wrap-up await child, pending marker fresh →
+#         parked-awaiting-skeptic in BOTH classifiers.
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+echo '{"ts":"'"$_b13_wrap_ts"'","event":"wrap-up","issue":"19","window":"bgr2","report":"bgr2_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
+export MOCK_TMUX_WINDOWS="$(printf 'bgr2|%s' "$OLD_TS")"
+seed_engagement_log_matching_activity
+seed_frozen_child bgr2 120 500
+mkdir -p "$STATE_DIR/skeptic/pending"
+echo 1 > "$STATE_DIR/skeptic/pending/bgr2"
+export MOCK_PANE_STATE_bgr2=working-background
+export MOCK_BG_SHELLS_bgr2=1 MOCK_BG_RELIABLE_bgr2=1 MOCK_BG_CPU_bgr2=500
+export MOCK_BG_OLDEST_START_bgr2="$(( NOW - 300 ))"   # after the wrap-up
+export MOCK_BG_INFRA_bgr2=1
+export MOCK_BG_CMD_bgr2='zsh:./monitor/skeptic-channel.sh_await_bgr2'
+run_probe_capture out rc 'list_really_idle_workers'
+assert_contains "post-wrap-up await child + fresh marker → parked-awaiting-skeptic (#1961 F1)" "$out" \
+    $'bgr2\tparked-awaiting-skeptic'
+assert_not_contains "…and NOT idle-children-clarify (#1961 F1)" "$out" "idle-children-clarify"
+run_probe_capture out rc 'render_full_state_snapshot'
+assert_contains "snapshot: post-wrap-up await child + fresh marker → parked-awaiting-skeptic (#1961 F1)" "$out" \
+    "bgr2 parked-awaiting-skeptic"
+rm -f "$STATE_DIR/skeptic/pending/bgr2"
+
+# (b18) = (b6)/(b10) with a post-wrap-up child: marker CLEARED, the only child
+#         is the protocol await loop → no row from the per-transition
+#         classifier, and wrapped-awaiting-protocol in the snapshot.
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+seed_frozen_child bgr2 120 500
+run_probe_capture out rc 'list_really_idle_workers'
+assert_not_contains "post-wrap-up protocol-only child, marker cleared → no row (#1961 F1)" "$out" "bgr2"
+run_probe_capture out rc 'render_full_state_snapshot'
+assert_contains "snapshot: post-wrap-up protocol-only child → wrapped-awaiting-protocol (#1961 F1)" "$out" \
+    "bgr2 wrapped-awaiting-protocol"
+assert_not_contains "snapshot: …and NOT idle-awaiting-job (#1961 F1)" "$out" "bgr2 idle-awaiting-job"
+
+# (b19) = (b9) with a POST-wrap-up await loop (the real shape: wrap-up
+#         prescribes the await, so it always starts after it). Marker cleared,
+#         the loop has outlived the absolute ceiling → the (b0) bound still
+#         surfaces it as wrapped-with-children with the loop named, never as
+#         case (a)'s idle-too-long (ncbundle47-sk delta read).
+rm -f "$STATE_DIR/idle-state.tsv"; clear_bg_state
+echo '{"ts":"'"$(date -d "@$(( NOW - 5000 ))" --iso-8601=seconds)"'","event":"wrap-up","issue":"19","window":"bgr2","report":"bgr2_2026-05-10_120000_done.md","upload":"ok","comment":"ok","rocket":"ok"}' > "$LOG"
+seed_engagement_log_matching_activity
+seed_frozen_child bgr2 120 500
+_saved_ceiling="${MONITOR_BG_CHILDREN_GRACE_CEILING_SECONDS:-}"
+export MONITOR_BG_CHILDREN_GRACE_CEILING_SECONDS=3600
+export MOCK_BG_OLDEST_START_bgr2="$(( NOW - 4000 ))"   # after the wrap-up, past the ceiling
+run_probe_capture out rc 'list_really_idle_workers'
+assert_contains "post-wrap-up await loop past the ceiling → wrapped-with-children (#1961, b0 bound)" "$out" \
+    $'bgr2\twrapped-with-children'
+assert_not_contains "…and NOT idle-too-long (#1961, b0 bound)" "$out" "idle-too-long"
+assert_contains "…naming the protocol loop" "$out" "skeptic-channel.sh_await_bgr2"
+run_probe_capture out rc 'render_full_state_snapshot'
+assert_contains "snapshot: post-wrap-up await loop past the ceiling → wrapped-awaiting-protocol" "$out" \
+    "bgr2 wrapped-awaiting-protocol"
+if [[ -n "$_saved_ceiling" ]]; then
+    export MONITOR_BG_CHILDREN_GRACE_CEILING_SECONDS="$_saved_ceiling"
+else
+    unset MONITOR_BG_CHILDREN_GRACE_CEILING_SECONDS
+fi
+unset _saved_ceiling
+unset MOCK_PANE_STATE_bgr2 MOCK_BG_SHELLS_bgr2 MOCK_BG_RELIABLE_bgr2 \
+      MOCK_BG_CPU_bgr2 MOCK_BG_OLDEST_START_bgr2 MOCK_BG_INFRA_bgr2 MOCK_BG_CMD_bgr2
+unset _b13_wrap_ts _b13_turn_ts
 : > "$LOG"
 
 # (b10)/(b11) The FULL-STATE snapshot classifies INDEPENDENTLY of
@@ -1485,6 +1630,34 @@ seed_frozen_child bgpoll 5000 500
 export MOCK_BG_CPU_bgpoll=500                                # UNCHANGED: frozen
 run_probe_capture out rc 'list_really_idle_workers'
 assert_contains "…and a FROZEN clock at the same age DOES surface (#1221)" \
+    "$out" $'bgpoll\t'
+
+# (c6c) your-org/nexus-code#1955 item 1 — A DIFFERENT ELDEST CHILD IS A NEW
+#       EPISODE. The stamp's freeze clock used to outlive the child set it
+#       described: two unrelated short-lived children (hook shells, measured on
+#       a worker window), caught an hour apart at the same tiny jiffy count, read as
+#       ONE child frozen for the hour and drew a clarify nudge. Same frozen CPU
+#       and same 5000s clock as (c6b) — the ONLY variable is the stamp's
+#       recorded eldest-child start, which no longer matches the live one.
+_c6_now=$(date +%s)
+rm -f "$STATE_DIR/idle-state.tsv"; : > "$LOG"; clear_bg_state
+seed_engagement_log_matching_activity
+mkdir -p "$STATE_DIR/background-progress"
+printf '%s\t%s\t%s\n' 500 "$(( _c6_now - 5000 ))" "$(( _c6_now - 6000 ))" > "$STATE_DIR/background-progress/bgpoll"
+export MOCK_BG_CPU_bgpoll=500 MOCK_BG_OLDEST_START_bgpoll=$(( _c6_now - 100 ))
+run_probe_capture out rc 'list_really_idle_workers'
+assert_not_contains "a NEW eldest child restarts the freeze clock: no nudge (#1955)" \
+    "$out" $'bgpoll\t'
+assert_eq "…and the stamp now records the new eldest child" \
+    "$(cut -f3 "$STATE_DIR/background-progress/bgpoll")" "$(( _c6_now - 100 ))"
+# (c6d) THE PAIRED CONTROL: the SAME eldest child in the stamp and on the line,
+#       all else equal to (c6c) — the frozen clock stands and the row surfaces.
+rm -f "$STATE_DIR/idle-state.tsv"; : > "$LOG"; clear_bg_state
+seed_engagement_log_matching_activity
+mkdir -p "$STATE_DIR/background-progress"
+printf '%s\t%s\t%s\n' 500 "$(( _c6_now - 5000 ))" "$(( _c6_now - 100 ))" > "$STATE_DIR/background-progress/bgpoll"
+run_probe_capture out rc 'list_really_idle_workers'
+assert_contains "CONTROL: the SAME eldest child keeps the frozen clock and surfaces (#1955)" \
     "$out" $'bgpoll\t'
 unset MOCK_PANE_STATE_bgpoll MOCK_BG_SHELLS_bgpoll MOCK_BG_RELIABLE_bgpoll \
       MOCK_BG_CPU_bgpoll MOCK_BG_OLDEST_START_bgpoll
@@ -4312,15 +4485,16 @@ NSTATE="$WORK/.state-1478"; mkdir -p "$NSTATE"
 printf '%s\n' \
   '{"event":"Notification","notification_type":"idle_prompt","window":"orchestrator","ts":2000}' \
   '{"event":"Notification","notification_type":"permission_prompt","window":"w7","ts":2001}' \
-  '{"event":"Notification","notification_type":"idle_prompt","window":"mission-control","ts":2002}' \
+  '{"event":"Notification","notification_type":"permission_prompt","window":"mission-control","ts":2002}' \
   '{"event":"Notification","notification_type":"idle_prompt","window":"w7","ts":2003}' \
+  '{"event":"Notification","notification_type":"idle_prompt","window":"w9","ts":2004}' \
   > "$NSTATE/worker-notifications.jsonl"
 _n1478() {  # _n1478 <TARGET-or-empty> <since>
     bash -c "set -uo pipefail; STATE_DIR='$NSTATE'; export STATE_DIR; ${1:+TARGET='$1'; export TARGET;} source '$PROBE'; _notifications_count_distinct_since $2" 2>/dev/null
 }
-assert_eq "#1478 default target: orchestrator's idle_prompt is NOT counted (w7 + mission-control = 2)" "$(_n1478 '' 1000)" "2"
-assert_eq "#1478 TARGET=mission-control: THAT window is excluded instead (orchestrator + w7 = 2)" "$(_n1478 mission-control 1000)" "2"
-assert_eq "#1478 CONTROL: the since-epoch filter still applies (only rows after 2002 → w7 = 1)" "$(_n1478 '' 2002)" "1"
+assert_eq "#1478 default target: orchestrator's idle_prompt is NOT counted (w7 + mission-control = 2; idle-only w9 is not counted, #1985)" "$(_n1478 '' 1000)" "2"
+assert_eq "#1478 TARGET=mission-control: THAT window is excluded instead (w7 = 1; the orchestrator's row is idle_prompt)" "$(_n1478 mission-control 1000)" "1"
+assert_eq "#1478 CONTROL: the since-epoch filter still applies (only rows after 2001 → mission-control = 1)" "$(_n1478 '' 2001)" "1"
 assert_eq "#1478 nothing but the orchestrator since the stamp → 0 is REACHABLE" "$(bash -c "set -uo pipefail; STATE_DIR='$NSTATE'; export STATE_DIR; source '$PROBE'; printf '%s\n' '{\"event\":\"Notification\",\"notification_type\":\"idle_prompt\",\"window\":\"orchestrator\",\"ts\":3000}' >> '$NSTATE/worker-notifications.jsonl'; _notifications_count_distinct_since 2999" 2>/dev/null)" "0"
 # The sed fallback arm (no jq) must agree with the jq arm.
 # jq is resolved with `command -v`; shadowing `command` in the child makes it

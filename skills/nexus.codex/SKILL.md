@@ -1,6 +1,6 @@
 ---
 name: nexus.codex
-description: "OpenAI Codex CLI in the nexus (<your-org>/nexus-code#1640). Layer 1: a Claude Code worker delegates a BOUNDED subtask to `codex exec` through `ng codex run` (monitor/codex-run.sh) and gets a typed verdict, the event stream, the final message, the diff of the tree and a list of every other write back, while the worker stays the owner of the report, the wrap-up and the skeptic contract. Covers when a co-worker is worth it, the exit-code vocabulary (7 = indeterminate, neither), the measured traps of a raw `codex exec` (it reads and APPENDS inherited stdin, it does not read OPENAI_API_KEY, its own bubblewrap sandbox cannot run a single command inside this nexus's kernel sandbox), the pinned install in its own package root, the model default, `--background` for long runs, and the hermetic mock Responses backend for testing against the real binary. Layer 2: a Codex TUI as a FIRST-CLASS worker, `spawn-worker.sh --harness codex` — what is reused unchanged, what differs (persisted folder trust, the TUI's auth.json, hooks → the nexus heartbeat and submit-stamp, pane-state's Codex classifier, `ng send` via harness/codex.sh, `codex resume`, report session id from CODEX_THREAD_ID), what a Codex worker does NOT get, and the coverage boundary."
+description: "Delegating a bounded subtask to OpenAI Codex (`ng codex run`, never a raw `codex exec`) or spawning a Codex worker (`spawn-worker.sh --harness codex`): exit codes, reading the diff, what a Codex worker lacks."
 ---
 
 # Codex as a supervised co-worker

@@ -395,7 +395,7 @@ echo '=== S1: the skill still states the rule this guard enforces ==='
 SKEPTIC_SKILL="$_test_dir/../../skills/nexus.skeptic/SKILL.md"
 if [[ -r "$SKEPTIC_SKILL" ]]; then
     assert_contains "S1 skill assigns the spawn to the orchestrator" \
-        "$(cat "$SKEPTIC_SKILL")" "the orchestrator composes the brief and spawns"
+        "$(cat "$SKEPTIC_SKILL" "${SKEPTIC_SKILL%/SKILL.md}"/reference/*.md)" "the orchestrator composes the brief and spawns"   # SKILL.md + reference/ (#1949)
 else
     printf '  FAIL: S1 cannot read %s\n' "$SKEPTIC_SKILL" >&2
     FAIL=$(( FAIL + 1 ))

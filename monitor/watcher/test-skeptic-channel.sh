@@ -513,16 +513,21 @@ assert_eq "role credible -> rc 0" "$rc" "0"
 assert_contains "role credible -> TERMINATES" "$out" "TERMINATES"
 assert_nofile "role verdict clears reviewed marker" "$PEND/orig-task"
 
-# suspect verdict at depth 1 -> second pass recommended at depth 2.
+# #2039: suspect at depth 1 WITHOUT pushback -> the same skeptic's next pass,
+# no skeptic of the skeptic.
 out=$(_wrapup_skeptic_step 50 sk-w2 your-org/your-nexus 1 "" "" "" suspect orig-task 1 0); rc=$?
 assert_eq "role suspect depth1 -> rc 0" "$rc" "0"
-assert_contains "role suspect -> SECOND-PASS" "$out" "SECOND-PASS SKEPTIC RECOMMENDED"
-assert_contains "role suspect -> next depth 2" "$out" "--skeptic-depth 2"
+assert_contains "#2039 role suspect, no pushback -> NEXT PASS IS YOURS" "$out" "NEXT PASS IS YOURS"
+assert_not_contains "#2039 …and no depth-2 spawn command" "$out" "--skeptic-depth 2"
+# suspect WITH recorded pushback -> the depth-2 skeptic of this skeptic.
+out=$(_wrapup_skeptic_step 50 sk-w2 your-org/your-nexus 1 "" "" "" suspect orig-task 1 0 "" "worker rejects F1"); rc=$?
+assert_contains "role suspect + pushback -> SECOND-PASS" "$out" "SECOND-PASS SKEPTIC RECOMMENDED"
+assert_contains "role suspect + pushback -> next depth 2" "$out" "--skeptic-depth 2"
 
 # suspect verdict AT the cap -> escalate, no further spawn. Pin the cap
 # explicitly (cap=2 via env) so the at-cap behaviour is asserted
 # generically, independent of the default value.
-out=$(MONITOR_SKEPTIC_MAX_DEPTH=2 _wrapup_skeptic_step 50 sk-w3 your-org/your-nexus 1 "" "" "" suspect orig-task 2 3); rc=$?
+out=$(MONITOR_SKEPTIC_MAX_DEPTH=2 _wrapup_skeptic_step 50 sk-w3 your-org/your-nexus 1 "" "" "" suspect orig-task 2 3 "" "pushback"); rc=$?
 assert_eq "role suspect at cap (cap=2) -> rc 0" "$rc" "0"
 assert_contains "role suspect at cap -> ESCALATE" "$out" "MAX SKEPTIC DEPTH REACHED"
 
@@ -530,17 +535,17 @@ assert_contains "role suspect at cap -> ESCALATE" "$out" "MAX SKEPTIC DEPTH REAC
 # recommends a second pass at depth 3 (NOT escalate). Revert max_depth to
 # 2 and this goes red — depth 2 would hit the cap and escalate. Config
 # does not define the key, so the code default is authoritative here.
-out=$(_wrapup_skeptic_step 50 sk-w3b your-org/your-nexus 1 "" "" "" suspect orig-task 2 0); rc=$?
+out=$(_wrapup_skeptic_step 50 sk-w3b your-org/your-nexus 1 "" "" "" suspect orig-task 2 0 "" "pushback"); rc=$?
 assert_contains "default cap 3: suspect depth2 -> SECOND-PASS (not escalate)" "$out" "SECOND-PASS SKEPTIC RECOMMENDED"
 assert_contains "default cap 3: suspect depth2 -> next depth 3" "$out" "--skeptic-depth 3"
 # And AT the new default cap (depth 3) the chain terminates by escalating
 # — the termination guarantee holds generically at the configured max.
-out=$(_wrapup_skeptic_step 50 sk-w3c your-org/your-nexus 1 "" "" "" suspect orig-task 3 0); rc=$?
+out=$(_wrapup_skeptic_step 50 sk-w3c your-org/your-nexus 1 "" "" "" suspect orig-task 3 0 "" "pushback"); rc=$?
 assert_contains "default cap 3: suspect depth3 (at cap) -> ESCALATE" "$out" "MAX SKEPTIC DEPTH REACHED"
 
-# credible but many findings (>= threshold) -> still a second pass.
+# credible but many findings (>= threshold) -> still another pass, by THIS skeptic (#2039).
 out=$(_wrapup_skeptic_step 50 sk-w4 your-org/your-nexus 1 "" "" "" credible orig-task 0 3); rc=$?
-assert_contains "role credible w/ findings -> SECOND-PASS" "$out" "SECOND-PASS SKEPTIC RECOMMENDED"
+assert_contains "role credible w/ findings -> NEXT PASS IS YOURS" "$out" "NEXT PASS IS YOURS"
 
 # --- F4: a 0-threshold is floored to 1 — a clean 0-findings credible
 #     pass TERMINATES (does not recommend a second pass). Without the
@@ -567,7 +572,7 @@ echo '=== Change 2: recursive skeptic sees the WHOLE chain + breaks ties ==='
 # here (that speculative re-assertion was the marker LEAK: a declined
 # recommendation stranded the markers and wedged retire-preflight forever).
 mkdir -p "$PEND"; echo 1 > "$PEND/sk-w1"; echo 1 > "$PEND/orig-task"
-out=$(_wrapup_skeptic_step 50 sk-w2 your-org/your-nexus 1 "" "" "" suspect sk-w1 2 0 orig-task); rc=$?
+out=$(_wrapup_skeptic_step 50 sk-w2 your-org/your-nexus 1 "" "" "" suspect sk-w1 2 0 orig-task "sk-w1 rejects the tie-break"); rc=$?
 assert_eq        "recursive suspect depth2 -> rc 0"                 "$rc" "0"
 assert_contains  "recursive -> SECOND-PASS at depth 3"             "$out" "--skeptic-depth 3"
 assert_contains  "recursive -> spawn cmd threads --skeptic-orig"   "$out" "--skeptic-orig orig-task"
@@ -588,7 +593,7 @@ assert_nofile    "recursive -> reviewed prior skeptic released"    "$PEND/sk-w1"
 # recommendation alone leaves nothing parked; spawn-worker.sh re-stamps the
 # block iff the orchestrator actually spawns the next skeptic).
 mkdir -p "$PEND"; echo 1 > "$PEND/orig-task2"
-out=$(_wrapup_skeptic_step 50 sk-first your-org/your-nexus 1 "" "" "" suspect orig-task2 1 0); rc=$?
+out=$(_wrapup_skeptic_step 50 sk-first your-org/your-nexus 1 "" "" "" suspect orig-task2 1 0 "" "orig-task2 rejects F2"); rc=$?
 assert_eq        "first-skeptic suspect -> rc 0"                   "$rc" "0"
 assert_contains  "first-skeptic -> SECOND-PASS at depth 2"         "$out" "--skeptic-depth 2"
 assert_contains  "first-skeptic -> threads original as --skeptic-orig" "$out" "--skeptic-orig orig-task2"
@@ -605,7 +610,7 @@ assert_nofile    "termination -> ORIGINAL worker released"         "$PEND/orig-t
 
 # Escalation AT the cap also releases the original worker (chain over).
 mkdir -p "$PEND"; echo 1 > "$PEND/orig-taskc"
-out=$(MONITOR_SKEPTIC_MAX_DEPTH=2 _wrapup_skeptic_step 50 sk-w2c your-org/your-nexus 1 "" "" "" suspect sk-w1c 2 3 orig-taskc); rc=$?
+out=$(MONITOR_SKEPTIC_MAX_DEPTH=2 _wrapup_skeptic_step 50 sk-w2c your-org/your-nexus 1 "" "" "" suspect sk-w1c 2 3 orig-taskc "pushback"); rc=$?
 assert_contains  "escalate-at-cap -> MAX DEPTH"                    "$out" "MAX SKEPTIC DEPTH REACHED"
 assert_nofile    "escalate-at-cap -> ORIGINAL worker released"     "$PEND/orig-taskc"
 
@@ -644,7 +649,7 @@ echo 0 > "$PEND/leak-target"            # spawn re-stamp (idempotent here)
 #     the reviewed target AND the skeptic's own marker — no leak, no rm.
 out=$(_wrapup_skeptic_step 70 leak-target-skeptic your-org/your-nexus 1 "" "" "" check leak-target 0 2); rc=$?
 assert_eq     "(b) check verdict -> rc 0"                          "$rc" "0"
-assert_contains "(b) check w/ findings -> SECOND-PASS recommended" "$out" "SECOND-PASS SKEPTIC RECOMMENDED"
+assert_contains "(b) check w/ findings -> the same skeptic's next pass (#2039)" "$out" "NEXT PASS IS YOURS"
 assert_nofile "(b) check verdict clears the TARGET marker (no rm)" "$PEND/leak-target"
 assert_nofile "(b) check verdict clears the SKEPTIC's OWN marker (no rm)" "$PEND/leak-target-skeptic"
 
@@ -924,7 +929,7 @@ assert_not_contains "#1095 …and no absence-derived reason token is composed" \
 # Guarded the same way: an empty `_SK_SPAWN_REASONS` would satisfy this
 # assertion vacuously, so assert the request was FILED before asserting
 # what it does not say.
-_wrapup_skeptic_step 881 w881 your-org/your-nexus 1 "" "" "" credible w881-target 1 3 \
+_wrapup_skeptic_step 881 w881 your-org/your-nexus 1 "" "" "" check w881-target 1 3 "" "pushback" \
     > "$WORK/o881b" 2>&1
 assert_eq "#881 CONTROL: the stated-count run still files a request" \
     "${_SK_SPAWN_REQ:-0}" "1"
@@ -2380,6 +2385,47 @@ printf 'zsh\0-c\0echo <<<"x"; cat <<EOF\nmonitor/skeptic-channel.sh await hb1450
 assert_eq "#1450 CONTROL: a herestring does not UNMASK a real heredoc body after it" \
     "$(proc_argv_skeptic_await_task "$_plant1426" || printf 'not-an-await')" "not-an-await"
 
+
+# ---- #2104: a verdict filed by the skeptic's wrap-up is visible in `status` --
+mkdir -p "$NEXUS_STATE_DIR"
+assert_eq "#2104 no verdict row: status line is the bare channel line" \
+    "$("$CHAN" status w1)" "open=0 ack=0 answered=0 total=0 done=0 done_at=- done_delivered=0 released=0 marker=0"
+printf '%s\n' '{"ts":"2026-11-19T12:46:55-08:00","agent":"monitor","event":"skeptic-verdict","window":"sk-w1","target-window":"w1","verdict":"check","depth":"1"}' \
+    '{"ts":"2026-11-19T12:47:00-08:00","agent":"monitor","event":"skeptic-verdict","window":"sk-w2","target-window":"w2","verdict":"credible","depth":"0"}' \
+    >> "$NEXUS_STATE_DIR/action-log.jsonl"
+assert_contains "#2104 total=0 yet the filed verdict is shown for its target" \
+    "$("$CHAN" status w1)" "total=0 done=0 done_at=- done_delivered=0 released=0 marker=0 verdicts=1 standing_verdict=check verdict_at=2026-11-19T12:46:55-08:00"
+
+echo "=== #2039: any chain member may ask any other; the request names its asker ==="
+_p2039=$(env -u TMUX_PANE "$CHAN" ask w2039-skeptic1 why-f2 --from w2039-worker --message "--from is text here, not a flag")
+assert_contains "#2039 ask --from records the asker" "$(cat "$_p2039")" "from: w2039-worker"
+assert_contains "#2039 …and a message body survives intact" "$(cat "$_p2039")" "--from is text here, not a flag"
+_p2039b=$(env -u TMUX_PANE "$CHAN" ask w2039-skeptic1 why-f3 --message "no asker given")
+assert_contains "#2039 an asker that cannot be resolved is recorded as unknown, never blank" "$(cat "$_p2039b")" "from: unknown"
+
+echo "=== #2039 (skeptic F2): any reviewed party pushes back against ITS reviewer ==="
+mk_prov pb-sk1 auto 1 true pb-worker
+mk_prov pb-sk2 auto 2 true pb-sk1 pb-worker
+_pbn() { bash -c 'shopt -s nullglob; a=("$1"/requests/*pb-sk*-skeptic-d*.md); echo "${#a[@]}"' _ "$NEXUS_STATE_DIR"; }
+_pb0=$(_pbn)
+_pbo=$(env -u TMUX_PANE "$CHAN" pushback pb-sk2 --from pb-sk1 --points "pb-sk1 rejects pb-sk2's tie-break on F2 as unsupported" 2>&1); _pbrc=$?
+assert_eq "#2039 F2 a reviewed SKEPTIC (depth 1) pushes back on its depth-2 reviewer -> rc 0" "$_pbrc" "0"
+assert_eq "#2039 F2 …filing ONE spawn-skeptic request" "$(( $(_pbn) - _pb0 ))" "1"
+_pbf=$(bash -c 'shopt -s nullglob; a=("$1"/requests/*pb-sk2-skeptic-d3*.md); cat "${a[@]}"' _ "$NEXUS_STATE_DIR")
+assert_contains "#2039 F2 …for a depth-3 skeptic OF the reviewer" "$_pbf" "target-window: pb-sk2"
+assert_contains "#2039 F2 …at depth 3"                             "$_pbf" "depth: 3"
+assert_contains "#2039 F2 …threading the chain root"               "$_pbf" "orig-window: pb-worker"
+assert_contains "#2039 F2 …deliberate, so the orchestrator decides" "$_pbf" "deliberate: true"
+assert_contains "#2039 F2 …and the points reach the reviewer's channel" \
+    "$(cat "$("$CHAN" dir pb-sk2)"/req-*-pushback.open.md 2>/dev/null)" "from: pb-sk1"
+_pb1=$(_pbn)
+_pbo=$(env -u TMUX_PANE MONITOR_SKEPTIC_MAX_DEPTH=2 "$CHAN" pushback pb-sk2 --from pb-sk1 --points "pb-sk1 rejects pb-sk2's tie-break on F2 again" 2>&1); _pbrc=$?
+assert_eq "#2039 F2 at the cap -> rc 3 (the orchestrator decides)" "$_pbrc" "3"
+assert_contains "#2039 F2 …and says so" "$_pbo" "The ORCHESTRATOR decides"
+assert_eq "#2039 F2 …filing no request" "$(_pbn)" "$_pb1"
+mk_prov pb-notsk auto 0 false ""
+env -u TMUX_PANE "$CHAN" pushback pb-notsk --from pb-x --points "this window is not a skeptic at all" >/dev/null 2>&1
+assert_eq "#2039 F2 pushback against a non-skeptic is REFUSED" "$?" "1"
 
 if (( FAIL == 0 )); then
     printf 'ALL TESTS PASSED (%d assertions)\n' "$PASS"

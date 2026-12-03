@@ -596,6 +596,7 @@ echo '=== D: resolver manifest — a fifth copy must not appear silently ==='
 # manifest is loud about a function whose relationship to window identity
 # changed, and the classification is what says which direction it changed in.
 EXPECTED_RESOLVERS=$(cat <<'EOF'
+_sw_launcher_died|monitor/spawn-worker.sh|not-a-resolver
 _idle_list_worker_windows|monitor/watcher/_idle_probe.sh|not-a-resolver
 _over_limit_evaluate_row|monitor/watcher/_over_limit.sh|not-a-resolver
 _pd_resolve_window_index|monitor/watcher/_idle_probe.sh|3state
@@ -673,20 +674,43 @@ _axis_name() {
     | command grep -v '/test' \
     | sed -E 's|^([^:]+):[0-9]+:[[:space:]]*([A-Za-z_]+)\(\).*|\2\|\1|'
 }
+# THE SCANNER STATE IS PER FILE (#1885 item 7). `inside` used to survive a file
+# boundary: a ONE-LINE function (`f() { …; }`) opens a body that no `^}` line
+# ever closes, so the scan carried it into the NEXT file and attributed that
+# file's lines to it — a phantom resolver named after a function in another
+# file (bundle 37 had to reshape `_longjob-watch-rig.sh` around it). Two fixes:
+# reset at FNR==1, and judge a one-liner on its own line instead of opening a
+# body. Held in a variable so the fixture case below runs the SAME program.
+# THE ONE-LINER TEST READS THE CODE, NOT THE COMMENT (#1889 F7). Testing the
+# raw line for a closing `}` judged a multi-line function whose HEADER COMMENT
+# ends in `}` (`f() {  # reads {window_id}`) as a one-liner, so its body was
+# never opened and a resolver there went undiscovered. A trailing comment is
+# stripped first, but only one holding no quote character: bash needs
+# whitespace before a comment's `#`, so `'#{window_id}'`, `${y#p}` and `$#` are
+# never touched, and a comment holding a quote is left as it was, which keeps
+# the old answer (under-discovery, the safe direction) rather than guessing.
+_AXIS_BEHAVIOUR_AWK='
+    FNR == 1 { inside=0; body="" }
+    /^[A-Za-z_][A-Za-z0-9_]*\(\)[[:space:]]*\{/ {
+        fn=$0; sub(/\(\).*/,"",fn)
+        code=$0; sub(/[[:space:]]#[^"\047]*$/,"",code)
+        if (code ~ /\}[[:space:]]*$/) {
+            if ($0 ~ /list-windows/ && $0 ~ /window_id|window_index/)
+                print fn "|" FILENAME
+            inside=0; next }
+        inside=1; body=""; next }
+    inside && /^\}/ {
+        if (body ~ /list-windows/ && body ~ /window_id|window_index/)
+            print fn "|" FILENAME
+        inside=0; next }
+    inside { body = body "\n" $0 }'
 _axis_behaviour() {
     # The same enumeration `gp_population` declares (#803) — one function, so
     # the population this suite ADVERTISES cannot drift from the one it SCANS.
     # Paths are made relative to the repo root here because the manifest's
     # column 2 is repo-relative and `awk`'s FILENAME echoes what it was given.
     _resolver_scan_files | sed "s|^$REPO_ROOT/||" | tr '\n' '\0' \
-    | xargs -0 awk '
-        /^[A-Za-z_][A-Za-z0-9_]*\(\)[[:space:]]*\{/ {
-            fn=$0; sub(/\(\).*/,"",fn); inside=1; body=""; next }
-        inside && /^\}/ {
-            if (body ~ /list-windows/ && body ~ /window_id|window_index/)
-                print fn "|" FILENAME
-            inside=0; next }
-        inside { body = body "\n" $0 }'
+    | xargs -0 awk "$_AXIS_BEHAVIOUR_AWK"
 }
 FOUND=$(cd "$REPO_ROOT" && { _axis_name; _axis_behaviour; } | sort -u)
 EXPECTED_PAIRS=$(cut -d'|' -f1,2 <<<"$EXPECTED_RESOLVERS" | sort -u)
@@ -737,6 +761,31 @@ assert_contains "D3 cc-auto-update consumer still aborts on unresolved" \
 # this exemption into the eighth instance of the class.
 assert_not_contains "D4 respawn consumer takes no action on an unknown state" \
     "$(sed -n '/state=\$(_respawn_probe_state/,/esac/p' "$MON/watcher/_respawn.sh")" "*)"
+
+# D6 — THE SCANNER STATE IS PER FILE (#1885 item 7). Two fixture files run
+# through the SAME awk program `_axis_behaviour` uses. The first ends in a
+# one-line function; the second opens with stray text naming list-windows and
+# window_id before its first `}`. Before the FNR==1 reset the one-liner's body
+# stayed open across the boundary and the scan printed a PHANTOM `a_one|…B.sh`.
+# The third file is a resolver written as a one-liner, which the old scanner
+# never closed and so never reported.
+_d6=$(mktemp -d "${TMPDIR:-/tmp}/resolver-d6.XXXXXX")
+printf '%s\n' 'a_one() { :; }' > "$_d6/A.sh"
+printf '%s\n' '# mentions list-windows and window_id, outside any function' '}' \
+    'real_res() {' "    tmux list-windows -F '#{window_id}'" '}' > "$_d6/B.sh"
+printf '%s\n' "one_res() { tmux list-windows -F '#{window_id}'; }" > "$_d6/C.sh"
+_d6_out=$(cd "$_d6" && awk "$_AXIS_BEHAVIOUR_AWK" A.sh B.sh C.sh | sort)
+assert_not_contains "D6 no phantom resolver carried across a file boundary" "$_d6_out" "a_one|"
+assert_contains "D6 control: the real multi-line resolver after the stray text is still found" "$_d6_out" "real_res|B.sh"
+assert_contains "D6 a resolver written as a ONE-LINER is judged on its own line" "$_d6_out" "one_res|C.sh"
+# D7 (#1889 F7): a MULTI-line resolver whose header comment ends in `}` is a
+# body, not a one-liner. The program before F7 read the comment's `}` as the
+# close and never opened the body, so this resolver was not reported.
+printf '%s\n' 'hdr_res() {   # resolves {window_id}' "    tmux list-windows -F '#{window_id}'" '}' > "$_d6/D.sh"
+_d7_out=$(cd "$_d6" && awk "$_AXIS_BEHAVIOUR_AWK" D.sh C.sh | sort)
+assert_contains "D7 a resolver whose HEADER COMMENT ends in } is judged by its body" "$_d7_out" "hdr_res|D.sh"
+assert_contains "D7 control: the quoted '#{window_id}' one-liner is still a one-liner" "$_d7_out" "one_res|C.sh"
+rm -rf "${_d6:?}"
 
 # D5 — THE AXIS ITSELF IS THE FIX, not the one resolver it found. Pin that the
 # behaviour axis actually sees `_version_window_id`, the resolver the name axis
@@ -1363,7 +1412,7 @@ srv tmux kill-session -t zz-1524 >/dev/null 2>&1 || true
 #
 # Expected-count guard: an assert_* that never runs reports 0 failures and
 # reads as a pass — the defect class this whole suite is about.
-EXPECTED=111  # 78 + Part I x15 (#944) + Part J x10 (#1318: the collision check spans sessions) + Part K x8 (#1524 row A)
+EXPECTED=116  # 78 + Part I x15 (#944) + Part J x10 (#1318: the collision check spans sessions) + Part K x8 (#1524 row A) + D6 x3 (#1885) + D7 x2 (#1889)
 echo
 echo "=== summary: $PASS passed, $FAIL failed ($(( PASS + FAIL )) assertions; expected $EXPECTED) ==="
 if (( PASS + FAIL != EXPECTED )); then

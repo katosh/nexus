@@ -91,16 +91,22 @@ selected=$(sed -n 's/^=== running \([0-9][0-9]*\) tests\{0,1\} (.*/\1/p' -- "$lo
 # row's line number, and whether the runner said it stopped without a verdict.
 read -r n_pass n_fail n_timeout n_skip n_envskip end_line end_rc last_row stopped < <(
     awk '
-        /^  PASS  /    { p++;  lr = NR }
-        /^  FAIL  /    { f++;  lr = NR }
-        /^  TIMEOUT  / { t++;  lr = NR }
-        /^  SKIP  /    { s++;  lr = NR }
-        /^  ENVSKIP  / { e++;  lr = NR }
+        # RERUN-ONCE (#2136, your-org/nexus-code#2148): the runner prints
+        # `  RERUN <suite> (red once; serial retry)` and then ONE more row for
+        # that suite. One suite = one row, the LAST decides: a rerun row REPLACES
+        # the suite'"'"'s earlier row, and only when the runner announced it, so
+        # two suites that merely share a name are still two rows.
+        /^  RERUN [^ ]+ \(/ { pend[$2] = 1; next }
+        /^  (PASS|FAIL|TIMEOUT|SKIP|ENVSKIP)  / {
+            nm = $2
+            if ((nm in last) && pend[nm]) { n[last[nm]]--; delete pend[nm] }
+            n[$1]++; last[nm] = $1; lr = NR
+        }
         /^=== run-tests: END rc=[0-9]+ \(/ {
             el = NR; rc = $0; sub(/^=== run-tests: END rc=/, "", rc); sub(/ .*/, "", rc)
         }
         /^=== run-tests: STOPPED WITHOUT REACHING A VERDICT/ { st = 1 }
-        END { printf "%d %d %d %d %d %d %s %d %d\n", p, f, t, s, e, el, (rc == "" ? "none" : rc), lr, st }
+        END { printf "%d %d %d %d %d %d %s %d %d\n", n["PASS"], n["FAIL"], n["TIMEOUT"], n["SKIP"], n["ENVSKIP"], el, (rc == "" ? "none" : rc), lr, st }
     ' "$log"
 )
 # THE PRODUCER'S STATUS IS NOT ON THIS PATH: `< <(awk …)` discards it, so a

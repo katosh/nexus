@@ -165,7 +165,7 @@ _dnw_refuse_unparseable() {
     if [[ ! -r "$hb_file" ]]; then
         why="exists but is not readable"
     elif [[ ! -s "$hb_file" ]]; then
-        why="exists but is EMPTY (0 bytes) — no in-repo writer produces this; all three use tmp+rename"
+        why="exists but is EMPTY (0 bytes) — no in-repo writer produces this; every one renames a complete file in through monitor/_hb_rmw.sh"
     elif ! jq empty "$hb_file" >/dev/null 2>&1; then
         why="exists but does not parse as JSON (jq empty failed)"
     fi
@@ -201,19 +201,13 @@ read_existing() {
     fi
 }
 
-write_atomic() {
-    local payload="$1"
-    local tmp="$hb_file.$$.tmp"
-    printf '%s\n' "$payload" > "$tmp" 2>/dev/null || {
-        echo "declare-no-wait.sh: cannot write $tmp" >&2
-        return 1
-    }
-    mv -f "$tmp" "$hb_file" 2>/dev/null || {
-        rm -f "$tmp"
-        echo "declare-no-wait.sh: cannot rename $tmp to $hb_file" >&2
-        return 1
-    }
-}
+# Every write goes through the ONE locked read-modify-rename
+# (your-org/nexus-code#1935), shared with every other writer of this file.
+# The refusal of an unparseable heartbeat runs INSIDE the locked section, so
+# the file it vouches for is the file the update reads. A refusal there still
+# exits 5 directly; the kernel drops the lock with the process.
+# shellcheck source=/dev/null
+. "$_dnw_dir/_hb_rmw.sh"
 
 # Print the authoritative record so a caller whose (kind, id) matched
 # nothing can SEE the real ids rather than guess at them. This is the
@@ -234,6 +228,46 @@ seed_skeleton() {
         --arg window "$window" \
         --argjson now "$now" \
         '{window: $window, last_activity: $now, external_waits: [], dismissed_waits: []}'
+}
+
+_dnw_existing() {
+    _dnw_refuse_unparseable
+    existing=$(read_existing)
+    if [[ "$existing" == '{}' ]]; then
+        existing=$(seed_skeleton)
+    fi
+}
+
+# Sets `had` (dismissals matched) and `existing` for the caller's report.
+_dnw_undismiss() {
+    _dnw_existing
+    had=$(printf '%s' "$existing" | jq -r \
+        --arg k "$kind" --arg i "$id" \
+        '[(.dismissed_waits // [])[] | select(.kind == $k and .id == $i)] | length')
+    [[ "$had" =~ ^[0-9]+$ ]] || had=0
+    printf '%s' "$existing" | jq -c \
+        --arg k "$kind" --arg i "$id" \
+        '.dismissed_waits = ((.dismissed_waits // []) | map(select(.kind != $k or .id != $i)))' \
+        > "$1" 2>/dev/null || return 2
+}
+
+# Sets `had` (outstanding waits lifted) and `existing`. Counting the entry
+# BEFORE mutating is the difference between "a wait was lifted" and "a row
+# was appended to a ledger nothing will ever match", and it is the only thing
+# that distinguishes them — the write itself succeeds either way.
+_dnw_dismiss() {
+    _dnw_existing
+    had=$(printf '%s' "$existing" | jq -r \
+        --arg k "$kind" --arg i "$id" \
+        '[(.external_waits // [])[] | select(.kind == $k and .id == $i)] | length')
+    [[ "$had" =~ ^[0-9]+$ ]] || had=0
+    printf '%s' "$existing" | jq -c \
+        --arg k "$kind" --arg i "$id" \
+        '.external_waits = ((.external_waits // []) | map(select(.kind != $k or .id != $i)))
+         | .dismissed_waits = (
+            ((.dismissed_waits // []) | map(select(.kind != $k or .id != $i)))
+            + [{kind: $k, id: $i}]
+        )' > "$1" 2>/dev/null || return 2
 }
 
 case "${1:-}" in
@@ -275,19 +309,8 @@ case "${1:-}" in
         # against, arriving through the UPGRADE path. All four hazard inputs
         # arrive on the CREATE path and are still refused there; removal can
         # only ever shrink the record, so an unvalidated id here is harmless.
-        _dnw_refuse_unparseable
-        existing=$(read_existing)
-        if [[ "$existing" == '{}' ]]; then
-            existing=$(seed_skeleton)
-        fi
-        had=$(printf '%s' "$existing" | jq -r \
-            --arg k "$kind" --arg i "$id" \
-            '[(.dismissed_waits // [])[] | select(.kind == $k and .id == $i)] | length')
-        [[ "$had" =~ ^[0-9]+$ ]] || had=0
-        updated=$(printf '%s' "$existing" | jq -c \
-            --arg k "$kind" --arg i "$id" \
-            '.dismissed_waits = ((.dismissed_waits // []) | map(select(.kind != $k or .id != $i)))')
-        write_atomic "$updated" || exit 2
+        had=0
+        hb_rmw "$hb_file" declare-no-wait.sh _dnw_undismiss || exit 2
         if (( had == 0 )); then
             printf 'declare-no-wait.sh: MATCHED NOTHING — no dismissal for (%s, %s) was on record for window %s.\n' \
                 "$kind" "$id" "$window" >&2
@@ -314,28 +337,8 @@ case "${1:-}" in
         id="${2:-}"
         [[ -n "$kind" && -n "$id" ]] || usage
         wait_id_check "$kind" "$id" || exit 2
-        _dnw_refuse_unparseable
-        existing=$(read_existing)
-        if [[ "$existing" == '{}' ]]; then
-            existing=$(seed_skeleton)
-        fi
-        # Count the entry BEFORE mutating. This is the difference
-        # between "a wait was lifted" and "a row was appended to a
-        # ledger nothing will ever match", and it is the only thing
-        # that distinguishes them — the write itself succeeds either
-        # way.
-        had=$(printf '%s' "$existing" | jq -r \
-            --arg k "$kind" --arg i "$id" \
-            '[(.external_waits // [])[] | select(.kind == $k and .id == $i)] | length')
-        [[ "$had" =~ ^[0-9]+$ ]] || had=0
-        updated=$(printf '%s' "$existing" | jq -c \
-            --arg k "$kind" --arg i "$id" \
-            '.external_waits = ((.external_waits // []) | map(select(.kind != $k or .id != $i)))
-             | .dismissed_waits = (
-                ((.dismissed_waits // []) | map(select(.kind != $k or .id != $i)))
-                + [{kind: $k, id: $i}]
-            )')
-        write_atomic "$updated" || exit 2
+        had=0
+        hb_rmw "$hb_file" declare-no-wait.sh _dnw_dismiss || exit 2
         if (( had == 0 )); then
             printf 'declare-no-wait.sh: RECORDED (pre-arm) — nothing to lift. (%s, %s) was not in external_waits for window %s.\n' \
                 "$kind" "$id" "$window" >&2

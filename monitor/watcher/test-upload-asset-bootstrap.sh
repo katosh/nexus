@@ -188,11 +188,11 @@ SRC_B="$WORK/dirB/02_heatmap.png"; mkdir -p "$(dirname "$SRC_B")"
 printf 'AAAA-content\n' > "$SRC_A"
 printf 'BBBB-content\n' > "$SRC_B"
 
-run_upload "$SRC_A" --repo-path assets/general/02_heatmap.png
+run_upload "$SRC_A" --repo-path assets/9/02_heatmap.png
 assert_eq "exit 0 on first upload"                  "$rc" "0"
 assert_not_contains "first upload does not warn"    "$stderr" "WARNING"
 
-run_upload "$SRC_B" --repo-path assets/general/02_heatmap.png
+run_upload "$SRC_B" --repo-path assets/9/02_heatmap.png
 assert_eq "exit 5 on clobbering upload"             "$rc" "5"
 assert_eq "clobbering upload prints no URL"         "$stdout" ""
 assert_contains "refusal names the basename"        "$stderr" "02_heatmap.png"
@@ -209,16 +209,16 @@ echo '=== no-op upload (identical content) → URL still emitted on stdout ==='
 SRC_C="$WORK/stable.txt"
 printf 'stable-content\n' > "$SRC_C"
 
-run_upload "$SRC_C" --repo-path assets/general/stable.txt
+run_upload "$SRC_C" --repo-path assets/9/stable.txt
 assert_eq "exit 0 on first stable upload"           "$rc" "0"
 url_first="$stdout"
 assert_contains "first upload emits a URL"          "$url_first" "https://github.com/fake-owner/fake-repo/raw/"
 
-run_upload "$SRC_C" --repo-path assets/general/stable.txt
+run_upload "$SRC_C" --repo-path assets/9/stable.txt
 assert_eq "exit 0 on no-op upload"                  "$rc" "0"
 assert_contains "no-op note is on stderr"           "$stderr" "unchanged; skipping commit"
 assert_contains "no-op STILL emits a URL on stdout" "$stdout" "https://github.com/fake-owner/fake-repo/raw/"
-assert_contains "no-op URL ends at the dest path"   "$stdout" "assets/general/stable.txt"
+assert_contains "no-op URL ends at the dest path"   "$stdout" "assets/9/stable.txt"
 
 # ---- summary ------------------------------------------------------------
 

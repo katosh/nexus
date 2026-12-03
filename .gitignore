@@ -115,3 +115,13 @@ monitor/shellenv/.zcompdump*
 .zerocount
 .timedout
 .accounted
+
+# Local secrets (TLS keys, hashed passwords, …), one subdir per consumer
+# (secrets/README.md). Only the generic template README and secrets/.gitignore
+# are tracked; the operator's provenance table lives in the ignored
+# secrets/PROVENANCE.md. This entry is defence in depth beside
+# secrets/.gitignore; monitor/secrets-guard.sh (run by leak-screen.yml) is the
+# check that holds even when both are bypassed with `git add -f`.
+/secrets/*
+!/secrets/.gitignore
+!/secrets/README.md

@@ -24,9 +24,10 @@
 # Concurrency: a non-blocking flock on WORKROOT/.jupyter/.crawl.lock —
 # if another crawl is mid-flight, this one exits 0 immediately.
 #
-# Side effect to know about: `labsh kernel register` installs ipykernel
-# into a project's .venv when it is missing (additive only, never an
-# upgrade).
+# Never installs (#2028, #2054): only a venv that ALREADY contains ipykernel
+# is registered (`labsh kernel register` would otherwise install ipykernel and
+# its dependencies, changing a pinned or digest-asserted venv). A venv without
+# it is skipped with a log line; whoever owns that venv installs ipykernel.
 #
 # Lmod-module-python venvs: a venv whose base interpreter is an Lmod
 # module Python (`pyvenv.cfg` `home = /app/software/Python/<VER>-GCCcore-<X>/bin`)
@@ -82,7 +83,7 @@ _spec_python() {
     python3 -c '
 import json, sys
 try:
-    d = json.load(open(sys.argv[1]))
+    d = json.load(open(sys.argv[1], "rb"))
     argv = d.get("argv") or []
     print(argv[0] if argv else "")
 except Exception:
@@ -182,6 +183,12 @@ crawl() {
                 skipped=$(( skipped + 1 ))
                 continue
             fi
+        fi
+        # Register-only: never let `labsh kernel register` install into a venv.
+        if ! timeout 20 "$d/.venv/bin/python" -B -c 'import ipykernel' >/dev/null 2>&1; then
+            say "SKIP $base: no ipykernel in its venv (the crawl never installs)"
+            skipped=$(( skipped + 1 ))
+            continue
         fi
         say "registering $base -> $name"
         # `9>&-` denies the crawl lock fd to register's whole subtree

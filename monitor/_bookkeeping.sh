@@ -126,13 +126,13 @@ BK_ERR=""
 #
 # ── THE DECLARED EXEMPTION: the `{w}` subtree is RAW, and that is a choice ─
 #
-# EIGHT of the retire-teardown surfaces are templated `{w}` — the raw window
+# TEN of the retire-teardown surfaces are templated `{w}` — the raw window
 # name, NOT the key. The count is what
 #     grep -cE '"\w+:[^"]*\{w\}' monitor/_bookkeeping.sh
 # reports at the commit that added this note; it is stated with its command
 # because a bare number in a comment is the first thing to rot: `user-prompt/{w}`, `machine-submit/{w}`,
 # `heartbeat/{w}.json`, `pane-change/{w}`, `worker-health/{w}.json`,
-# `bg-backoff/{w}`, `bg-firstseen/{w}`, and the `decisions/{w}.` prefix.
+# `bg-backoff/{w}`, `bg-firstseen/{w}`, `bg-members/{w}`, `background-progress/{w}`, and the `decisions/{w}.` prefix.
 # `spawn-prompts` is NOT among them — it was, wrongly, and this note certified
 # it; see that entry. They are OUTSIDE the injectivity invariant, and
 # saying so here is the point: an invariant with an undeclared exemption is
@@ -752,6 +752,7 @@ BK_RETIRE_SURFACES=(
     "file:windows/{s}.json"
     "file:skeptic/pending/{s}"
     "dir:skeptic/{s}"
+    "file:declared-exceptions/{s}.tsv"
     "prefix:decisions/{w}."
     # {s}, not {w} (your-org/nexus-code#941): the hook WRITES this sentinel
     # under the window KEY, so pruning by the raw name missed it entirely and
@@ -778,6 +779,12 @@ BK_RETIRE_SURFACES=(
     # no audit value, unlike the heartbeat itself — so pruning them is right.
     "tsv:orphan-async-state.tsv"
     "file:orphan-async-woken/{s}"
+    # your-org/nexus-code#2084, #2076: surfaces a retirement of a worker that ran a
+    # background job used to leave behind. NOT here, deliberately: wrap-up-output/
+    # (a DIRECTORY, the `ng wrap-up --last` replay record) and paste-locks/ (a
+    # sanitised name, shared locks).
+    "file:bg-members/{w}"
+    "file:background-progress/{w}"
 )
 
 # bk_retire_surface_covers <window> <relpath>

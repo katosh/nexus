@@ -45,10 +45,11 @@ case "${1:-}" in
   --help)
     [[ -n "${LJ_HELP_LOG:-}" ]] && echo help >> "$LJ_HELP_LOG"
     case "${LJ_HELP:-full}" in
-      full) printf 'Usage: claude [options]\n  --name <name>   Set a display name\n  --plugin-dir <path>   Load a plugin from a directory\n' ;;
-      old)  printf 'Usage: claude [options]\n  --name <name>   Set a display name\n' ;;
+      full) printf 'Usage: claude [options]\n  --name <name>   Set a display name\n  --plugin-dir <path>   Load a plugin from a directory\n  -v, --version   Output the version number\n' ;;
+      old)  printf 'Usage: claude [options]\n  --name <name>   Set a display name\n  -v, --version   Output the version number\n' ;;
       hang) sleep 60 ;;
       empty) : ;;
+      trunc0) printf 'Usage: claude [options]\n  --model <model>   m\n'; exit 0 ;;
       partial134) printf 'Usage: claude [options]\n'; exit 134 ;;
     esac; exit 0 ;;
   plugin)
@@ -231,6 +232,9 @@ r=$(hc_run "$HC7" partial134)
 [[ "$r" == "1,2,2" && "$(hc_entries "$HC7")" == 0 ]] && ok "C7a partial stdout + rc 134: UNKNOWN (name omitted, plugin-dir on the binary's word), not even memoised (2 probes, as C4a), NOTHING cached" || bad "C7a incomplete --help: got '$r', entries=$(hc_entries "$HC7") (want 1,2,2 and 0)"
 r=$(hc_run "$HC7" full)
 [[ "$r" == "0,0,1" ]] && ok "C7b the next process RE-PROBES and gets the real answer (no inherited 'no')" || bad "C7b after an incomplete probe: got '$r' (want 0,0,1)"
+HC8="$WORK/hc8"; mkdir -p "$HC8"
+r=$(hc_run "$HC8" trunc0)
+[[ "$(hc_entries "$HC8")" == 0 ]] && ok "C7c a help cut short at rc 0 (no closing --version option) is NOT cached (#2013)" || bad "C7c truncated rc-0 help was cached: got '$r', entries=$(hc_entries "$HC8")"
 
 echo "=== a disk cache of PASSED validations: binary + plugin bytes (#1704) ==="
 # LJ_VALIDATE_LOG counts real `plugin validate` runs. A cache hit is made

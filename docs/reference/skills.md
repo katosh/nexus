@@ -369,6 +369,13 @@ responsible-default heuristic for which mode fits, wrap-up enforcement,
 the worker↔skeptic comms channel (`monitor/skeptic-channel.sh`) plus its
 nudge, and bounded recursion so a skeptic-of-a-skeptic chain terminates.
 
+**Reference pages** (under `skills/nexus.skeptic/reference/`):
+`gate-and-settlement.md` (the retire gate, resolve, the push signal),
+`channel-internals.md` (notify-delta, obligations, operational gotchas),
+`reviewing-fixes-and-guards.md` (reviewing a fix, guard or mitigation) and
+`controls-and-mutants.md` (when a control, a kill count or a green suite is
+evidence).
+
 **Why a separate validation pass:** a worker that grades its own work
 inherits its own blind spots. An adversarial second agent, briefed to
 disprove rather than confirm, catches the errors the author cannot see.

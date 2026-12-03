@@ -6,10 +6,10 @@ name: tests (slow + integration)
 # both self-skipping. That gap is what let <your-org>/nexus-code#554
 # rot unguarded on dev (every integration scenario red, nothing
 # watching). This workflow closes it: it runs the FULL band with
-# both gates ON, on a nightly SCHEDULE (not a per-PR gate — the band
-# is too slow/heavy to block every push), plus manual dispatch.
+# both gates ON, on workflow_dispatch only since 2026-11-19 (the nightly
+# SCHEDULE was removed for the CI budget; not a per-PR gate either).
 #
-# It is intentionally NON-BLOCKING: it triggers only on schedule and
+# The full band is intentionally NON-BLOCKING: it runs only on
 # workflow_dispatch, so it never gates a PR. Its job is to keep the
 # slow/integration rot VISIBLE on a cadence and honestly report red
 # — the exact failure mode #559 (and #484 before it) exist to kill.
@@ -72,28 +72,26 @@ name: tests (slow + integration)
 #                                    tolerated red does not cost anyone a red
 #                                    check and a NEW red costs them one
 #                                    immediately. This is the band #729 lived in.
-#   SLOW + integration (full)     -> nightly/dispatch, as before. Still gated by
+#   SLOW + integration (full)     -> dispatch only (nightly removed 2026-11-19,
+#                                    CI budget). Still gated by
 #                                    the same enumerated tolerance.
 # ---------------------------------------------------------------------------
 on:
-  schedule:
-    # Nightly 07:00 UTC — after most pushes have settled, off the
-    # critical path (#559 "Proposed shape"). NOTE: this fires only once this
-    # file is on the DEFAULT branch; see the #737 note above.
-    - cron: '0 7 * * *'
   pull_request:
+    # Base main only: dev merges are tested locally, CI runs when dev is merged
+    # to main (operator 2026-11-19; skills/nexus.self-fix/reference/merge-and-ci-policy.md)
     # `edited` for the #604 reason every workflow here carries it: retargeting a
     # PR's base emits ONLY the `edited` event. The job is gated on the base
     # having actually changed, so title/body edits cost no runner minutes, and
     # the concurrency key below is the exact negation of that gate (#628/#736).
     types: [opened, synchronize, reopened, edited, ready_for_review]
-    branches: [main, dev]
+    branches: [main]
     paths:
       - 'monitor/**'
       - 'config/**'
       - '.github/workflows/tests-slow-integration.yml'
   push:
-    branches: [main, dev]
+    branches: [main]
     paths:
       - 'monitor/**'
       - 'config/**'
@@ -151,7 +149,10 @@ jobs:
   slow-band:
     name: SLOW band vs enumerated tolerance
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-latest
+    # PINNED, not ubuntu-latest (<your-org>/nexus-code#1894): GitHub moved
+    # ubuntu-latest to ubuntu-26.04 on 2026-10-19 (bash 5.3 vs the 5.2 pin,
+    # nine suites red in every band). Move off 24.04 only as a deliberate port.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -365,11 +366,11 @@ jobs:
           retention-days: 14
 
   slow-integration:
-    name: SLOW + integration band (scheduled)
+    name: SLOW + integration band (dispatch)
     # The full band stays off the per-PR/per-push path: it is the 30-60 min half.
     # `push` and `pull_request` get the cheap `slow-band` job above instead.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     # The band is dozens of multi-minute tests + per-scenario tmux
     # bring-up: order 30-60 min wall (#559 "Expected cost"). 120 min
     # leaves headroom for the resume-loop churn; a genuine overrun

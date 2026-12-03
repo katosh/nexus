@@ -27,10 +27,23 @@ _le_locals="${NEXUS_LOCALS:-$_le_root/locals}"
 
 export NEXUS_LOCALS="$_le_locals"
 
+# NEXUS_PATH_FRONT_OFF="… locals …" — a TEST-HARNESS OPT-OUT
+# (your-org/nexus-code#1925), the same space-separated vocabulary
+# monitor/shellenv/bash_env.sh already reads for the wrapper dirs. This file
+# and bash_env.sh run at the start of EVERY non-interactive bash and move
+# locals/bin to the FRONT, so a test that prepends a stub dir to PATH and runs
+# the code under test in a child `bash` got the REAL binary: on 2026-10-22 a
+# stubbed `uvx` launched a real jupyter-lab. With `locals` listed, locals/bin is
+# never moved ahead of what the caller put first: it is APPENDED when absent
+# and left where it is when present. The uv redirects are unchanged.
+_le_path_keep=0
+case " ${NEXUS_PATH_FRONT_OFF:-} " in *" locals "*) _le_path_keep=1 ;; esac
+
 # Prepend locals/bin to PATH, but only once (idempotent re-source).
 case ":${PATH:-}:" in
     *":$_le_locals/bin:"*) : ;;                       # already present
-    *) export PATH="$_le_locals/bin:${PATH:-}" ;;
+    *) if [ "$_le_path_keep" = 1 ]; then export PATH="${PATH:+$PATH:}$_le_locals/bin"
+       else export PATH="$_le_locals/bin:${PATH:-}"; fi ;;
 esac
 
 # PATH-ONLY mode (NEXUS_LOCALS_PATH_ONLY set) — for a user's GLOBAL
@@ -43,7 +56,7 @@ esac
 # Workers + the watcher/orchestrator launchers source WITHOUT this flag and
 # get the full redirect below (they are nexus-scoped by design).
 if [ -n "${NEXUS_LOCALS_PATH_ONLY:-}" ]; then
-    unset _le_src _le_root _le_locals 2>/dev/null
+    unset _le_src _le_root _le_locals _le_path_keep 2>/dev/null
     return 0 2>/dev/null || exit 0
 fi
 
@@ -113,7 +126,7 @@ _le_front_dir() {
 # Re-front locals/bin. The prepend-if-absent above (shared with PATH-ONLY mode,
 # whose operator-interactive semantics are deliberately left alone) is not enough
 # in full mode for the same reason the wrapper dirs were not: it can be buried.
-[ -d "$_le_locals/bin" ] && _le_front_dir "$_le_locals/bin"
+[ "$_le_path_keep" = 1 ] || { [ -d "$_le_locals/bin" ] && _le_front_dir "$_le_locals/bin"; }
 
 # Redirect ALL of uv's $HOME/XDG-derived state into the nexus-wide tree.
 export UV_PYTHON_INSTALL_DIR="$_le_locals/uv/python"
@@ -132,6 +145,12 @@ export UV_TOOL_DIR="$_le_locals/uv/tools"
 # valid and cheap (metadata only, no data copy). Non-degrading: if a target
 # ever spans a different filesystem, uv auto-falls-back to copy with a warning
 # — correctness is unaffected, only speed. Reversible: drop this line.
+# KEEP hardlink (operator ruling on your-org/nexus-code#2041, c6841077267: "We
+# should keep it at hardlink and avoid ever running copy after hardlink"). The
+# hazard is the MODE SWITCH: a copy-mode sync into a venv built here writes
+# through its hard links and truncates the shared cache inode for every linked
+# venv (702+ files zeroed 2026-11-12, your-org/your-nexus#541). monitor/uvwrap/uv,
+# fronted below, refuses exactly that.
 export UV_LINK_MODE="${UV_LINK_MODE:-hardlink}"
 
 # Bot-default `gh` — PATH-FRONT wrapper (your-org/nexus-code PR #349, operator
@@ -190,7 +209,7 @@ export UV_LINK_MODE="${UV_LINK_MODE:-hardlink}"
 # the very-front slots (established invariant: ghwrap leads).
 # Fronted in reverse of the desired final order, so the LAST call wins the
 # very-front slot. Final order:
-#   ghwrap : notifywrap : pipwrap : tmuxwrap : locals/bin : …
+#   ghwrap : notifywrap : pipwrap : tmuxwrap : uvwrap : locals/bin : …
 # (established invariant: ghwrap leads). Same order as front-path.zsh and
 # bash_env.sh, both of which already move-to-front correctly.
 # your-org/nexus-code#1188 - PER-WRAPPER fixture opt-out. Semantics, the
@@ -211,6 +230,10 @@ _le_front_off() {
     case " ${NEXUS_PATH_FRONT_OFF:-} " in *" $1 "*) return 0 ;; esac
     return 1
 }
+# uv link-mode guard (monitor/uvwrap, your-org/your-nexus#541): refuses a copy
+# into a venv holding hard-linked files. Fronted FIRST so it lands BEHIND
+# tmuxwrap and every incumbent keeps its slot.
+[ -d "$_le_root/monitor/uvwrap" ]     && ! _le_front_off uvwrap && _le_front_dir "$_le_root/monitor/uvwrap"
 [ -d "$_le_root/monitor/tmuxwrap" ]   && ! _le_front_off tmuxwrap && _le_front_dir "$_le_root/monitor/tmuxwrap"
 [ -d "$_le_root/monitor/pipwrap" ]    && ! _le_front_off pipwrap && _le_front_dir "$_le_root/monitor/pipwrap"
 [ -d "$_le_root/monitor/notifywrap" ] && ! _le_front_off notifywrap && _le_front_dir "$_le_root/monitor/notifywrap"
@@ -300,4 +323,4 @@ fi
 # Do not leak the helper into the sourcing shell (it is an implementation
 # detail of this file, and agents' interactive shells source it).
 unset -f _le_front_dir 2>/dev/null || :
-unset _le_src _le_root _le_locals 2>/dev/null
+unset _le_src _le_root _le_locals _le_path_keep 2>/dev/null

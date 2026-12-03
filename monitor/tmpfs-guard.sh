@@ -927,6 +927,20 @@ do_status() {
 do_daemon() {
     log "daemon start root=$ROOT interval=${INTERVAL_S}s older_than_h=$OLDER_H families=[$REAP_FAMILIES]"
     while :; do
+        # Re-resolve our cwd BY PATH every tick (your-org/nexus-code#1919): this
+        # loop runs for days with its cwd in the tree, and after a sandbox mount
+        # repair that cwd sits on the detached old mount. A no-op when healthy.
+        # >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+        if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+            _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+            [[ -w . ]] && _nx_hw=1
+            builtin cd -- "$PWD" >/dev/null 2>&1
+            [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+            if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+            { exec {_nx_hfd}<&-; } 2>/dev/null
+            unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+        fi
+        # <<< nexus cwd heal <<<
         QUIET=1 do_reap || log "daemon: reap returned $?"
         sleep "$INTERVAL_S" &
         wait $! || true
@@ -936,6 +950,20 @@ do_daemon() {
 do_check_daemon() {
     log "check-daemon start root=$ROOT interval=${INTERVAL_S}s (read-only: this loop NEVER reaps)"
     while :; do
+        # Re-resolve our cwd BY PATH every tick (your-org/nexus-code#1919): this
+        # loop runs for days with its cwd in the tree, and after a sandbox mount
+        # repair that cwd sits on the detached old mount. A no-op when healthy.
+        # >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+        if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+            _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+            [[ -w . ]] && _nx_hw=1
+            builtin cd -- "$PWD" >/dev/null 2>&1
+            [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+            if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+            { exec {_nx_hfd}<&-; } 2>/dev/null
+            unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+        fi
+        # <<< nexus cwd heal <<<
         QUIET=1 do_check || { _rc=$?; if [ "$_rc" = 100 ]; then log "check-daemon: FINDING (rc 100) — a pressure band was entered; see --check for the conditions, the owners and the byte breakdown. Nothing was removed."; else log "check-daemon: UNHEALTHY (rc $_rc — could not measure); nothing was removed"; fi; }
         sleep "$INTERVAL_S" &
         wait $! || true

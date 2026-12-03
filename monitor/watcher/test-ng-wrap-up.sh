@@ -2004,7 +2004,8 @@ reset_mocks
 write_skeptic_record sk-disp-skeptic victim
 export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk-disp-skeptic"
 run_ng stdout stderr rc wrap-up 77 "$DISP_REPORT" --repo override-org/override-repo \
-    --skeptic-role --skeptic-verdict suspect --skeptic-findings 2 --skeptic-target victim
+    --skeptic-role --skeptic-verdict suspect --skeptic-findings 2 --skeptic-target victim \
+    --skeptic-contradicted "victim rejects F1"   # #2039: only pushback files a request
 unset MOCK_TMUX MOCK_TMUX_WINDOW
 assert_eq       "#599 (role path) a skeptic's disputed no-further-pass wraps up (rc 0)" "$rc" "0"
 body=$(spawn_req_body)
@@ -2405,6 +2406,227 @@ assert_eq       "#815 CONTROL: clean window exits 0"       "$rc" "0"
 assert_file_exists "#815 CONTROL: clean window still ARMS" "$SK_PENDING/sk815-clean"
 assert_not_contains "#815 CONTROL: no suppression banner on a clean window" \
                 "$stdout" "ALREADY RESOLVED"
+
+echo '=== #1889 item 8: --skeptic-decision satisfied — an auto window whose review already happened ==='
+# `require` re-arms a completed review and `deny` says none was warranted, so an
+# auto window with a real, resolved review had no truthful value (measured
+# 2026-10-19: recorded as `deny`). `satisfied` is checked against the ledger.
+_sat_rows() { jq -c 'select(.event == "skeptic-decision" and .decision == "satisfied")' "$STATE_DIR/action-log.jsonl" 2>/dev/null | grep -c . ; }
+reset_mocks
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sat1889-none"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "reviewed elsewhere"
+assert_eq       "#1889 satisfied with NO ledger is refused" "$rc" "1"
+assert_contains "#1889 …and says no review is on the record" "$stderr" "there is NO skeptic ledger"
+assert_eq       "#1889 …and records no satisfied decision" "$(_sat_rows)" "0"
+
+reset_mocks
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sat1889"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo \
+    --skeptic-decision require --skeptic-rationale "touched shared infra"
+assert_file_exists "#1889 setup: a require round ARMED the window" "$SK_PENDING/sat1889"
+_sat_reqs=$(count_spawn_reqs)
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "a review is coming"
+assert_eq       "#1889 satisfied while a round is OUTSTANDING is refused" "$rc" "1"
+assert_contains "#1889 …naming the outstanding review" "$stderr" "a review is still OUTSTANDING"
+assert_file_exists "#1889 …and the marker is untouched" "$SK_PENDING/sat1889"
+
+run_ng stdout stderr rc skeptic resolve sat1889 \
+    --reason "CREDIBLE verdict landed unmatched-subject after a report amendment; see the skeptic report"
+assert_eq "#1889 setup: the orchestrator resolves it (real ng skeptic resolve)" "$rc" "0"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied
+assert_eq       "#1889 satisfied WITHOUT a rationale is refused, like every auto decision" "$rc" "1"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "resolved after a CREDIBLE pass"
+assert_eq       "#1889 satisfied after the resolve exits 0" "$rc" "0"
+assert_contains "#1889 …says SATISFIED, naming the ledger evidence" "$stdout" "SKEPTIC: SATISFIED (auto mode"
+assert_contains "#1889 …whose evidence carries the resolution" "$stdout" "resolutions=1"
+assert_eq       "#1889 …records exactly one satisfied decision" "$(_sat_rows)" "1"
+if [[ -e "$SK_PENDING/sat1889" ]]; then
+    printf '  FAIL: #1889 satisfied RE-ARMED a resolved window\n' >&2; FAIL=$(( FAIL + 1 ))
+else
+    printf '  PASS: #1889 satisfied left the resolved window un-armed\n'; PASS=$(( PASS + 1 ))
+fi
+assert_eq       "#1889 …and filed no new spawn-skeptic request" "$(count_spawn_reqs)" "$_sat_reqs"
+assert_contains "#1893 …and the row names the issue and HOW it was settled" "$stdout" \
+                "issue=77 settled_by=resolution"
+# The resolution closed the arm for issue 77 only. A wrap-up of ANOTHER issue on
+# the same window must not borrow it.
+run_ng stdout stderr rc wrap-up 99 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "borrowing the issue-77 resolution"
+assert_eq       "#1893 S1 a resolution of issue 77's arm does not satisfy issue 99" "$rc" "1"
+assert_contains "#1893 …saying the record is about OTHER issues" "$stderr" "about OTHER issues"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+
+echo '=== #1893 S1: satisfied is bound to THIS issue and to a PASSING verdict ==='
+# The #1891 skeptic's reproduction, verbatim in shape: window `satx` wraps issue
+# 77 with `require`, its skeptic files `refuted` (which discharges the arm), and
+# the same window then wraps issue 99 with `satisfied`. Before #1893 that was
+# rc 0, `SKEPTIC: SATISFIED`, and the banner never printed `refuted`.
+reset_mocks
+S1_R="$FAKE_NEXUS/reports/nexus_2026-05-15_100000_s1-r.md"
+write_report "$S1_R"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satx"
+run_ng stdout stderr rc wrap-up 77 "$S1_R" --repo override-org/override-repo --no-comment \
+    --skeptic-decision require --skeptic-rationale "touched shared infra"
+assert_file_exists "#1893 setup: satx is armed on issue 77" "$SK_PENDING/satx"
+S1_REV="$FAKE_NEXUS/reports/nexus_2026-05-15_110000_s1-rev.md"
+write_report "$S1_REV" second-pass; printf '\nthe claim does not hold.\n' >> "$S1_REV"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satx-sk"
+run_ng stdout stderr rc wrap-up 77 "$S1_REV" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target satx --skeptic-depth 1 \
+    --skeptic-verdict refuted --skeptic-findings 4
+assert_eq      "#1893 setup: the skeptic files REFUTED on issue 77" "$rc" "0"
+assert_no_file "#1893 setup: …which discharges the arm" "$SK_PENDING/satx"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satx"
+_s1_before=$(_sat_rows)
+run_ng stdout stderr rc wrap-up 99 "$S1_R" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "a review is on the record"
+assert_eq       "#1893 S1 THE REPRODUCTION: a REFUTED verdict on 77 does not satisfy 99" "$rc" "1"
+assert_not_contains "#1893 …and nothing claims SATISFIED" "$stdout" "SKEPTIC: SATISFIED"
+assert_eq       "#1893 …and no satisfied decision is recorded" "$(_sat_rows)" "$_s1_before"
+# Same issue, same refuted verdict: the issue matches, the VALUE does not pass.
+run_ng stdout stderr rc wrap-up 77 "$S1_R" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "a review is on the record"
+assert_eq       "#1893 S1 a REFUTED verdict on 77 does not satisfy 77 either" "$rc" "1"
+assert_contains "#1893 …and the refusal NAMES the verdict" "$stderr" '`refuted`'
+assert_eq       "#1893 …still no satisfied decision" "$(_sat_rows)" "$_s1_before"
+
+# CONTROL — a CREDIBLE verdict on the same issue is still accepted, and the row
+# says which verdict and which issue. Without this the refusals above pass on a
+# build that refuses every satisfied.
+reset_mocks
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="saty"
+run_ng stdout stderr rc wrap-up 77 "$S1_R" --repo override-org/override-repo --no-comment \
+    --skeptic-decision require --skeptic-rationale "touched shared infra"
+assert_file_exists "#1893 control setup: saty is armed on issue 77" "$SK_PENDING/saty"
+S1_CREV="$FAKE_NEXUS/reports/nexus_2026-05-15_120000_s1-crev.md"
+write_report "$S1_CREV" no-further-pass; printf '\nthe claim holds.\n' >> "$S1_CREV"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="saty-sk"
+run_ng stdout stderr rc wrap-up 77 "$S1_CREV" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target saty --skeptic-depth 1 \
+    --skeptic-verdict credible --skeptic-findings 0
+assert_eq      "#1893 control setup: the skeptic files CREDIBLE on issue 77" "$rc" "0"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="saty"
+run_ng stdout stderr rc wrap-up 77 "$S1_R" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "CREDIBLE pass on this issue"
+assert_eq       "#1893 CONTROL: a CREDIBLE verdict on 77 satisfies 77" "$rc" "0"
+assert_contains "#1893 CONTROL: …and the row names the verdict and the issue" "$stdout" \
+                "issue=77 settled_by=verdict verdict=credible"
+# …but the same CREDIBLE verdict is about 77, not 99.
+run_ng stdout stderr rc wrap-up 99 "$S1_R" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "borrowing the issue-77 pass"
+assert_eq       "#1893 S1 a CREDIBLE verdict on 77 does not satisfy 99" "$rc" "1"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+
+echo '=== #1968: a CHANNEL-ONLY wrap-up (no issue) can reach satisfied ==='
+# demo-c1, 2026-10-27: the skeptic recorded CREDIBLE through a `--reply-to`
+# wrap-up and the orchestrator resolved, yet the worker's channel-only
+# `satisfied` refused "no PASSING review of issue <none>", because the
+# settlement lookup refused an empty issue. Issue-less rows carry `-` in the
+# issue field; the ledgers below are that record's exact shape.
+_req1968() {   # file + claim a request on the REAL channel; print its id
+    local id
+    id=$(printf 'q\n' | env -u NEXUS_ROOT NEXUS_STATE_DIR="$STATE_DIR" \
+        "$FAKE_NEXUS/monitor/request-channel.sh" file --origin remote-x \
+        --kind question --reply required --slug "$1" -) || return 1
+    mv "$STATE_DIR/requests/$id.new.md" "$STATE_DIR/requests/$id.claimed.md" && printf '%s' "$id"
+}
+_led1968() {   # <window> <verdict> <issue-field>
+    local sha=5c01df3e92588c4ef167ccd5a0d7df7142424527c99b3f80c05d2c3f57d6deeb
+    mkdir -p "$SK_PENDING"
+    printf 'armed\t%s\t2026-10-27T05:31:52-07:00\t%s\treports/w_2026-10-26_201522_x.md\n' "$sha" "$3" > "$SK_PENDING/.$1.ledger"
+    printf 'discharged\t%s\t2026-10-27T06:08:34-07:00\t%s\t%s\t%s-sk\tasserted-path\t%s\n' "$sha" "$2" "$3" "$1" "$sha" >> "$SK_PENDING/.$1.ledger"
+}
+reset_mocks
+_led1968 satch credible -
+printf 'resolved\t-\t2026-10-27T06:09:14-07:00\tskeptic-channel.sh resolve\tsatch-sk CREDIBLE recorded locally\n' >> "$SK_PENDING/.satch.ledger"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satch"
+_r1968=$(_req1968 s1968a)
+_s1968_before=$(_sat_rows)
+run_ng stdout stderr rc wrap-up --reply-to "$_r1968" "$REPORT" \
+    --skeptic-decision satisfied --skeptic-rationale "CREDIBLE on the channel, resolved"
+assert_eq       "#1968 a channel-only wrap-up with an issue-less CREDIBLE verdict is satisfied" "$rc" "0"
+assert_contains "#1968 …says SATISFIED" "$stdout" "SKEPTIC: SATISFIED (auto mode"
+assert_contains "#1968 …settled by the credible verdict" "$stdout" "settled_by=verdict verdict=credible"
+assert_eq       "#1968 …and records exactly one more satisfied decision" "$(_sat_rows)" "$(( _s1968_before + 1 ))"
+# A numbered wrap-up on the same window cannot borrow the issue-less verdict.
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "borrowing the channel pass"
+assert_eq       "#1968 an issue-less verdict does not satisfy a wrap-up of issue 77" "$rc" "1"
+# CONTROL: the value still decides. An issue-less REFUTED refuses.
+reset_mocks
+_led1968 satch2 refuted -
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satch2"
+run_ng stdout stderr rc wrap-up --reply-to "$(_req1968 s1968b)" "$REPORT" \
+    --skeptic-decision satisfied --skeptic-rationale "a review is on the record"
+assert_eq       "#1968 CONTROL an issue-less REFUTED does not satisfy" "$rc" "1"
+assert_contains "#1968 CONTROL …naming the verdict" "$stderr" '`refuted`'
+# …and a verdict on issue 77 does not satisfy a channel-only wrap-up.
+reset_mocks
+_led1968 satch3 credible 77
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satch3"
+run_ng stdout stderr rc wrap-up --reply-to "$(_req1968 s1968c)" "$REPORT" \
+    --skeptic-decision satisfied --skeptic-rationale "borrowing the issue-77 pass"
+assert_eq       "#1968 a CREDIBLE verdict on issue 77 does not satisfy a channel-only wrap-up" "$rc" "1"
+assert_contains "#1968 …saying the record is about OTHER issues" "$stderr" "about OTHER issues"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+
+echo '=== #1899 F1: the issue key is compared EXACTLY (77 vs 778, 77 vs 7) ==='
+# Skeptic F1 on #1898: the mutant `$5 == want` -> `$5 ~ want` in
+# `_skeptic_issue_settlement` survived the whole suite, because no case had one
+# issue number that is a SUBSTRING of another. A regex match lets a verdict on
+# 778 settle 77 (`"778" ~ /77/`) and one on 77 settle 7 (`"77" ~ /7/`).
+reset_mocks
+_led1968 satf1a credible 778
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satf1a"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "borrowing the issue-778 pass"
+assert_eq "#1899 F1 a CREDIBLE verdict on 778 does not satisfy a wrap-up of 77" "$rc" "1"
+reset_mocks
+_led1968 satf1b credible 77
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="satf1b"
+run_ng stdout stderr rc wrap-up 7 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision satisfied --skeptic-rationale "borrowing the issue-77 pass"
+assert_eq "#1899 F1 a CREDIBLE verdict on 77 does not satisfy a wrap-up of 7" "$rc" "1"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+
+echo '=== N2 (bundle 49): a skeptic spawned with NO ledger, reporting through the channel ==='
+# 2026-11-03: the skeptic was spawned without -r (no arm) and reported with
+# `ng request file --kind wrap-up`, which writes no ledger row. The target's
+# --skeptic-satisfied then said "could not READ the ledger", which is false:
+# there was none. The refusal stays (release polarity); its words now say
+# which, and name the verb that records a verdict without a GitHub write.
+reset_mocks
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="n2w"
+N2_R="$FAKE_NEXUS/reports/nexus_2026-05-15_120000_n2-target.md"
+write_report "$N2_R"; printf '\nthe target result.\n' >> "$N2_R"
+assert_eq "N2 setup: no ledger exists for n2w" "$([[ -e "$SK_PENDING/.n2w.ledger" ]] && echo present || echo absent)" "absent"
+run_ng stdout stderr rc wrap-up 77 "$N2_R" --repo override-org/override-repo --no-comment \
+    --skeptic-satisfied --skeptic-satisfied-by "$N2_R"
+assert_eq           "N2 no ledger: --skeptic-satisfied still refuses" "$rc" "1"
+assert_contains     "N2 no ledger: …says NO ledger exists" "$stderr" "NO skeptic ledger exists for 'n2w'"
+assert_not_contains "N2 no ledger: …and does NOT claim it could not read one" "$stderr" "could not READ"
+assert_contains     "N2 no ledger: …naming the channel form of the recording verb" "$stderr" "ng wrap-up --reply-to <its spawn request id>"
+# The remedy it names WORKS: the skeptic records through `--reply-to` (no
+# issue, no GitHub write), asserting the subject it read, and the target's
+# citation of that subject then satisfies.
+N2_SK="$FAKE_NEXUS/reports/nexus_2026-05-15_120000_n2-sk.md"
+write_report "$N2_SK" no-further-pass; printf '\nthe claim holds.\n' >> "$N2_SK"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="n2w-sk"
+run_ng stdout stderr rc wrap-up --reply-to "$(_req1968 n2sk)" "$N2_SK" \
+    --skeptic-role --skeptic-target n2w --skeptic-depth 1 \
+    --skeptic-verdict credible --skeptic-findings 0 --skeptic-subject "$N2_R"
+assert_eq "N2 remedy: the skeptic's channel-only verdict wrap-up exits 0" "$rc" "0"
+assert_eq "N2 remedy: …and it CREATED the target's ledger with a discharge" \
+    "$(awk -F'\t' '$1=="discharged"' "$SK_PENDING/.n2w.ledger" 2>/dev/null | grep -c .)" "1"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="n2w"
+run_ng stdout stderr rc wrap-up 77 "$N2_R" --repo override-org/override-repo --no-comment \
+    --skeptic-satisfied --skeptic-satisfied-by "$N2_R"
+assert_eq "N2 remedy: the target's --skeptic-satisfied citing that subject now passes" "$rc" "0"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
 
 echo '=== #815 F6: a resolution SUPERSEDED by a later verdict is not sticky ==='
 # Skeptic finding F6. `.cleared-rationale` is append-only and never removed, and
@@ -2963,7 +3185,8 @@ export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk-override-worker"
 # signal, which is the only thing allowed to override the author (#678).
 run_ng stdout stderr rc wrap-up 77 "$HON_REPORT" --repo override-org/override-repo \
     --skeptic-role --skeptic-target sk-reviewed-worker --skeptic-depth 1 \
-    --skeptic-verdict refuted --skeptic-findings 4
+    --skeptic-verdict refuted --skeptic-findings 4 \
+    --skeptic-contradicted "worker rejects the refutation"   # #2039
 unset MOCK_TMUX MOCK_TMUX_WINDOW
 assert_eq "#685 override wrap-up exits 0" "$rc" "0"
 assert_eq "#685 the OVERRIDE event is ON DISK" \
@@ -2990,7 +3213,8 @@ export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk-concur-worker"
 # NOT derive a second pass — so this is precisely the fall-through case.
 run_ng stdout stderr rc wrap-up 77 "$CONC_REPORT" --repo override-org/override-repo \
     --skeptic-role --skeptic-target sk-reviewed-worker --skeptic-depth 1 \
-    --skeptic-verdict check --skeptic-findings 4
+    --skeptic-verdict check --skeptic-findings 4 \
+    --skeptic-contradicted "worker rejects F2"   # #2039: only pushback files a request
 unset MOCK_TMUX MOCK_TMUX_WINDOW
 assert_eq "#685 concur wrap-up exits 0" "$rc" "0"
 body=$(spawn_req_body)
@@ -3009,7 +3233,8 @@ export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk-nodisp-worker"
 # the wrong arm, with a label that no longer described it.
 run_ng stdout stderr rc wrap-up 77 "$NODISP_REPORT" --repo override-org/override-repo \
     --skeptic-role --skeptic-target sk-reviewed-worker --skeptic-depth 1 \
-    --skeptic-verdict check --skeptic-findings 4
+    --skeptic-verdict check --skeptic-findings 4 \
+    --skeptic-contradicted "worker rejects F2"   # #2039
 unset MOCK_TMUX MOCK_TMUX_WINDOW
 assert_eq "#685 no-disposition wrap-up exits 0" "$rc" "0"
 body=$(spawn_req_body)
@@ -3045,7 +3270,8 @@ reset_mocks
 export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk-realdispute-worker"
 run_ng stdout stderr rc wrap-up 77 "$HON_REPORT" --repo override-org/override-repo \
     --skeptic-role --skeptic-target sk-reviewed-worker --skeptic-depth 1 \
-    --skeptic-verdict refuted --skeptic-findings 4
+    --skeptic-verdict refuted --skeptic-findings 4 \
+    --skeptic-contradicted "worker rejects the refutation"   # #2039
 unset MOCK_TMUX MOCK_TMUX_WINDOW
 body=$(spawn_req_body)
 assert_contains "#685 CONTROL: a severity signal overriding the author IS a dispute" \
@@ -3260,7 +3486,9 @@ echo '=== #984: a skeptic returns a verdict — the DISCHARGE is now RECORDED ==
 # reviewer happened to be holding. That is the difference between carrying a
 # subject from birth and re-deriving one at the end (#963).
 SK984_REV="$FAKE_NEXUS/reports/nexus_2026-05-12_110000_review.md"
-write_report "$SK984_REV"
+# A CLEAN discharge states it: since #2039 a skeptic's `second-pass` is a
+# recorded delta owed, which (correctly) re-arms an identical re-wrap.
+write_report "$SK984_REV" no-further-pass
 printf '\nreviewer notes, deliberately different bytes\n' >> "$SK984_REV"
 export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk-sk984"
 run_ng stdout stderr rc wrap-up 984 "$SK984_REV" --repo override-org/override-repo \
@@ -3524,7 +3752,7 @@ F1B_B="$FAKE_NEXUS/reports/nexus_2026-05-13_152000_f1b-b.md"
 F1B_REV="$FAKE_NEXUS/reports/nexus_2026-05-13_151000_f1b-rev.md"
 write_report "$F1B_A"
 write_report "$F1B_B"; printf '\n## round two\n\ndifferent bytes.\n' >> "$F1B_B"
-write_report "$F1B_REV"; printf '\nreviewer\n' >> "$F1B_REV"
+write_report "$F1B_REV" no-further-pass; printf '\nreviewer\n' >> "$F1B_REV"   # a clean discharge says so (#2039)
 F1B_A_SHA=$(sha256sum < "$F1B_A" | awk '{print $1}')
 F1B_B_SHA=$(sha256sum < "$F1B_B" | awk '{print $1}')
 assert_eq "F1b fixture: the two rounds really use DIFFERENT artefacts" \
@@ -3827,6 +4055,61 @@ assert_eq "#1114 CONTROL: a genuine sentence boundary DOES still cut" \
 assert_eq "#1114 an initial (\`J. Smith\`) is not a sentence end" \
     "$(x_teaser 'J. Smith reviewed the change and found no defects in the boundary rule at all.')" \
     'J. Smith reviewed the change and found no defects in the boundary rule at all.'
+
+echo '=== #1955 item 4: never cut inside an open **bold** or `code` span ==='
+# Measured twice on your-nexus#423 (c6392425923): this exact bullet composed to
+# `… abc1234d): **CHECK.` — the verdict's qualifier dropped and the bold left
+# open, because `**CHECK` + ` B` passes the #1114 boundary rule on its own.
+R_SPAN='- Skeptic `w1-sk` on #42 A4 + A7 (`plans/X/PLAN.md` @ docs abc1234d): **CHECK. BIND-OK: NO, until one dated follow-up amendment lands** (text only, no data needed). The G anchor holds.'
+x_span=$(x_teaser "$R_SPAN")
+assert_eq "#1955 the measured bullet keeps its bold span WHOLE (cut at the next boundary)" \
+    "$x_span" '- Skeptic `w1-sk` on #42 A4 + A7 (`plans/X/PLAN.md` @ docs abc1234d): **CHECK. BIND-OK: NO, until one dated follow-up amendment lands** (text only, no data needed).'
+assert_eq "#1955 …so the teaser's \`**\` count is even" \
+    "$(( ( ${#x_span} - $(printf '%s' "$x_span" | sed 's/\*\*//g' | wc -c) ) / 2 % 2 ))" "0"
+assert_eq "#1955 a period inside a \`code\` span is not a sentence end either" \
+    "$(x_teaser 'Ran `make test. Then lint` and both passed. The second sentence must not appear.')" \
+    'Ran `make test. Then lint` and both passed.'
+# CONTROL: a CLOSED span before the boundary must not stop the cut — otherwise
+# "never cut after any markup" would pass the two rows above.
+assert_eq "#1955 CONTROL: a CLOSED bold span before a genuine boundary still cuts there" \
+    "$(x_teaser '**CHECK.** The verdict holds for both PRs. The second sentence must not appear.')" \
+    '**CHECK.** The verdict holds for both PRs.'
+
+echo '=== #1958: the 200-char CAP never publishes an open **bold** or `code` span ==='
+# The #1955 walk declines a boundary inside an open span, so a span that crosses
+# the cap leaves the composer on the CAP path, which cut wherever 200 fell. The
+# bundle-46 skeptic reproduced it; at 7706f659 these two rows composed to
+# `… is **BLOCK because … a rerun could...` and `… `monitor/… for one...`.
+x_bold_parity() { local b="${1//\*\*/}"; printf '%s' $(( (${#1} - ${#b}) / 2 % 2 )); }
+x_tick_parity() { local b="${1//\`/}"; printf '%s' $(( (${#1} - ${#b}) % 2 )); }
+R_CAPB='The verdict on the pin is **BLOCK because the cc-harness gate fails on two of nine scenarios and the residual difference between the arms is a mechanism rather than a count that a rerun could plausibly clear away** and the rest.'
+x_capb=$(x_teaser "$R_CAPB")
+assert_eq "#1958 a bold span crossing the cap is CLOSED (even \`**\` count)" \
+    "$(x_bold_parity "$x_capb")" "0"
+assert_eq "#1958 …closed on the last whole word, before the ellipsis" \
+    "${x_capb: -16}" 'rerun could**...'
+R_CAPC='The guard selected by the run is `monitor/watcher/test-idle-probe.sh with a filter that names every case added by the bundle and a timeout that bounds the slowest one at well under the budget for one run` and it passed.'
+x_capc=$(x_teaser "$R_CAPC")
+assert_eq "#1958 a code span crossing the cap is CLOSED (even backtick count)" \
+    "$(x_tick_parity "$x_capc")" "0"
+assert_eq "#1958 …closed on the last whole word, before the ellipsis" \
+    "${x_capc: -11}" 'for one`...'
+# CONTROL: spans CLOSED before the cap get nothing appended — otherwise "always
+# append a closer" would pass both rows above.
+R_CAPN='The verdict is **BLOCK** and the gate `fails` on two of nine scenarios, so the residual difference between the two arms of the experiment is a mechanism rather than a count that any rerun could plausibly clear away from the record.'
+assert_eq "#1958 CONTROL: spans closed before the cap are left alone" \
+    "$(x_teaser "$R_CAPN")" \
+    'The verdict is **BLOCK** and the gate `fails` on two of nine scenarios, so the residual difference between the two arms of the experiment is a mechanism rather than a count that any rerun could...'
+# The helper's edges, driven directly: an opener with nothing after it is
+# dropped, not closed onto nothing; `**` inside an open code span is literal.
+assert_eq "#1958 a trailing bare \`**\` opener is dropped" \
+    "$(_wrapup_close_spans 'all nine scenarios ran **')" 'all nine scenarios ran'
+assert_eq "#1958 a trailing bare backtick opener is dropped" \
+    "$(_wrapup_close_spans 'ran `a` and `')" 'ran `a` and'
+assert_eq "#1958 \`**\` inside an open code span is literal (only the backtick closes)" \
+    "$(_wrapup_close_spans 'ran `x ** y')" 'ran `x ** y`'
+assert_eq "#1958 an open code span INSIDE open bold closes in nesting order" \
+    "$(_wrapup_close_spans 'is **BLOCK on `gate')" 'is **BLOCK on `gate`**'
 
 echo '=== #1114 the REFUSAL — the half that generalises past the boundary rule ==='
 # A sharper boundary is still a heuristic; it can only be right about the cases
@@ -4176,6 +4459,60 @@ assert_contains "#1132 REFUSE: more open arms than this citation can close" "$_t
 assert_contains "#1132 …and says so, rather than closing them silently" \
     "$_t1132" "arms are outstanding"
 
+echo '=== report-check and wrap-up name the SAME citation when the verdict names A and the arm names B ==='
+# The arm froze the report's bytes B; the reviewer asserted DIFFERENT bytes A
+# (`--skeptic-subject <sha>` after the worker amended the report), so the
+# verdict landed `asserted-not-armed` and B stayed open. `report-check` used to
+# print the ONE OUTSTANDING ARM (B) as the `--skeptic-satisfied-by` citation,
+# and `wrap-up --skeptic-satisfied` refuses B because no verdict names it: two
+# tools, opposite remedies for one gate. The case drives both verbs end to end
+# and requires the citation the first PRINTS to be one the second ACCEPTS.
+reset_mocks
+_ab_w=wrap-up-test
+_ab_r="$FAKE_NEXUS/reports/nexus_2026-05-10_120001_ab-cite.md"
+write_report "$_ab_r" no-further-pass
+_ab_B=$(printf 'the report as armed\n' | sha256sum | awk '{print $1}')
+_ab_A=$(printf 'the report as reviewed\n' | sha256sum | awk '{print $1}')
+mkdir -p "$STATE_DIR/windows" "$SK_PENDING"
+printf '{ "window": "%s", "skeptic_mode": "require", "skeptic_role": false }\n' "$_ab_w" \
+    > "$STATE_DIR/windows/$_ab_w.json"
+: > "$SK_PENDING/$_ab_w"
+{   printf 'armed\t%s\t2026-10-23T20:00:00-07:00\t77\t%s\n' "$_ab_B" "$_ab_r"
+    printf 'discharged\t%s\t2026-10-23T21:00:00-07:00\tcredible\t77\tsk-ab\tasserted-not-armed\n' "$_ab_A"
+} > "$SK_PENDING/.$_ab_w.ledger"
+run_ng stdout stderr rc report-check "$_ab_r"
+assert_eq "AB report-check refuses no-further-pass against the unsettled require gate" "$rc" "1"
+_ab_cite=$(sed -n 's/.*--skeptic-satisfied-by \([0-9a-f]\{64\}\).*/\1/p' <<<"$stderr")
+assert_eq "AB report-check prints exactly one 64-hex citation" \
+    "$(grep -c . <<<"$_ab_cite")" "1"
+assert_eq "AB …and it is the artefact the VERDICT names (A), not the open arm (B)" \
+    "$_ab_cite" "$_ab_A"
+assert_contains "AB …and says the outstanding arm is a different artefact" "$stderr" \
+    "a DIFFERENT artefact"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="$_ab_w"
+# CONTROL FIRST, because it records nothing: wrap-up refuses the ARM, which is
+# the citation the old report-check printed.
+run_ng stdout stderr rc wrap-up 77 "$_ab_r" --repo override-org/override-repo --no-comment \
+    --skeptic-satisfied --skeptic-satisfied-by "$_ab_B"
+assert_eq "AB CONTROL: wrap-up refuses the open arm B as a citation" "$rc" "1"
+assert_contains "AB CONTROL: …because no verdict names it" "$stderr" "NONE of them names"
+assert_contains "AB CONTROL: …and the refusal names A, the citation report-check prints" \
+    "$stderr" "$_ab_A"
+assert_file_exists "AB CONTROL: …and the marker is untouched" "$SK_PENDING/$_ab_w"
+run_ng stdout stderr rc wrap-up 77 "$_ab_r" --repo override-org/override-repo --no-comment \
+    --skeptic-satisfied --skeptic-satisfied-by "${_ab_cite:-<report-check printed none>}"
+assert_eq "AB wrap-up ACCEPTS the citation report-check printed" "$rc" "0"
+assert_contains "AB …recorded as a settlement" "$stdout" "SKEPTIC: SATISFIED"
+assert_eq "AB …which appended a resolved row to the ledger" \
+    "$(awk -F'\t' '$1 == "resolved"' "$SK_PENDING/.$_ab_w.ledger" | grep -c .)" "1"
+if [[ -e "$SK_PENDING/$_ab_w" ]]; then
+    printf '  FAIL: AB …the marker was not released\n' >&2; FAIL=$(( FAIL + 1 ))
+else
+    printf '  PASS: AB …and released the marker\n'; PASS=$(( PASS + 1 ))
+fi
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+reset_mocks
+
 echo '=== #1132: waive no longer asserts a clear it did not make ==='
 # `sw_safe` keys on the INVOKING PANE, not the report's subject, so an operator
 # waiving a WORKER's gate removes `pending/orchestrator` — a file that never
@@ -4330,16 +4667,16 @@ _s914z() {   # <verdict> <findings> -> the recommendation header
         STATE_DIR="$2/state"
         printf -- "---\nproject: x\nstatus: completed\n---\n\n# r\n\n## Summary\n\nno disposition stated anywhere\n" > "$2/reports/r.md"
         _SK_REPORT_PATH="$2/reports/r.md"
-        _wrapup_skeptic_step 914 sk914 owner/repo 1 "" "" "" "$3" victim 1 "$4" "" "" "" "" 2>&1
+        _wrapup_skeptic_step 914 sk914 owner/repo 1 "" "" "" "$3" victim 1 "$4" "" "$5" "" "" 2>&1
         echo "rc=$?"
-    ' _ "$NG_REAL" "$w" "$1" "$2" 2>/dev/null
+    ' _ "$NG_REAL" "$w" "$1" "$2" "${3:-}" 2>/dev/null
 }
-_o914z=$(_s914z suspect 0)
+_o914z=$(_s914z suspect 0 "victim rejects the verdict")   # #2039: the depth+1 header needs pushback
 assert_contains     "#914 stated findings=0 at suspect: the header still recommends a second pass" "$_o914z" "SECOND-PASS SKEPTIC RECOMMENDED"
 assert_contains     "#914 …justified by the VERDICT"     "$_o914z" "not because this pass found new issues"
 assert_contains     "#914 …and it says the zero was stated" "$_o914z" "(it stated findings=0)"
 assert_not_contains "#914 …never as substantive new issues over a measured zero" "$_o914z" "found substantive new issues"
-_o914n=$(_s914z suspect 3)
+_o914n=$(_s914z suspect 3 "victim rejects the verdict")
 assert_contains     "#914 CONTROL: findings=3 IS substantive, and the header says so" "$_o914n" "found substantive new issues"
 assert_contains     "#914 CONTROL: …with the count"       "$_o914n" "findings=3"
 assert_contains "#914 CONTROL: at check the promise is TRUE and is kept" "$_o914c" "EITHER statement terminates the chain honestly"
@@ -4459,6 +4796,70 @@ assert_contains "#1181 (e) …saying so"                  "$stderr" "does not pa
 rm -f "$_hb1181"
 run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
 assert_eq       "#1181 (e) CONTROL: no heartbeat, no TSV → rc 0" "$rc" "0"
+# (f) your-org/nexus-code#1921: the HEARTBEAT is the authority when it parses;
+#     the TSV is a lagging snapshot (rewritten by the watcher every 60 s at
+#     best; declare-no-wait never touches it) holding pane-state's 80-char
+#     DISPLAY string. A TSV token is dropped only on POSITIVE evidence.
+# (f-i) LAG: the TSV still names two waits the heartbeat records as LIFTED
+#       (exactly what declare-no-wait writes) → the hand-off proceeds.
+printf 'n1181w\tasyncrun:ar-lift1,slurm:1234567\t1\t1\t0\n' > "$_tsv1181"
+printf '{"state":"busy","external_waits":[],"dismissed_waits":[{"kind":"asyncrun","id":"ar-lift1"},{"kind":"slurm","id":"1234567"}]}\n' > "$_hb1181"
+: > "$UPLOAD_CAPTURE"
+run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
+assert_eq       "#1921 (i) stale TSV, every wait LIFTED in the heartbeat → PROCEEDS (rc 0)" "$rc" "0"
+assert_not_contains "#1921 (i) …no refusal text"          "$stderr" "unsettled async wait"
+assert_contains "#1921 (i) …and the upload really ran"     "$stdout" "uploaded: https://"
+# (f-ii) TRUNCATION: the TSV holds the CAPPED string (79 chars + `…`) of four
+#        waits that are all LIVE in the heartbeat. The refusal must name all
+#        four FULL ids — including the one wholly past the cap — and never
+#        the fragment.
+_ids1921=(ar-aaa111bbb222 ar-ccc333ddd444 ar-eee555fff666 ar-ggg777hhh888)
+_full1921=$(printf 'asyncrun:%s,' "${_ids1921[@]}"); _full1921="${_full1921%,}"
+_cap1921="${_full1921:0:79}…"
+_live1921=$(printf '{"kind":"asyncrun","id":"%s"},' "${_ids1921[@]}"); _live1921="[${_live1921%,}]"
+printf 'n1181w\t%s\t1\t1\t0\n' "$_cap1921" > "$_tsv1181"
+printf '{"state":"busy","external_waits":%s,"dismissed_waits":[]}\n' "$_live1921" > "$_hb1181"
+: > "$UPLOAD_CAPTURE"
+run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
+assert_eq       "#1921 (ii) capped TSV fragment, ids LIVE in the heartbeat → refused (rc 1)" "$rc" "1"
+assert_contains "#1921 (ii) …precondition: the 4th id is wholly past the 80-char cap" \
+    "$([[ "$_cap1921" != *ar-ggg777hhh888* ]] && echo past-cap)" "past-cap"
+assert_contains "#1921 (ii) …the count is the heartbeat's, not the TSV's" "$stderr" "REFUSED — 4 unsettled async wait(s)"
+assert_contains "#1921 (ii) …naming the 1st FULL id"      "$stderr" "asyncrun:ar-aaa111bbb222"
+assert_contains "#1921 (ii) …naming the 3rd FULL id"      "$stderr" "asyncrun:ar-eee555fff666"
+assert_contains "#1921 (ii) …naming the id PAST THE CAP"  "$stderr" "asyncrun:ar-ggg777hhh888"
+assert_not_contains "#1921 (ii) …and NOT the fragment"    "$stderr" "unparseable/truncated"
+assert_not_contains "#1921 (ii) …no ellipsis anywhere in the refusal" "$stderr" "…"
+assert_contains "#1921 (ii) …pointing at the full-id lister" "$stderr" "declare-no-wait.sh --outstanding"
+assert_eq       "#1921 (ii) …NO upload before the refusal" "$(<"$UPLOAD_CAPTURE")" ""
+# (f-iii) TSV present, heartbeat UNPARSEABLE → refused exactly as before.
+printf 'n1181w\tasyncrun:ar-lift1\t1\t1\t0\n' > "$_tsv1181"
+printf '{"state":"busy","external_waits":[],"dismissed_waits":[{"kind":"asyncrun","id":"ar-lift1"}' > "$_hb1181"
+run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
+assert_eq       "#1921 (iii) TSV + UNPARSEABLE heartbeat → refused (rc 1)" "$rc" "1"
+assert_contains "#1921 (iii) …saying so"                   "$stderr" "does not parse"
+# (f-iii-b) the heartbeat parses but its dismissed_waits does NOT (a string,
+#           not an array): the lifted record cannot be read, so it confers
+#           NO authority and the TSV token refuses as it did before #1921.
+printf '{"state":"busy","external_waits":[],"dismissed_waits":"asyncrun:ar-lift1"}\n' > "$_hb1181"
+run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
+assert_eq       "#1921 (iii-b) unreadable dismissed_waits → the TSV token still refuses (rc 1)" "$rc" "1"
+assert_contains "#1921 (iii-b) …naming it"                 "$stderr" "asyncrun:ar-lift1"
+# (f-iv) the TSV names a wait the heartbeat has NEVER heard of (neither live
+#        nor lifted) → still refused: no positive evidence, no drop.
+printf 'n1181w\tasyncrun:ar-unknown9,asyncrun:ar-lift1\t1\t1\t0\n' > "$_tsv1181"
+printf '{"state":"busy","external_waits":[],"dismissed_waits":[{"kind":"asyncrun","id":"ar-lift1"}]}\n' > "$_hb1181"
+run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
+assert_eq       "#1921 (iv) TSV wait unknown to the heartbeat → refused (rc 1)" "$rc" "1"
+assert_contains "#1921 (iv) …naming the unknown wait"      "$stderr" "asyncrun:ar-unknown9"
+assert_contains "#1921 (iv) …and ONLY it (the lifted one is dropped)" "$stderr" "REFUSED — 1 unsettled async wait(s)"
+assert_contains "#1921 (iv) …with the TSV named as its source" "$stderr" "orphan-async-state.tsv"
+# (f-iv-b) a FRAGMENT no heartbeat id begins → still refused, as truncated.
+printf 'n1181w\tasyncrun:ar-zz…\t1\t1\t0\n' > "$_tsv1181"
+run_ng stdout stderr rc wrap-up 42 "$R1181" --repo override-org/override-repo
+assert_eq       "#1921 (iv-b) an UNCOVERED fragment → refused (rc 1)" "$rc" "1"
+assert_contains "#1921 (iv-b) …as truncated"               "$stderr" "asyncrun:ar-zz… (unparseable/truncated"
+rm -f "$_tsv1181" "$_hb1181"
 unset MOCK_TMUX MOCK_TMUX_WINDOW
 reset_mocks
 
@@ -4541,6 +4942,68 @@ printf -- '- #77 — MAYBE-LATER — not a real kind\n' >> "$REPORT1352"
 run_ng stdout stderr rc report-check "$REPORT1352"
 assert_eq       "#1352 report-check refuses an unknown disposition kind" "$rc" "1"
 assert_contains "#1352 …and names the grammar"                      "$(printf '%s\n%s' "$stdout" "$stderr")" "dispositions: bullet does not parse"
+
+echo '=== #1975 (skeptic F1): the dry run predicts EXACTLY the GitHub writes the real run makes ==='
+# The acceptance asks the SET of GitHub writes to be identical between the
+# dry run and the real run, not only the upload. Every mode × {plain report,
+# report with Dispositions}, with a trigger comment: the dry run's bracket lines
+# are parsed into a predicted set, the real run's captured writes (upload-asset
+# calls and non-GET API calls) into an actual set, and the two must be equal.
+# The #1352 stub logs its argv to NG_WRAPUP_GH_CAPTURE, /dev/null when unset:
+# without this export every API write is invisible and both sides read empty.
+export NG_WRAPUP_GH_CAPTURE="$GH_CAPTURE"
+R1975D="$FAKE_NEXUS/reports/nexus_2026-05-10_120000_parity1975.md"
+write_report "$R1975D"
+printf '\n## Dispositions\n\n- #1125 — ALREADY-ADDRESSED — fixed elsewhere\n' >> "$R1975D"
+_pred1975() {   # dry-run stdout -> one normalised write per line
+    sed -n -e 's/^\[asset upload\] WOULD.*/upload/p' \
+           -e 's/^\[GitHub link comment on #\([0-9]*\)\].*/comment \1/p' \
+           -e 's/^\[rocket\] WOULD react on trigger comment \([0-9]*\).*/rocket \1/p' \
+           -e 's/^  | [^ ]*#\([0-9]*\)  [A-Z-]*$/disposition \1/p' <<<"$1" | sort
+}
+_real1975() {   # the captured writes of the last run_ng -> one normalised write per line
+    { [[ -s "$UPLOAD_CAPTURE" ]] && sed 's/.*/upload/' "$UPLOAD_CAPTURE"
+      grep -E -- '-X (POST|PATCH|PUT|DELETE)' "$GH_CAPTURE" \
+        | sed -n -e 's|.*/issues/42/comments.*|comment 42|p' \
+                 -e 's|.*/issues/comments/\([0-9]*\)/reactions.*|rocket \1|p' \
+                 -e '/\/issues\/42\/comments/!s|.*/issues/\([0-9]*\)/comments.*|disposition \1|p'; } | sort
+}
+for _m1975 in --no-comment --no-upload default; do
+    for _r1975 in "$REPORT" "$R1975D"; do
+        _flag=(); [[ "$_m1975" == default ]] || _flag=("$_m1975")
+        reset_mocks; rm -f "$MOCK_DISP_DIR"/*.body "$STATE_DIR/dispositions/${_r1975##*/}.tsv"
+        export MOCK_TMUX=1 MOCK_TMUX_WINDOW="par1975"
+        run_ng stdout stderr rc wrap-up 42 "$_r1975" --repo override-org/override-repo --trigger-comment 7777 "${_flag[@]}" --dry-run
+        _p=$(_pred1975 "$stdout")
+        _dw=$(_real1975)
+        reset_mocks; rm -f "$MOCK_DISP_DIR"/*.body "$STATE_DIR/dispositions/${_r1975##*/}.tsv"
+        run_ng stdout stderr rc wrap-up 42 "$_r1975" --repo override-org/override-repo --trigger-comment 7777 "${_flag[@]}" \
+            --skeptic-decision deny --skeptic-rationale "write-set parity case"
+        _a=$(_real1975)
+        _lbl="mode=$_m1975 report=$([[ "$_r1975" == "$R1975D" ]] && echo dispositions || echo plain)"
+        assert_eq "#1975 F1 $_lbl: the dry run itself writes nothing" "$_dw" ""
+        assert_eq "#1975 F1 $_lbl: predicted writes == real writes" "$(tr '\n' ',' <<<"$_p")" "$(tr '\n' ',' <<<"$_a")"
+    done
+done
+# POTENCY of the capture: the last real run (default, Dispositions) recorded its API writes.
+assert_eq "#1975 F1 potency: the capture SEES a real run's API writes (comment, disposition, rocket)" \
+    "$(_real1975 | grep -c -v '^upload$')" "3"
+# POTENCY: the predicted set is not vacuous; the richest case predicts all four kinds.
+reset_mocks
+run_ng stdout stderr rc wrap-up 42 "$R1975D" --repo override-org/override-repo --trigger-comment 7777 --dry-run
+assert_eq "#1975 F1 potency: the default dry run with Dispositions predicts upload, comment, disposition and rocket" \
+    "$(_pred1975 "$stdout" | tr '\n' ',')" "comment 42,disposition 1125,rocket 7777,upload,"
+reset_mocks; rm -f "$STATE_DIR/dispositions/${R1975D##*/}.tsv"
+run_ng stdout stderr rc wrap-up 42 "$R1975D" --repo override-org/override-repo --no-upload \
+    --skeptic-decision deny --skeptic-rationale "no-upload dispositions notice"
+assert_contains "#1975 F1 --no-upload says the dispositions were NOT published" "$stdout" "dispositions: NOT published (--no-upload"
+reset_mocks; rm -f "$MOCK_DISP_DIR"/*.body "$STATE_DIR/dispositions/${R1975D##*/}.tsv"
+run_ng stdout stderr rc wrap-up 42 "$R1975D" --repo override-org/override-repo --no-comment \
+    --skeptic-decision deny --skeptic-rationale "no-comment dispositions notice"
+assert_contains "#1975 F1 --no-comment says the dispositions were NOT published" "$stdout" "dispositions: NOT published (--no-comment"
+assert_eq       "#1975 F1 …and POSTed no disposition comment" "$(ls "$MOCK_DISP_DIR" | grep -c '\.body$')" "0"
+unset NG_WRAPUP_GH_CAPTURE
+unset MOCK_TMUX MOCK_TMUX_WINDOW
 unset MOCK_DISP_DIR
 
 # ---- your-org/nexus-code#1140: fan-out completeness gate ----------------
@@ -4656,6 +5119,72 @@ NEXUS_CC_HOME="$WORK/no-such-home" run_ng stdout stderr rc wrap-up 42 "$FAN_REPO
 assert_eq       "#1140 no transcript: not refused"                      "$rc" "0"
 assert_contains "#1140 no transcript: says the count is UNMEASURED, not zero" "$stderr" "UNMEASURED, not zero"
 
+# ---- #2098 Q6: --declare-exception turns a refusal into a recorded exception ----
+echo '=== #2098: fanout/async/disposition refusals are declarable; the row is recorded ==='
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW=n2098w
+DX_FILE="$STATE_DIR/declared-exceptions/$(wk_encode n2098w).tsv"
+rm -f "$DX_FILE"
+# fanout: no declaration -> the same refusal; declaration -> proceeds.
+sed -i '/^fanout:/d' "$FAN_REPORT"
+reset_mocks; : > "$BODY_CAPTURE"
+NEXUS_CC_HOME="$FANOUT_HOME" run_ng stdout stderr rc wrap-up 42 "$FAN_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture"
+assert_eq       "#2098 fanout, no declaration: still refused" "$rc" "1"
+assert_no_file  "#2098 …and no row recorded" "$DX_FILE"
+reset_mocks; : > "$BODY_CAPTURE"
+NEXUS_CC_HOME="$FANOUT_HOME" run_ng stdout stderr rc wrap-up 42 "$FAN_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture" \
+    --declare-exception "fanout: legs still running"
+assert_eq       "#2098 fanout declared: proceeds" "$rc" "0"
+assert_contains "#2098 …WARNING printed" "$stderr" "WARNING — declared exception (fanout): legs still running"
+assert_contains "#2098 …the posted comment quotes it" "$(cat "$BODY_CAPTURE")" "Declared exceptions"
+assert_contains "#2098 …one row recorded" "$(cut -f1,3 "$DX_FILE")" "$(printf 'fanout\tlegs still running')"
+# async
+reset_mocks; mkdir -p "$STATE_DIR"; R2098="$FAKE_NEXUS/reports/nexus_2026-09-03_150000_n2098.md"; write_report "$R2098"
+printf 'n2098w\tasyncrun:ar-abc123\t1\t1\t0\n' > "$STATE_DIR/orphan-async-state.tsv"
+run_ng stdout stderr rc wrap-up 42 "$R2098" --repo override-org/override-repo
+assert_eq       "#2098 async, no declaration: still refused" "$rc" "1"
+assert_contains "#2098 …same refusal text" "$stderr" "REFUSED — 1 unsettled async wait(s)"
+run_ng stdout stderr rc wrap-up 42 "$R2098" --repo override-org/override-repo --declare-exception "async: slurm 1234567 outlives me"
+assert_eq       "#2098 async declared: proceeds" "$rc" "0"
+assert_contains "#2098 …WARNING printed" "$stderr" "WARNING — declared exception (async)"
+assert_contains "#2098 …the detail names the wait" "$(grep '^async' "$DX_FILE")" "ar-abc123"
+rm -f "$STATE_DIR/orphan-async-state.tsv"
+# disposition
+write_report "$R2098" no-further-pass
+run_ng stdout stderr rc wrap-up 42 "$R2098" --repo override-org/override-repo --skeptic-decision require --skeptic-rationale "x"
+assert_eq       "#2098 disposition, no declaration: still refused" "$rc" "1"
+run_ng stdout stderr rc wrap-up 42 "$R2098" --repo override-org/override-repo --skeptic-decision require --skeptic-rationale "x" \
+    --declare-exception "disposition: pass owed, filed as follow-up"
+assert_eq       "#2098 disposition declared: proceeds" "$rc" "0"
+assert_contains "#2098 …WARNING printed" "$stderr" "WARNING — declared exception (disposition)"
+assert_eq       "#2098 …both rows on record" "$(cut -f1 "$DX_FILE" | sort | tr '\n' ' ')" "async disposition "
+# malformed declaration / clear verb
+run_ng stdout stderr rc wrap-up 42 "$R2098" --declare-exception "bogus: x"
+assert_eq       "#2098 unknown kind: rejected" "$rc" "1"
+run_ng stdout stderr rc exception clear n2098w async --reason "slurm 1234567 finished"
+assert_eq       "#2098 exception clear: rc 0" "$rc" "0"
+assert_eq       "#2098 …that row is gone, the others stay" "$(cut -f1 "$DX_FILE" | sort | tr '\n' ' ')" "disposition "
+run_ng stdout stderr rc exception clear n2098w async --reason "again"
+assert_eq       "#2098 clearing a cleared kind: rc 1" "$rc" "1"
+# F2 (skeptic of #2110): a worker may declare but not clear; clearing is the orchestrator's.
+for _f2w in n2098w w2; do
+    _f2err=$(env -u TMUX -u TMUX_PANE -u NEXUS_ROOT -u NEXUS_CONFIG -u HOME NEXUS_WORKER_WINDOW="$_f2w" \
+        NEXUS_STATE_DIR="$STATE_DIR" PATH="$STUB_DIR:$PATH" "$NG" exception clear n2098w disposition --reason "a worker clearing it" 2>&1 >/dev/null); _f2rc=$?
+    assert_eq       "#2098 F2 clear from worker session $_f2w: refused" "$_f2rc" "1"
+    assert_contains "#2098 F2 …names who may clear" "$_f2err" "ORCHESTRATOR"
+done
+assert_eq       "#2098 F2 …the row is still on record" "$(cut -f1 "$DX_FILE" | sort | tr '\n' ' ')" "disposition "
+# F1 (skeptic of #2110): a row that cannot be written keeps the refusal (fail closed).
+reset_mocks; : > "$BODY_CAPTURE"   # reset_mocks wipes STATE_DIR, so plant the blocker after it
+_f1dir="$STATE_DIR/declared-exceptions"; mkdir -p "$STATE_DIR"; rm -rf "$_f1dir"; : > "$_f1dir"
+NEXUS_CC_HOME="$FANOUT_HOME" run_ng stdout stderr rc wrap-up 42 "$FAN_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture" \
+    --declare-exception "fanout: legs still running"
+assert_eq       "#2098 F1 unwritable state: the declared refusal stands" "$rc" "1"
+assert_contains "#2098 F1 …says the row could not be recorded" "$stderr" "could not be recorded"
+assert_not_contains "#2098 F1 …nothing was posted" "$(cat "$GH_CAPTURE" 2>/dev/null)" "/issues/42/comments"
+rm -f "$_f1dir"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+reset_mocks
+
 # ---- your-org/nexus-code#1459: guards-for-diff vs the report ------------
 echo '=== #1459: selected guards the report omits are NAMED; --strict-guards refuses ==='
 GFD_STUB="$WORK/gfd-stub.sh"
@@ -4720,11 +5249,34 @@ reset_mocks; : > "$BODY_CAPTURE"
 GFD_STUB_RC=124 NG_GUARDS_FOR_DIFF_BIN="$GFD_STUB" run_ng stdout stderr rc wrap-up 42 "$GUARD_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture" --guards
 assert_eq       "#1588 selector exit 124, advisory: exit 0"               "$rc" "0"
 assert_contains "#1588 selector exit 124: named as a wrapper status, UNMEASURED" "$stderr" "UNMEASURED, not clear"
-# Not forced and the report is not under the primary corpus: the pre-flight
-# does not run at all (a fixture report must never pay the selector).
-reset_mocks; : > "$BODY_CAPTURE"
-NG_GUARDS_FOR_DIFF_BIN="$GFD_STUB" run_ng stdout stderr rc wrap-up 42 "$GUARD_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture"
-assert_not_contains "#1459 automatic arm: a fixture report outside the corpus never runs the selector" "$stderr" "guards pre-flight"
+# Opt-in (weak-points item 1): without --guards the selector is NEVER invoked,
+# even for a report under the corpus; --no-guards-preflight is a no-op.
+_GFD_LOG="$WORK/gfd-invoked.log"
+GFD_REC="$WORK/gfd-rec.sh"
+printf '#!/usr/bin/env bash\necho invoked >> "%s"\nexit 0\n' "$_GFD_LOG" > "$GFD_REC"
+chmod +x "$GFD_REC"
+reset_mocks; : > "$BODY_CAPTURE"; rm -f "$_GFD_LOG"
+NG_GUARDS_FOR_DIFF_BIN="$GFD_REC" run_ng stdout stderr rc wrap-up 42 "$GUARD_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture"
+assert_eq       "weak-points: no --guards, exit 0"                       "$rc" "0"
+assert_eq       "weak-points: no --guards, selector not invoked"         "$(cat "$_GFD_LOG" 2>/dev/null)" ""
+NG_GUARDS_FOR_DIFF_BIN="$GFD_REC" run_ng stdout stderr rc wrap-up 42 "$GUARD_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture" --no-guards-preflight
+assert_eq       "weak-points: --no-guards-preflight accepted as no-op"   "$rc" "0"
+assert_eq       "weak-points: …and the selector still not invoked"       "$(cat "$_GFD_LOG" 2>/dev/null)" ""
+NG_GUARDS_FOR_DIFF_BIN="$GFD_REC" run_ng stdout stderr rc wrap-up 42 "$GUARD_REPORT" --repo override-org/override-repo --skeptic-decision deny --skeptic-rationale "fixture" --strict-guards
+assert_contains "weak-points: --strict-guards implies --guards"          "$(cat "$_GFD_LOG" 2>/dev/null)" "invoked"
+# ORDER: an enforced-but-missing skeptic decision refuses BEFORE the selector.
+rm -f "$_GFD_LOG"; reset_mocks
+_o_out=$(mktemp); _o_err=$(mktemp)
+env -u TMUX -u TMUX_PANE -u NEXUS_ROOT -u NEXUS_CONFIG -u HOME \
+    NEXUS_STATE_DIR="$STATE_DIR" MONITOR_SKEPTIC_ENFORCE_AUTO_DECISION=1 \
+    NG_GUARDS_FOR_DIFF_BIN="$GFD_REC" PATH="$STUB_DIR:$PATH" \
+    "$NG" wrap-up 42 "$GUARD_REPORT" --repo override-org/override-repo --guards \
+    >"$_o_out" 2>"$_o_err"
+rc=$?
+stdout=$(<"$_o_out"); rm -f "$_o_out" "$_o_err"
+assert_eq       "weak-points order: missing decision refuses (rc 1)"     "$rc" "1"
+assert_contains "weak-points order: same refusal text"                   "$stdout" "SKEPTIC DECISION REQUIRED"
+assert_eq       "weak-points order: …before the selector ran"            "$(cat "$_GFD_LOG" 2>/dev/null)" ""
 
 echo '=== #1491: a comment target that does not contain the issue is REFUSED, before anything mutates ==='
 # WHAT HAPPENED. A wrap-up passed `--repo <asset-repo>`. That flag selects the
@@ -4862,6 +5414,37 @@ assert_eq "#1491 CONTROL: --no-comment skips the target probe entirely" \
     "$(grep -cE -- '-X GET /repos/[^ ]+/issues/4041$' "$GH_CAPTURE" || true)" "0"
 
 # ══ your-org/nexus-code#1608: the author can SEE what will travel ═══════════
+echo '=== #1975: the dry run and the real run agree on the asset upload ==='
+# 2026-11-02, twice: `ng wrap-up --no-comment` previewed no upload and then
+# committed the full report to the asset repo. The capture is reset per run_ng.
+_up1975() { grep -c . "$UPLOAD_CAPTURE" 2>/dev/null | tr -d ' '; }
+reset_mocks
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="up1975a"
+run_ng stdout stderr rc wrap-up 42 "$REPORT" --repo override-org/override-repo --no-comment --dry-run
+assert_contains "#1975 a --no-comment dry run SHOWS the asset upload it will make" "$stdout" "[asset upload] WOULD upload"
+assert_contains "#1975 …and says --no-comment does not skip it" "$stdout" "--no-comment does NOT skip this"
+assert_eq       "#1975 …while the dry run itself uploads nothing" "$(_up1975)" "0"
+run_ng stdout stderr rc wrap-up 42 "$REPORT" --repo override-org/override-repo --no-comment \
+    --skeptic-decision deny --skeptic-rationale "preview parity case"
+assert_eq       "#1975 the real --no-comment run makes the ONE upload the preview showed" "$(_up1975)" "1"
+reset_mocks
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="up1975b"
+run_ng stdout stderr rc wrap-up 42 "$REPORT" --repo override-org/override-repo --no-upload --dry-run
+assert_contains "#1975 a --no-upload dry run shows NO asset upload" "$stdout" "[asset upload] none — --no-upload"
+assert_contains "#1975 …and no link comment (--no-upload implies --no-comment)" "$stdout" "[GitHub link comment] none — --no-comment"
+run_ng stdout stderr rc wrap-up 42 "$REPORT" --repo override-org/override-repo --no-upload \
+    --skeptic-decision deny --skeptic-rationale "internal report"
+assert_eq       "#1975 a real --no-upload run exits 0" "$rc" "0"
+assert_eq       "#1975 …and makes NO asset write, as its preview said" "$(_up1975)" "0"
+assert_contains "#1975 …and says why the upload was skipped" "$stdout" "uploaded: SKIPPED (--no-upload"
+assert_contains "#1975 …and posts no comment" "$stdout" "posted comment: SKIPPED"
+_cbf1975="$WORK/cbf1975.md"; printf 'hello {{REPORT_URL}}\n' > "$_cbf1975"
+run_ng stdout stderr rc wrap-up 42 "$REPORT" --repo override-org/override-repo --no-upload \
+    --comment-body-file "$_cbf1975" --skeptic-decision deny --skeptic-rationale "x"
+assert_eq       "#1975 --no-upload with --comment-body-file is refused (no URL to link)" "$rc" "1"
+assert_eq       "#1975 …before any upload" "$(_up1975)" "0"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+
 echo '=== #1608: --dry-run composes BOTH bodies and writes NOTHING ==='
 reset_mocks
 : > "$UPLOAD_CAPTURE"; : > "$GH_CAPTURE"
@@ -5223,6 +5806,125 @@ assert_eq           "#1719 CONTROL: writable → exit 0"            "$rc" "0"
 assert_file_exists  "#1719 CONTROL: …the marker IS armed"         "$STATE_DIR/skeptic/pending/$K1719"
 assert_contains     "#1719 CONTROL: …and the claim is made, truthfully" "$stdout" "A skeptic-pending marker is set"
 assert_not_contains "#1719 CONTROL: …with no arming warning"      "$stderr" "GATE COULD NOT BE ARMED"
+
+echo '=== #2039: a skeptic that wants more makes the NEXT PASS itself; only pushback brings a skeptic of it ==='
+# Operator model (your-org/nexus-code#2039 c7304410190): skeptic 1 stays in
+# dialog with the worker; a depth+1 skeptic reviews skeptic 1 and is warranted
+# only when the reviewed party pushes back. At the cap, the orchestrator decides.
+reset_mocks
+R2039="$FAKE_NEXUS/reports/nexus_2026-05-11_093000_sk2039.md"
+write_report "$R2039"            # disposition: second-pass
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk2039-skeptic"
+run_ng stdout stderr rc wrap-up 77 "$R2039" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target sk2039-worker --skeptic-depth 1 \
+    --skeptic-verdict suspect --skeptic-findings 3
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+assert_eq           "#2039 next-pass wrap-up exits 0"                      "$rc" "0"
+assert_eq           "#2039 …files NO spawn-skeptic request (no skeptic of the skeptic)" "$(count_spawn_reqs)" "0"
+assert_eq           "#2039 …logs skeptic-next-pass"                         "$(disp_has_event skeptic-next-pass)" "yes"
+assert_eq           "#2039 …and no skeptic-request"                          "$(disp_has_event skeptic-request)" "no"
+assert_file_exists  "#2039 …records a delta owed on the REVIEWED window"     "$STATE_DIR/skeptic/pending/.sk2039-worker.delta-owed"
+assert_no_file      "#2039 …and none on the skeptic's own window"           "$STATE_DIR/skeptic/pending/.sk2039-skeptic.delta-owed"
+assert_contains     "#2039 …and tells the skeptic the next pass is its own"  "$stdout" "NEXT PASS IS YOURS"
+assert_not_contains "#2039 …never the old recommendation"                    "$stdout" "SECOND-PASS SKEPTIC RECOMMENDED"
+
+echo '=== #2039: recorded PUSHBACK requests the depth+1 skeptic OF this skeptic ==='
+reset_mocks
+write_report "$R2039"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk2039-skeptic"
+run_ng stdout stderr rc wrap-up 77 "$R2039" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target sk2039-worker --skeptic-depth 1 \
+    --skeptic-verdict check --skeptic-findings 0 \
+    --skeptic-contradicted "worker rejects F1 and F3 as out of scope"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+assert_eq           "#2039 pushback wrap-up exits 0"                        "$rc" "0"
+assert_eq           "#2039 …files ONE spawn-skeptic request"                 "$(count_spawn_reqs)" "1"
+body=$(spawn_req_body)
+assert_contains     "#2039 …targeting the SKEPTIC"                            "$body" "target-window: sk2039-skeptic"
+assert_contains     "#2039 …with the worker as chain root"                    "$body" "orig-window: sk2039-worker"
+assert_contains     "#2039 …at depth 2"                                       "$body" "depth: 2"
+assert_contains     "#2039 …labelled as the worker's contradiction"           "$body" "worker-contradiction"
+assert_no_file      "#2039 …and records no delta owed"                        "$STATE_DIR/skeptic/pending/.sk2039-worker.delta-owed"
+assert_contains     "#2039 …and names the pushback"                           "$stdout" "ADJUDICATION"
+# CONTROL: a skeptic that CONCEDES (credible) despite the pushback ends the chain.
+reset_mocks
+write_report "$R2039" no-further-pass
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk2039-skeptic"
+run_ng stdout stderr rc wrap-up 77 "$R2039" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target sk2039-worker --skeptic-depth 1 \
+    --skeptic-verdict credible --skeptic-findings 0 \
+    --skeptic-contradicted "worker rejected F1; I concede it"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+assert_eq           "#2039 CONTROL: conceded pushback files no request"      "$(count_spawn_reqs)" "0"
+assert_contains     "#2039 CONTROL: …and the chain terminates"                "$stdout" "TERMINATES"
+
+echo '=== #2039: pushback AT THE CAP goes to the orchestrator, never another skeptic ==='
+reset_mocks
+write_report "$R2039"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk2039-skeptic3"
+run_ng stdout stderr rc wrap-up 77 "$R2039" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target sk2039-skeptic2 --skeptic-orig sk2039-worker \
+    --skeptic-depth 3 --skeptic-verdict refuted --skeptic-findings 2 \
+    --skeptic-contradicted "skeptic2 rejects the tie-break on F2"
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+assert_eq           "#2039 cap wrap-up exits 0"                              "$rc" "0"
+assert_eq           "#2039 …files NO spawn-skeptic request"                  "$(count_spawn_reqs)" "0"
+assert_eq           "#2039 …logs skeptic-escalate"                           "$(disp_has_event skeptic-escalate)" "yes"
+assert_contains     "#2039 …and hands the decision to the orchestrator"      "$stdout" "The ORCHESTRATOR decides"
+# CONTROL: the same skeptic at the cap WITHOUT pushback still makes its own
+# next pass: passes never count against the depth cap.
+reset_mocks
+write_report "$R2039"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk2039-skeptic3"
+run_ng stdout stderr rc wrap-up 77 "$R2039" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target sk2039-skeptic2 --skeptic-orig sk2039-worker \
+    --skeptic-depth 3 --skeptic-verdict refuted --skeptic-findings 2
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+assert_eq           "#2039 CONTROL: no pushback at the cap → next pass, no escalation" "$(disp_has_event skeptic-escalate)" "no"
+assert_eq           "#2039 CONTROL: …logs skeptic-next-pass"                 "$(disp_has_event skeptic-next-pass)" "yes"
+
+echo '=== #2039 (skeptic F1): a next pass on a reviewed SKEPTIC runs in the channel, no delta-owed ==='
+reset_mocks
+write_report "$R2039"
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="sk2039-skeptic2"
+run_ng stdout stderr rc wrap-up 77 "$R2039" --repo override-org/override-repo \
+    --skeptic-role --skeptic-target sk2039-skeptic --skeptic-orig sk2039-worker \
+    --skeptic-depth 2 --skeptic-verdict refuted --skeptic-findings 2
+unset MOCK_TMUX MOCK_TMUX_WINDOW
+assert_eq           "#2039 F1 depth-2 next pass exits 0"                     "$rc" "0"
+assert_no_file      "#2039 F1 …writes NO delta-owed on the reviewed skeptic (its role wrap never arms one)" \
+                    "$STATE_DIR/skeptic/pending/.sk2039-skeptic.delta-owed"
+assert_contains     "#2039 F1 …and routes the pass through the channel"      "$stdout" "ng skeptic ask sk2039-skeptic"
+assert_contains     "#2039 F1 …and tells the skeptic to park in await on its own window" "$stdout" "await sk2039-skeptic2"
+assert_eq           "#2039 F1 …and files no spawn request"                   "$(count_spawn_reqs)" "0"
+
+echo '=== #2039: WORKER pushback at re-wrap requests the skeptic OF its pinned skeptic ==='
+reset_mocks
+write_skeptic_record fig4sk fig4rev            # depth 1, reviewing fig4rev
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="fig4rev"
+export MOCK_TMUX_WINDOW_ROWS=$'0:3 fig4rev\n0:5 fig4sk'
+export MOCK_PANE_STATE="3=busy 5=idle"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo \
+    --skeptic-decision require --skeptic-rationale "round 2 after the skeptic's verdict" \
+    --skeptic-contradicted "I reject F2: the threshold is the spec's, not a bug"
+unset MOCK_TMUX MOCK_TMUX_WINDOW MOCK_TMUX_WINDOW_ROWS MOCK_PANE_STATE
+assert_eq       "#2039 worker pushback wrap-up exits 0"            "$rc" "0"
+body=$(spawn_req_body)
+assert_contains "#2039 …the request targets the pinned SKEPTIC"      "$body" "target-window: fig4sk"
+assert_contains "#2039 …with the worker as chain root"               "$body" "orig-window: fig4rev"
+assert_contains "#2039 …one level deeper than that skeptic"          "$body" "depth: 2"
+assert_contains "#2039 …labelled as an adjudication"                  "$body" "adjudicate-skeptic"
+assert_contains "#2039 …and the printed command reviews the skeptic"  "$stdout" "--skeptic-target fig4sk --skeptic-orig fig4rev --skeptic-depth 2"
+# CONTROL: the same re-wrap WITHOUT pushback re-pins the same skeptic (no adjudicator).
+reset_mocks
+write_skeptic_record fig4sk fig4rev
+export MOCK_TMUX=1 MOCK_TMUX_WINDOW="fig4rev"
+export MOCK_TMUX_WINDOW_ROWS=$'0:3 fig4rev\n0:5 fig4sk'
+export MOCK_PANE_STATE="3=busy 5=idle"
+run_ng stdout stderr rc wrap-up 77 "$REPORT" --repo override-org/override-repo \
+    --skeptic-decision require --skeptic-rationale "round 2 after the skeptic's verdict"
+unset MOCK_TMUX MOCK_TMUX_WINDOW MOCK_TMUX_WINDOW_ROWS MOCK_PANE_STATE
+assert_not_contains "#2039 CONTROL: no pushback → no adjudicator request" "$(spawn_req_body)" "adjudicate-skeptic"
 
 echo
 echo "=== summary: $PASS passed, $FAIL failed ==="

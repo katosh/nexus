@@ -239,8 +239,7 @@ function first_command_word(frag,   n, i, parts, w, j) {
         # A CASE ARM (your-org/nexus-code#1652). `case W in PAT) tmux kill-server ;;`
         # returned `case` as the command word, and a multi-line arm
         # `PAT) tmux kill-server ;;` returned the PATTERN — is_tmux_word said no
-        # both times and the line scanned CLEAN under every rule. Live instance:
-        # test-claude-md-tmux-socket-selection.sh's _cleanup. `case WORD in` is
+        # both times and the line scanned CLEAN under every rule. `case WORD in` is
         # consumed as a unit; a word ending in an unquoted `)` BEFORE the command
         # word is a case pattern (`*)`, `"$D"/*)`, `(x)`; `a|b)` arrives as `b)`
         # because `|` is split on). Before the command word no other shell

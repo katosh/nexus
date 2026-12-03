@@ -79,6 +79,15 @@ th_pin_ng_state "$NG" "$STATE"
 _ev() { "$NG" skeptic-evidence "$1" --state-dir "$STATE" 2>/dev/null | sed -n 1p; }
 _field() { sed -n "s/.*[[:space:]]$2=\([^[:space:]][^[:space:]]*\).*/\1/p" <<<"$1"; }
 
+# your-org/nexus-code#1920: `_skeptic_record_discharge` appends through
+# `nexus_ro_retry … _ng_append_line`. ng defines the fallback retry and the
+# append helper at top level, so every hand-extracted driver below needs them;
+# without them each write is rc 127 and the positive control reads 0.
+_ro_helpers() {
+    sed -n '/^declare -F nexus_ro_retry/,/; }$/p' "$NG"
+    sed -n '/^_ng_append_line()/p'               "$NG"
+}
+
 # ═══ 1. THE RECORDING PATH: a verdict against an arm-less key ═══════════════
 #
 # Driven through the real private helpers rather than a hand-written row, so
@@ -95,6 +104,7 @@ _drive() {   # _drive <key> <verdict> <issue> <by> [asserted-sha]
       # and which makes every negative control below pass VACUOUSLY.
       sed -n '/^_skeptic_open_arms_for_issue()/,/^}/p' "$NG"
       sed -n '/^_skeptic_record_discharge()/,/^}/p'   "$NG"
+      _ro_helpers
       printf '_skeptic_record_discharge %q %q %q %q %q %q\n' \
           "$PEND" "$1" "$2" "$3" "$4" "${5:-}"
     } | bash
@@ -653,6 +663,7 @@ _drive_p() {   # _drive_p <key> <verdict> <issue> <by> <asserted-sha> <asserted-
       sed -n '/^_skeptic_open_arms()/,/^}/p'          "$NG"
       sed -n '/^_skeptic_open_arm_for_path()/,/^}/p'  "$NG"
       sed -n '/^_skeptic_record_discharge()/,/^}/p'   "$NG"
+      _ro_helpers
       printf '_skeptic_record_discharge %q %q %q %q %q %q %q\n' \
           "$PEND" "$1" "$2" "$3" "$4" "${5:-}" "${6:-}"
     } | bash
@@ -942,6 +953,7 @@ else
                   sed -n '/^_skeptic_open_arms()/,/^}/p'        "$NG"
                   sed -n '/^_skeptic_open_arm_for_path()/,/^}/p' "$NG"
                   sed -n '/^_skeptic_record_discharge()/,/^}/p' "$NG"
+                  _ro_helpers
                   printf 'pending_dir=%q; _sk_reviewed_key=T1253; reviewed=T1253\n' "$_p1253"
                   printf '_skeptic_record_discharge %q T1253 credible 50 sk "" ""\n' "$_p1253"
                   # the banner arm, reproduced from ng by the same extraction the

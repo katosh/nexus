@@ -93,6 +93,12 @@ export PATH="$STUB_BIN:$PATH"
 
 export MONITOR_PANE_CACHE_TTL_SECONDS=90
 export MONITOR_PRELUDE_DRY_RUN=1
+# This suite pins the SERIAL deadline machinery (fork time-slicing, the loop
+# stop, rotation), whose arms count forks in loop order. The bounded-parallel
+# prefetch in front of it would probe these "unaffordable" boards in full, so
+# it is switched off here; test-probe-prefetch.sh pins the parallel path,
+# including its deadline (arm D). (your-org/nexus-code#1698)
+export MONITOR_PROBE_PARALLEL=1
 unset MONITOR_PANE_CACHE_MODE MONITOR_PANE_CACHE_DIR MONITOR_PANE_CACHE_SWEEP_REUSE \
       MONITOR_RENDER_BUDGET_SECONDS MONITOR_RENDER_PROBE_DEADLINE MONITOR_RENDER_LOOP_DEADLINE \
       MONITOR_RENDER_DEFERRED_FILE MONITOR_IDLE_PROBE_READONLY 2>/dev/null || true

@@ -29,6 +29,10 @@
 #                 selector is the part worth planting fixtures against, and a
 #                 seam that only exists under test is a seam nobody exercises
 #                 the way it is used.
+#   --no-cache    ignore the on-disk population cache (see PROBE below).
+#                 Probes run GFD_JOBS at a time (default 8); the cache lives in
+#                 $(git rev-parse --git-dir)/gfd-cache/, is keyed by the suite's
+#                 content hash and HEAD's tree id, and is safe to delete.
 #   --suites-from <file>
 #                 consider exactly the suites listed in <file> instead of
 #                 discovering them. Same rationale; it is what lets
@@ -37,12 +41,13 @@
 #
 # Exit codes:
 #   0  at least one registered guard reads a file in your diff (or, under
-#      --run, they all passed)
+#      --run, they all passed); a changed tracked test-*.sh counts as selected
+#      (discovered suites only, not under --suites-from)
 #   1  --run: a selected guard FAILED
 #   2  REFUSED — a guard's population probe errored, or the diff could not be
 #      computed. Fail-closed: an index that silently drops a guard it could not
 #      ask is worse than no index, because its answer looks the same.
-#   3  NO registered guard reads your diff. Not an error and not a clearance:
+#   3  NO registered guard reads your diff and no changed tracked suite is in it. Not an error and not a clearance:
 #      the considered list is printed in full, because "0 selected" and "the
 #      index did not run" are indistinguishable to anyone reading a summary,
 #      and that conflation is this repo's dominant defect class.
@@ -217,15 +222,17 @@ quiet=0
 changed_from=""
 suites_from=""
 run_timeout=0
+use_cache=1
 _argloop_prev_1=-1; while (( $# )); do (( $# != _argloop_prev_1 )) || _argloop_stuck "$1"; _argloop_prev_1=$#
     case "$1" in
         --base)  base_ref="${2:-}"; shift 2 ;;
         --run)   do_run=1; shift ;;
         --timeout) run_timeout="${2:-}"; [[ -n "$run_timeout" ]] || _argloop_stuck "$1"; shift 2 ;;
         --quiet) quiet=1; shift ;;
+        --no-cache) use_cache=0; shift ;;
         --changed-files) changed_from="${2:-}"; shift 2 ;;
         --suites-from)   suites_from="${2:-}"; shift 2 ;;
-        -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) printf 'guards-for-diff: unknown argument %q\n' "$1" >&2; exit 2 ;;
     esac
 done
@@ -532,18 +539,62 @@ printf '%s\n' "$untracked" | "$GREP" -v '^$' | sort -u > "$tmp/untracked.s" || t
 # (your-org/nexus-code#1254: the walks it bounds were once unbounded); named
 # only so the refusal below can print the figure it was held to.
 _probe_bound=180
+# PHASE 1 — ask every suite, GFD_JOBS at a time, results to files; PHASE 2 (the
+# loop below) consumes them in the original order, so output and the first
+# refusal are deterministic. A cache hit (suite content hash + HEAD tree id,
+# written only after a rc-0 probe, any doubt = rerun) skips the probe. why: #2098
+GFD_JOBS="${GFD_JOBS:-8}"
+[[ "$GFD_JOBS" =~ ^[1-9][0-9]*$ ]] || GFD_JOBS=8
+mkdir -p "$tmp/p"
+cache_dir=""; tree_id=""
+if (( use_cache )); then
+    gd=$(git rev-parse --git-dir 2>/dev/null) && gd=$(cd "$gd" 2>/dev/null && pwd) || gd=""
+    tree_id=$(git rev-parse 'HEAD^{tree}' 2>/dev/null) || tree_id=""
+    if [[ -n "$gd" && -n "$tree_id" ]] && mkdir -p "$gd/gfd-cache" 2>/dev/null; then
+        cache_dir="$gd/gfd-cache"
+    fi
+fi
+_gfd_probe() {   # <index> <suite>; writes $tmp/p/<index>.{pop,err,rc}
+    local i="$1" suite="$2" key="" ce="" n blob probe_rc=0
+    if [[ -n "$cache_dir" ]]; then
+        blob=$(git hash-object -- "$suite" 2>/dev/null) || blob=""
+        [[ -n "$blob" ]] && key=$(printf '%s\n' "$tree_id" "$suite" "$blob" | git hash-object --stdin 2>/dev/null) || key=""
+        [[ -n "$key" && -f "$suite" ]] && ce="$cache_dir/$key" || ce=""
+    fi
+    if [[ -n "$ce" && -f "$ce" ]]; then
+        n=$(sed -n '1s/^gfd1 \([0-9][0-9]*\)$/\1/p' "$ce" 2>/dev/null)
+        if [[ -n "$n" ]] && (( $(wc -l < "$ce") - 1 == n )); then
+            sed '1d' "$ce" > "$tmp/p/$i.pop"; : > "$tmp/p/$i.err"; echo 0 > "$tmp/p/$i.rc"
+            return 0
+        fi
+    fi
+    timeout "$_probe_bound" bash "$suite" --population > "$tmp/p/$i.pop" 2>"$tmp/p/$i.err" || probe_rc=$?
+    echo "$probe_rc" > "$tmp/p/$i.rc"
+    if (( probe_rc == 0 )) && [[ -n "$ce" ]]; then
+        { printf 'gfd1 %d\n' "$(wc -l < "$tmp/p/$i.pop")"; cat "$tmp/p/$i.pop"; } > "$ce.$$" 2>/dev/null \
+            && mv -f "$ce.$$" "$ce" 2>/dev/null || rm -f "$ce.$$" 2>/dev/null
+    fi
+    return 0
+}
+idx=0
 while IFS= read -r suite; do
     [[ -n "$suite" ]] || continue
-    # A bounded probe. `--population` is meant to answer without doing the
-    # suite's work, so a probe that runs long is a broken declaration, not a
-    # slow one — and hanging the pre-push helper is how it stops being used.
-    # rc captured into a variable, NOT read as `$?` inside the `then` block:
-    # after `if ! cmd; then`, `$?` is the status of the NEGATED condition — 0 or
-    # 1 — not the probe's real exit code. A diagnostic that confidently prints
-    # the wrong number is this file's own subject matter, and the timeout arm
-    # (124) is exactly the case where the number is the diagnosis.
-    probe_rc=0
-    timeout "$_probe_bound" bash "$suite" --population > "$tmp/pop" 2>"$tmp/err" || probe_rc=$?
+    idx=$(( idx + 1 ))
+    while (( $(jobs -rp | wc -l) >= GFD_JOBS )); do wait -n 2>/dev/null || true; done
+    _gfd_probe "$idx" "$suite" &
+done <<<"$declaring"
+wait
+
+idx=0
+while IFS= read -r suite; do
+    [[ -n "$suite" ]] || continue
+    idx=$(( idx + 1 ))
+    # rc is the probe's own (a timeout is 124); a missing rc file means the
+    # probe subshell died, which must refuse, never read as an empty population.
+    probe_rc=$(cat "$tmp/p/$idx.rc" 2>/dev/null) || probe_rc=""
+    [[ "$probe_rc" =~ ^[0-9]+$ ]] || probe_rc=70
+    cp "$tmp/p/$idx.pop" "$tmp/pop" 2>/dev/null || : > "$tmp/pop"
+    cp "$tmp/p/$idx.err" "$tmp/err" 2>/dev/null || : > "$tmp/err"
     if (( probe_rc != 0 )); then
         printf 'guards-for-diff: REFUSED — %s --population failed (rc %d).\n' \
             "$suite" "$probe_rc" >&2
@@ -603,6 +654,22 @@ while IFS= read -r suite; do
         exc_sizes+=( "$size" )
     fi
 done <<<"$declaring"
+
+# A CHANGED TRACKED test-*.sh IS ALWAYS SELECTED (your-org/nexus-code#2085), declaring or
+# not (discovery mode only): a suite that is itself in the diff is the first thing to run.
+_gfd_in_sel() { local n; for n in ${sel_names[@]+"${sel_names[@]}"}; do [[ "$n" == "$1" ]] && return 0; done; return 1; }
+while IFS= read -r f; do
+    [[ -z "$suites_from" && "$f" =~ (^|/)test-[^/]+\.sh$ && -f "$f" ]] || continue
+    grep -qxF -- "$f" <<<"$all_suites" || continue   # tracked only: all_suites is git ls-files
+    _gfd_in_sel "$f" && continue
+    sel_names+=( "$f" ); sel_why+=( "$f (the suite is itself in your diff)" ); sel_blind+=( "" )
+    _ex_n=(); _ex_s=()
+    for (( i = 0; i < ${#exc_names[@]}; i++ )); do
+        [[ "${exc_names[$i]}" == "$f" ]] && continue
+        _ex_n+=( "${exc_names[$i]}" ); _ex_s+=( "${exc_sizes[$i]}" )
+    done
+    exc_names=( ${_ex_n[@]+"${_ex_n[@]}"} ); exc_sizes=( ${_ex_s[@]+"${_ex_s[@]}"} )
+done < "$tmp/changed"
 
 if (( quiet )); then
     (( ${#sel_names[@]} )) && printf 'bash %s\n' "${sel_names[@]}"

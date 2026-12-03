@@ -275,8 +275,9 @@ _url=$(_push_url_for "$_repo_arg" "$_disp_url") || _url="$_disp_url"
 # `_url` is AUTHENTIC and may carry userinfo — that is the point of resolving
 # it (the fetch below needs credentials). It must therefore NEVER be printed.
 # `_url_show` is the display form, and every report line uses it. This repo
-# configures exactly such a remote: monitor/upload-asset.sh sets origin to
-# `https://x-access-token:<TOKEN>@github.com/...`, so printing `_url` emits a
+# can hold exactly such a remote: a hand-set `https://x-access-token:<TOKEN>@
+# github.com/...` origin (monitor/upload-asset.sh set one until it moved to a
+# credential-free URL plus a per-command helper), so printing `_url` emits a
 # live installation token into agent context, reports and issue comments.
 _url_show=$(_strip_userinfo "$_url")
 
@@ -407,7 +408,18 @@ while IFS= read -r _line; do
         '+')
             _newonly=0
             # Fetch the objects git just told us about, from the URL git named.
-            if git fetch --quiet "$_url" "$_dst" 2>/dev/null; then
+            # A URL that carries its own password must not reach the credential
+            # helpers. On success git STOREs that credential to every helper,
+            # so a global `credential.helper cache` then serves it to every
+            # later github.com command: a bot token cached this way answered a
+            # user-identity push with 403 (your-org/your-nexus#489). On failure
+            # git ERASEs the matching entry, wiping the user's own. Measured
+            # with a recorder helper on git 2.17.1 and 2.56.0. Without a
+            # password in the URL the helpers are what authenticates, so they
+            # stay.
+            _fetch_cfg=()
+            [[ "$_url" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]*@ ]] && _fetch_cfg=(-c credential.helper=)
+            if git "${_fetch_cfg[@]}" fetch --quiet "$_url" "$_dst" 2>/dev/null; then
                 _remote_sha=$(git rev-parse --verify --quiet FETCH_HEAD) || _remote_sha=
             else
                 _remote_sha=

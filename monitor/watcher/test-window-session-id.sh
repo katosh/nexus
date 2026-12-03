@@ -250,12 +250,13 @@ fi
 
 echo "=== case 7: the retired derivation is gone from the skill ==="
 SK="$_repo_root/skills/nexus.window-cleanup/SKILL.md"
-if grep -qF "sed 's|/|-|g'" "$SK"; then
+SK_ALL=( "$SK" "${SK%/SKILL.md}"/reference/*.md )   # the skill is SKILL.md + reference/ since #1949
+if grep -qF "sed 's|/|-|g'" "${SK_ALL[@]}"; then
     fail "SKILL.md still instructs the '/'-only slug derivation"
 else
     pass "SKILL.md no longer derives a slug by hand"
 fi
-if grep -q 'ng session-id' "$SK"; then
+if grep -q 'ng session-id' "${SK_ALL[@]}"; then
     pass "SKILL.md uses the recorded-state resolver"
 else
     fail "SKILL.md does not reference the resolver"

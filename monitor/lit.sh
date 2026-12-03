@@ -150,6 +150,14 @@ LIT_PROBE_MAX_DROPS=${LIT_PROBE_MAX_DROPS:-6}
 # fixtures, where the backend is a stub.
 LIT_PROBE_DELAY_SECS=${LIT_PROBE_DELAY_SECS:-1}
 
+# Minimum seconds between S2 request STARTS across every `ng lit` process of
+# this nexus (S2 limits a key to about 1 request/s). 0 disables pacing; set to
+# 0 in fixtures. The values here are chosen, not S2 defaults: 1.1s leaves
+# headroom under the limit, and a 429 is retried at most twice, after 2s then 4s.
+LIT_S2_MIN_INTERVAL_SECS=${LIT_S2_MIN_INTERVAL_SECS:-1.1}
+LIT_S2_MAX_RETRIES=${LIT_S2_MAX_RETRIES:-2}
+LIT_S2_RETRY_BASE_SECS=${LIT_S2_RETRY_BASE_SECS:-2}
+
 # Dropped before the content-term set is built. A stopword inside a
 # conjunction is not what makes it too narrow, so spending a probe on
 # removing one measures nothing.
@@ -166,6 +174,9 @@ note() { printf 'lit: %s\n' "$*" >&2; }
 [[ "$LIT_PROBE_MIN_TERMS" =~ ^[0-9]+$ ]] || die "LIT_PROBE_MIN_TERMS must be an integer (got: $LIT_PROBE_MIN_TERMS)"
 [[ "$LIT_PROBE_MAX_DROPS" =~ ^[0-9]+$ ]] || die "LIT_PROBE_MAX_DROPS must be an integer (got: $LIT_PROBE_MAX_DROPS)"
 [[ "$LIT_PROBE_DELAY_SECS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "LIT_PROBE_DELAY_SECS must be a number (got: $LIT_PROBE_DELAY_SECS)"
+[[ "$LIT_S2_MIN_INTERVAL_SECS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "LIT_S2_MIN_INTERVAL_SECS must be a number (got: $LIT_S2_MIN_INTERVAL_SECS)"
+[[ "$LIT_S2_MAX_RETRIES" =~ ^[0-9]+$ ]] || die "LIT_S2_MAX_RETRIES must be an integer (got: $LIT_S2_MAX_RETRIES)"
+[[ "$LIT_S2_RETRY_BASE_SECS" =~ ^[0-9]+$ ]] || die "LIT_S2_RETRY_BASE_SECS must be an integer (got: $LIT_S2_RETRY_BASE_SECS)"
 
 # Does a backend's error message indicate the QUERY is at fault (not the
 # backend)? A query fault is not retryable and invalidates every backend's
@@ -251,6 +262,55 @@ _nexus_root() {
     printf '%s' "$(cd "$_script_dir/.." && pwd)"
 }
 ROOT="$(_nexus_root)"
+
+# --- S2 request pacing ------------------------------------------------------
+# Wait until LIT_S2_MIN_INTERVAL_SECS has passed since the last S2 request
+# started in ANY process, then record this start. The lock is held across the
+# wait and released before the request. Without flock or a writable state
+# directory it degrades to a plain sleep.
+_s2_pace() {
+    [[ "$LIT_S2_MIN_INTERVAL_SECS" =~ ^0+(\.0+)?$ ]] && return 0
+    local dir="$ROOT/monitor/.state/lit" fd=""
+    if ! command -v flock >/dev/null 2>&1 || ! mkdir -p "$dir" 2>/dev/null \
+        || ! { exec {fd}>>"$dir/s2-pace.lock"; } 2>/dev/null; then
+        sleep "$LIT_S2_MIN_INTERVAL_SECS"; return 0
+    fi
+    if ! flock -w 30 "$fd" 2>/dev/null; then
+        exec {fd}>&-; sleep "$LIT_S2_MIN_INTERVAL_SECS"; return 0
+    fi
+    local last="" wait next
+    [[ -r "$dir/s2-pace.stamp" ]] && last=$(<"$dir/s2-pace.stamp")
+    [[ "$last" =~ ^[0-9]+(\.[0-9]+)?$ ]] || last=0
+    # A stamp in the future (clock skew) waits one full interval, never longer.
+    read -r wait next < <(awk -v n="$(date +%s.%N)" -v l="$last" -v g="$LIT_S2_MIN_INTERVAL_SECS" \
+        'BEGIN { d = g - (n - l); if (d < 0) d = 0; if (d > g) d = g; printf "%.3f %.3f\n", d, n + d }')
+    sleep "${wait:-$LIT_S2_MIN_INTERVAL_SECS}"
+    [[ -n "${next:-}" ]] && printf '%s\n' "$next" >"$dir/s2-pace.stamp" 2>/dev/null
+    exec {fd}>&-
+}
+
+# One paced S2 GET -> response body on stdout. $1 = key, the rest are curl
+# arguments. A 429 is retried up to LIT_S2_MAX_RETRIES times with a growing
+# wait; the last body is returned either way, so the caller reports S2's own
+# message. Exit 1 = transport failure.
+_s2_get() {
+    local key="$1"; shift
+    local out code try=0
+    while :; do
+        _s2_pace
+        # The key goes through a process-substitution header file, never argv:
+        # argv is readable in /proc by every same-uid agent (#1840). It is
+        # created on the curl line itself so the fd is open while curl runs.
+        out=$(curl "$@" -w '\n%{http_code}' -H @<(printf 'x-api-key: %s\n' "$key") 2>/dev/null) || return 1
+        code=${out##*$'\n'}
+        if [[ "$code" =~ ^[0-9]{3}$ ]]; then out=${out%$'\n'*}; else code=""; fi
+        [[ "$code" == 429 && $try -lt $LIT_S2_MAX_RETRIES ]] || break
+        try=$(( try + 1 ))
+        note "S2: rate limited (HTTP 429), retry $try of $LIT_S2_MAX_RETRIES in $(( LIT_S2_RETRY_BASE_SECS * try ))s"
+        sleep "$(( LIT_S2_RETRY_BASE_SECS * try ))"
+    done
+    printf '%s' "$out"
+}
 
 # --- key resolution ---------------------------------------------------------
 # $1 = s2|asta  -> prints key (empty if none configured). Never logs it.
@@ -403,10 +463,7 @@ _s2_search() {
         --data-urlencode "limit=$limit"
         --data-urlencode "fields=$fields")
     [[ -n "$year" ]] && args+=(--data-urlencode "year=${year/:/-}")
-    # The key goes through a process-substitution header file, never argv:
-    # argv is readable in /proc by every same-uid agent (#1840). It is
-    # created on the curl line itself so the fd is open while curl runs.
-    local resp; resp=$(curl "${args[@]}" -H @<(printf 'x-api-key: %s\n' "$key") 2>/dev/null) || { note "S2: request failed"; return 1; }
+    local resp; resp=$(_s2_get "$key" "${args[@]}") || { note "S2: request failed"; return 1; }
     if ! printf '%s' "$resp" | jq -e 'has("data")' >/dev/null 2>&1; then
         # A zero-hit S2 search answers `{"total": 0, "offset": 0}` — with NO
         # `data` key at all (measured live, 2026-07-29). That is a SUCCESSFUL
@@ -1090,8 +1147,8 @@ _fetch_s2_ref() {
     [[ "$pid" =~ ^10\. ]] && lookup="DOI:$pid"
     local fields="title,year,venue,authors,externalIds,abstract,paperId"
     local resp
-    resp=$(curl -sS --max-time 40 -G "$S2_API/paper/$lookup" \
-        --data-urlencode "fields=$fields" -H @<(printf 'x-api-key: %s\n' "$s2key") 2>/dev/null) \
+    resp=$(_s2_get "$s2key" -sS --max-time 40 -G "$S2_API/paper/$lookup" \
+        --data-urlencode "fields=$fields") \
         || die "S2 lookup failed"
     if ! printf '%s' "$resp" | jq -e '.paperId' >/dev/null 2>&1; then
         die "S2: $(printf '%s' "$resp" | jq -r '.error // .message // "not found"' 2>/dev/null)"
@@ -1164,14 +1221,18 @@ cmd_add() {
     done
     [[ -n "$pid" ]] || die "usage: ng lit add <DOI|S2-id|openalex:Wid> [--human]   (e.g. ng lit add 10.1038/s41587-021-01033-z)"
 
-    # S2 stays first-class and unchanged: if a key is configured, use it —
-    # it resolves S2 paperIds/CorpusIds that OpenAlex's DOI-only fallback
-    # can't. Only fall back to the keyless OpenAlex path when there's no
-    # S2 key AND the id is DOI- or OpenAlex-shaped.
+    # S2 stays first-class: if a key is configured, use it — it resolves S2
+    # paperIds/CorpusIds that OpenAlex's DOI-only fallback can't. Fall back
+    # to the keyless OpenAlex path when there's no S2 key and the id is DOI-
+    # or OpenAlex-shaped, or when the S2 lookup of a DOI fails.
     local s2key; s2key="$(_lit_key s2)"
     local rec
     if [[ -n "$s2key" ]]; then
-        rec="$(_fetch_s2_ref "$pid" "$s2key")" || return $?
+        if ! rec="$(_fetch_s2_ref "$pid" "$s2key")"; then
+            [[ "$pid" =~ ^10\. ]] || return 1
+            note "S2 lookup failed, falling back to OpenAlex for DOI $pid"
+            rec="$(_fetch_openalex_ref "$pid")" || return $?
+        fi
     elif [[ "$pid" =~ ^10\. || "$pid" =~ ^openalex: || "$pid" =~ ^W[0-9]+$ ]]; then
         rec="$(_fetch_openalex_ref "$pid")" || return $?
     else

@@ -30,4 +30,17 @@
 # that DOES arm — because the host's is dead — reports `armed` while its wake
 # lines go to a tool shell that nobody reads. If a session is NOT ARMED, the
 # fallback is `longjob-watch.sh await`, which writes no ledger.
+# Re-resolve a cwd left on a DETACHED mount by a sandbox mount repair, before
+# anything resolves a path (your-org/nexus-code#1904; monitor/_cwd_heal.sh).
+# >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+    _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+    [[ -w . ]] && _nx_hw=1
+    builtin cd -- "$PWD" >/dev/null 2>&1
+    [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+    if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+    { exec {_nx_hfd}<&-; } 2>/dev/null
+    unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+fi
+# <<< nexus cwd heal <<<
 exec bash "$(cd "$(dirname "$0")/.." && pwd)/longjob-watch.sh" dispatch

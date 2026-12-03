@@ -1,5 +1,5 @@
 ---
-description: "JupyterLab-as-a-service for nexus projects: one-command activation (monitor/jupyter-up.sh), the single work-root session with all project kernels (--root + jupyter-kernel-crawl.sh, the foolproof default for 'a jupyter session'), per-project isolation mode, project-agent access via labsh-root.sh, and supervised auto-revival via services.registry. Builds on <yourlab>.labsh for the labsh primitives."
+description: "JupyterLab as a nexus service: `monitor/jupyter-up.sh`, one work-root session with all project kernels, per-project mode, agent access via labsh-root.sh, supervised revival. Builds on <yourlab>.labsh."
 ---
 
 # nexus.jupyter — JupyterLab as a supervised nexus service
@@ -30,8 +30,7 @@ output:**
 monitor/jupyter-up.sh --root
 ```
 
-ONE JupyterLab rooted at the nexus work root (`$NEXUS_ROOT/work`),
-registered as the single service `jupyterlab`, with EVERY
+ONE JupyterLab, registered as the single service `jupyterlab`, with EVERY
 project's venv available as its own kernelspec (`proj-<project>`) —
 browse into any `work/<project>/` and open a notebook on that
 project's kernel. `monitor/jupyter-kernel-crawl.sh` registers the
@@ -86,6 +85,47 @@ labsh kernel find QUERY                     # resolve "the alignment notebook"
 
 The operator never needs to know any of the underlying details — don't
 make them choose ports, venvs, or supervision modes unless they ask.
+
+## Where the root session runs (<your-org>/<your-nexus>#560)
+
+The browser root is a scratch directory on /shared-scratch
+(`monitor/jupyter-root-dir.sh path`), NOT the nexus tree: the nexus
+mount goes read-only now and then, and a service whose cwd sits on it
+gets restarted (kernels lost). The directory is read-only (0555) and
+holds only symlinks, each named after its target under `$NEXUS_ROOT`:
+
+| Link | Why |
+|---|---|
+| `work` | notebooks and project venvs; the crawl's `proj-*` kernels |
+| `reports` | read reports from the Lab |
+| `data`, `figures` | shared data root and figure exports (linked only if present) |
+| `.jupyter` -> `work/.jupyter` | the service's state: token, kernelspecs, server pin, runtime, logs (hidden in the UI) |
+
+Never linked: `secrets/`, `monitor/`. **Open and save notebooks under
+`work/`**: the top level is read-only, because /shared-scratch purges files
+30 days after creation. Nothing there is irreplaceable; `jupyter-root-dir.sh
+ensure` rebuilds it at activation, every supervisor tick and before
+recovery. Everything durable stays in `work/.jupyter`, so the token,
+`labsh-root.sh`, `jupyter-health.sh` and the crawl are unchanged.
+
+The server starts with `--ServerApp.root_dir=$NEXUS_ROOT` (what labsh
+maps notebook paths against) and `--FileContentsManager.root_dir=<scratch>`
+(what the browser shows), both in `work/.jupyter/labsh-service.opts`.
+Because link names mirror `$NEXUS_ROOT`, `work/p/a.ipynb` is the same API
+path either way; a kernel's cwd is the notebook's real directory.
+`NEXUS_JUPYTER_ROOT_DIR=none monitor/jupyter-up.sh --root` returns to the
+old layout (rooted at `work/`).
+
+### Upgrading a clone that already runs `jupyterlab`
+
+- **On pull, nothing happens.** The running server keeps serving. A restart that finds it still serving (the watcher's version restart after a pull, or an adopted orphan) adopts it in place and kills nothing.
+- **The move happens at the next launch with no live server.** That covers `monitor/svc.sh restart jupyterlab`, the watcher's revival of a dead service and boot recovery. Recovery then re-runs `jupyter-up.sh --root --no-start`, which rewrites the row to the scratch root.
+- **What carries over.** All state stays in `work/.jupyter`, so the port, token, URL path and kernelspecs carry over unchanged. Repeat runs change nothing.
+- **To move now:** `monitor/svc.sh restart jupyterlab`. Running kernels are lost, as with any restart.
+- **Fallbacks.**
+  - No `/shared-scratch/*/<user>`: nothing changes and nothing is moved.
+  - A scratch root that cannot be prepared: the service stays at, or returns to, `work/`, with one `WARNING` line. It is never failed over this.
+- **A clone that never ran JupyterLab** is unaffected: nothing is started.
 
 ## Project agents on the ROOT session (`labsh-root.sh`)
 
@@ -144,11 +184,11 @@ report the ambiguity and refuse — disambiguate with `-k PID`.
   own `.jupyter/` — no cross-project collisions, ever.
 - **Crawl now, not in ~10 min?** `monitor/jupyter-kernel-crawl.sh` runs
   on demand (idempotent; concurrent crawls are flock-guarded). Crawl
-  log: `work/.jupyter/labsh-periodic.log`. Note: registering a venv
-  installs `ipykernel` into it when missing (additive, never an
-  upgrade); a venv on an Lmod python without the module loaded fails
-  registration (logged, skipped) until activated with the module
-  environment available.
+  log: `work/.jupyter/labsh-periodic.log`. The crawl never installs: it
+  registers only a venv that already contains `ipykernel` and skips (and
+  logs) the rest, so a pinned or digest-asserted venv is never touched.
+  A venv on an Lmod python without the module loaded fails registration
+  (logged, skipped) until activated with the module environment available.
 - **Locked-down access?** `--ip 127.0.0.1` (SSH tunnel to use the UI),
   `--https` (self-signed TLS). Persisted; replayed on every restart.
   Default matches labsh: `0.0.0.0` + token auth — fine on the campus
@@ -184,7 +224,7 @@ project dir; whether to use the root session (default — "interact via
 proj-<project>` then `labsh-root.sh kernel exec`") or per-project
 isolation ("activate with `monitor/jupyter-up.sh <dir>` (idempotent),
 interact via `labsh kernel exec/inspect` per `<yourlab>.labsh`"); and the
-shared-node etiquette line from `<yourlab>.labsh` if the target is <cluster>k1.
+shared-node etiquette line from `<yourlab>.labsh` if the target is node04.
 Workers must NOT hand-edit `services.registry` — `jupyter-up.sh`
 owns those rows.
 
@@ -203,6 +243,7 @@ never sees. (Tests/fixtures override via `NEXUS_SERVICES_REGISTRY`
 | `monitor/labsh-supervised.sh` | foreground watchdog the registry row launches; bounces unhealthy servers; runs the optional `.jupyter/labsh-service.periodic` hook async; TERM → `labsh stop` |
 | `monitor/jupyter-health.sh` | authenticated probe of `/api/status` (registry healthcheck + watchdog probe — one implementation) |
 | `monitor/jupyter-kernel-crawl.sh` | shallow sweep of `work/*/`: registers each project venv as `proj-<dir>` in the root session, prunes stale `proj-*` specs; flock-guarded, idempotent |
+| `monitor/jupyter-root-dir.sh` | the root session's scratch working directory: `path`, `ensure` (idempotent re-create of the dir + links), `is-managed DIR` |
 | `monitor/labsh-root.sh` | project-agent door into the root session: exports `JUPYTER_CONFIG_DIR`/`JUPYTER_DATA_DIR` at the work root, execs labsh |
 | `<project>/.jupyter/labsh-service.env` | `PORT=`/`SCHEME=` of the live server (written after every start) |
 | `<project>/.jupyter/labsh-service.opts` | persisted extra `labsh start` args (`--ip`, `--https`) |

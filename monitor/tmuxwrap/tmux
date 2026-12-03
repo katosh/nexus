@@ -1,9 +1,19 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # NEXUS-PATH-FRONT-WRAPPER-MARKER — do NOT remove, do NOT reword.
 # This exact token is how a SECOND COPY of this file recognises the first as a
 # wrapper rather than as "the real tmux" (your-org/nexus-code#1033). It is
 # matched literally by `_tw_is_nexus_wrapper` below; deleting it re-arms an
 # unbounded mutual re-exec that reached 7,705 processes and killed an agent.
+# ABSOLUTE INTERPRETER (your-org/nexus-code#1953 item 1b). `#!/usr/bin/env bash`
+# made the kernel exec `env`, which then tried `bash` in every PATH entry ahead
+# of /bin: 22 failed execve per call on this host's agent PATH, many of them on
+# network mounts, on EVERY tmux/gh call an agent or the watcher makes. Where
+# /bin/bash is too old for this file (macOS ships 3.2), hand over ONCE to the
+# PATH's bash; the variable stops a second hand-over from looping.
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [ -z "${NEXUS_SHIM_BASH_REEXEC:-}" ]; then
+    NEXUS_SHIM_BASH_REEXEC=1 exec /usr/bin/env bash "$0" "$@"
+fi
+unset NEXUS_SHIM_BASH_REEXEC     # a child shim decides for itself
 # monitor/tmuxwrap/tmux — PATH-FRONT guard against a BOARD-LETHAL tmux kill
 # (your-org/nexus-code#892; remedy for the session-surface gap named in #889).
 #
@@ -75,7 +85,8 @@
 #
 # The claim this block exists to make survives all of that, and was confirmed
 # independently: the WATCHER keeps essentially the old hot path, and everyone
-# else pays exactly one round trip for soundness. The floor is structural —
+# else pays exactly one round trip for soundness — now at most one per TTL for a
+# read-only call, which reuses a cached table (#1953; the ALIAS-TABLE CACHE block). The floor is structural —
 # any real-executable shim costs one interpreter start, the price ghwrap and
 # pipwrap already pay. What IS avoidable is forking inside the shim, and the
 # hot path forks nothing.
@@ -156,6 +167,11 @@
 #     nobody reads the exemption as "the watcher is safe".
 #   * Alias resolution reads the table at the moment of the query. An alias
 #     written concurrently, between the query and the exec, is not seen.
+#   * A READ-ONLY call may judge a CACHED table (#1953, the ALIAS-TABLE CACHE
+#     block): up to NEXUS_TMUX_ALIAS_CACHE_TTL (30 s) old, for a write that did
+#     NOT pass through any copy of this shim (`/usr/bin/tmux`, TMUX_UNWRAPPED=1,
+#     a human's client, server-run text naming tmux by absolute path). Every
+#     shim-routed write invalidates first. NEXUS_TMUX_ALIAS_CACHE=0 turns it off.
 #   * A failed `show -s command-alias` yields no table, and the call passes
 #     through — the pass-through policy above, applied honestly.
 #   * The `-t`/lethality layer is judged from a snapshot: a window created or
@@ -553,9 +569,14 @@ done
 # the strictest reading costs nothing: the command was never going to run.
 # Nothing else in tmux's command set begins with `k`, so no legitimate non-kill
 # command can be captured here — the over-refusal direction stays empty.
+#
+# SETS `_tw_ko_hit`; it does NOT print and is called BARE (#1953). It used to be
+# captured as `_tw_kv=$(_tw_kill_of …)`, and a `$( )` is a FORK: one subshell per
+# command of EVERY invocation, the watcher's hot path included, in a file whose
+# header promised that path forks nothing before its `exec`.
 _tw_kill_of() {
     _tw_ko_w="${1:-}"; _tw_ko_hit=""; _tw_ko_n=0
-    [ -n "$_tw_ko_w" ] || { printf ''; return; }
+    [ -n "$_tw_ko_w" ] || return 0
     # killp / killw are BUILT-IN SHORT FORMS, not command-aliases: `list-commands`
     # prints them as `kill-pane (killp)` / `kill-window (killw)`, and the default
     # `command-alias` table contains no kill mapping at all. They are separate
@@ -571,10 +592,120 @@ _tw_kill_of() {
         killp) _tw_ko_hit=kill-pane ;;
         killw) _tw_ko_hit=kill-window ;;
     esac
-    printf '%s' "$_tw_ko_hit"
+    return 0
 }
 
-if [ "$_tw_parse_ok" != 1 ]; then exec "$_tw_real" "$@"; fi
+# ---------------------------------------------------------------------------
+# THE ALIAS-TABLE CACHE (your-org/nexus-code#1953 item 1a).
+# ---------------------------------------------------------------------------
+# On the agent path every call paid a SECOND full round trip for the table
+# (`show -s command-alias`, below), and through the sandbox's own tmux wrapper
+# one round trip is 0.27-0.71 s at load ~110 (measured, #1953). A pane-state
+# probe is three logical calls, so half of its tmux cost was this query.
+#
+# WHAT IS CACHED, AND FOR WHOM. The fetched table is reused ONLY by an
+# invocation every command of which is a READ-ONLY BUILT-IN (`_TW_RO_CMDS`),
+# with NO global flag (so tmux's socket is `$TMUX`'s, read here without
+# modelling precedence), with no kill, act, carrier or control mode. The cached
+# table is fed through the SAME resolver as a fetched one, so a shadowing alias
+# it holds is judged exactly as before; what the cache can get wrong is only
+# the table's AGE. Everything else still queries live: an unknown word (a user
+# alias), every kill and act, every `-L`/`-S` caller.
+#
+# HOW IT IS KEPT FRESH — a GENERATION, bumped by every invocation that is NOT
+# read-only, BEFORE its exec, on every path (the watcher's included). An alias
+# table can only change through a command that is not read-only (set-option,
+# source-file, a carrier, control mode, a server start), so every change that
+# passes through ANY copy of this shim invalidates every cached table first.
+# An entry is valid only when (a) it carries the CURRENT generation, (b) it is at
+# most NEXUS_TMUX_ALIAS_CACHE_TTL seconds old (default 30), and (c) it was
+# fetched at least NEXUS_TMUX_ALIAS_CACHE_SETTLE seconds (default 5) AFTER that
+# generation began. (c) closes the race (a) cannot: a writer bumps and THEN
+# execs, so a fetch that starts after the bump can still beat the write to the
+# server. The write lands within one round trip of its bump (at most 2.4 s
+# through the full chain at load ~117, measured, #1953), so the settle is about
+# twice the worst case seen. A FAILED bump removes the generation file, and a
+# missing generation validates nothing.
+#
+# FAILURE DIRECTION, stated: every refusal here (no dir, wrong owner, a torn or
+# missing file, a clock that moved, a non-numeric field) is a MISS, and a miss
+# is today's live query. The cache can only be wrong by being STALE, and only
+# for a change that never passed through this shim: an alias set by
+# `/usr/bin/tmux` or TMUX_UNWRAPPED=1 (which bypass every rule in this file
+# anyway), by text the server runs with an absolute path, or by a human's
+# client. Bounded by the TTL; listed in WHAT THIS DOES NOT GUARANTEE.
+_TW_RO_CMDS=' capture-pane display-message has-session list-buffers list-clients list-commands list-keys list-panes list-sessions list-windows show-buffer show-environment show-hooks show-messages show-options show-window-options '
+_tw_ac_dir="${NEXUS_TMUX_ALIAS_CACHE_DIR:-/tmp/nexus-tmuxwrap-${UID:-0}}"
+_tw_ac_ttl="${NEXUS_TMUX_ALIAS_CACHE_TTL:-30}"
+_tw_ac_settle="${NEXUS_TMUX_ALIAS_CACHE_SETTLE:-5}"
+case "$_tw_ac_ttl" in ''|*[!0-9]*) _tw_ac_ttl=30 ;; esac
+case "$_tw_ac_settle" in ''|*[!0-9]*) _tw_ac_settle=5 ;; esac
+_tw_ac_ro=0            # 1: every command is a read-only built-in (no bump needed)
+_tw_ac_elig=0          # 1: …and this caller may READ and WRITE the cache
+_tw_ac_key=""
+# _tw_ac_bump: start a new generation. Forkless on success.
+_tw_ac_bump() {
+    [ -d "$_tw_ac_dir" ] || return 0      # no dir: no entry exists to invalidate
+    printf -v _tw_ac_t '%(%s)T' -1
+    { printf '%s-%s-%s %s\n' "$$" "$RANDOM" "$_tw_ac_t" "$_tw_ac_t" > "$_tw_ac_dir/gen"; } 2>/dev/null \
+        || rm -f -- "$_tw_ac_dir/gen" 2>/dev/null || true
+    return 0
+}
+# _tw_ac_gen_read -> _tw_ac_gn (nonce) + _tw_ac_ge (epoch); rc 1 when unusable.
+_tw_ac_gen_read() {
+    _tw_ac_gn=""; _tw_ac_ge=""
+    [ -O "$_tw_ac_dir/gen" ] || return 1
+    IFS=' ' read -r _tw_ac_gn _tw_ac_ge _ < "$_tw_ac_dir/gen" 2>/dev/null || return 1
+    [ -n "$_tw_ac_gn" ] || return 1
+    case "$_tw_ac_ge" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+# _tw_ac_read: on a VALID entry set _tw_alias_tbl + _tw_alias_done=1, rc 0.
+_tw_ac_read() {
+    [ -d "$_tw_ac_dir" ] && [ -O "$_tw_ac_dir" ] || return 1
+    _tw_ac_f="$_tw_ac_dir/alias.$_tw_ac_key"
+    [ -O "$_tw_ac_f" ] || return 1
+    _tw_ac_gen_read || return 1
+    _tw_ac_c=""
+    IFS= read -r -d '' _tw_ac_c < "$_tw_ac_f" 2>/dev/null
+    # Complete only with its trailer: a torn file is a miss, never a short table.
+    case "$_tw_ac_c" in *$'\n#nx-end\n') : ;; *) return 1 ;; esac
+    _tw_ac_c="${_tw_ac_c%#nx-end$'\n'}"
+    _tw_ac_h="${_tw_ac_c%%$'\n'*}"
+    _tw_ac_b="${_tw_ac_c#*$'\n'}"
+    _tw_ac_v="${_tw_ac_h%% *}"; _tw_ac_h="${_tw_ac_h#* }"
+    _tw_ac_cg="${_tw_ac_h%% *}"; _tw_ac_ce="${_tw_ac_h#* }"; _tw_ac_ce="${_tw_ac_ce%% *}"
+    [ "$_tw_ac_v" = v1 ] && [ "$_tw_ac_cg" = "$_tw_ac_gn" ] || return 1
+    case "$_tw_ac_ce" in ''|*[!0-9]*) return 1 ;; esac
+    printf -v _tw_ac_t '%(%s)T' -1
+    [ $((_tw_ac_t - _tw_ac_ce)) -ge 0 ] && [ $((_tw_ac_t - _tw_ac_ce)) -le "$_tw_ac_ttl" ] || return 1
+    [ $((_tw_ac_ce - _tw_ac_ge)) -ge "$_tw_ac_settle" ] || return 1
+    _tw_ac_b="${_tw_ac_b%$'\n'}"
+    [ -n "$_tw_ac_b" ] || return 1
+    _tw_alias_tbl="$_tw_ac_b"; _tw_alias_done=1
+    return 0
+}
+# _tw_ac_fetch: the live query, for an ELIGIBLE caller — the generation is read
+# BEFORE the query (an entry must name the generation its fetch began in), and
+# the entry is published by rename, so a reader sees all of it or none.
+_tw_ac_fetch() {
+    if [ ! -d "$_tw_ac_dir" ]; then mkdir -m 700 -- "$_tw_ac_dir" 2>/dev/null || true; fi
+    _tw_ac_w=0
+    if [ -d "$_tw_ac_dir" ] && [ -O "$_tw_ac_dir" ]; then
+        _tw_ac_gen_read || { _tw_ac_bump; _tw_ac_gen_read; } && _tw_ac_w=1
+    fi
+    printf -v _tw_ac_fs '%(%s)T' -1
+    _tw_alias_tbl=$("$_tw_real" ${_tw_g[@]+"${_tw_g[@]}"} show -s command-alias 2>/dev/null)
+    [ "$_tw_ac_w" = 1 ] && [ -n "$_tw_alias_tbl" ] || return 0
+    [ $((_tw_ac_fs - _tw_ac_ge)) -ge "$_tw_ac_settle" ] || return 0   # it could not validate anyway
+    _tw_ac_tmp="$_tw_ac_dir/.alias.$$.$RANDOM"
+    { printf 'v1 %s %s\n%s\n#nx-end\n' "$_tw_ac_gn" "$_tw_ac_fs" "$_tw_alias_tbl" > "$_tw_ac_tmp"; } 2>/dev/null \
+        && mv -f -- "$_tw_ac_tmp" "$_tw_ac_dir/alias.$_tw_ac_key" 2>/dev/null \
+        || rm -f -- "$_tw_ac_tmp" 2>/dev/null
+    return 0
+}
+
+if [ "$_tw_parse_ok" != 1 ]; then _tw_ac_bump; exec "$_tw_real" "$@"; fi
 # AN AGENT CALLER — Claude Code marks its tool subprocesses (and hooks) with
 # CLAUDECODE=1; its own main process, the operator's shells and every process the
 # server spawns carry none (measured, see the carrier block above _tw_classify).
@@ -595,7 +726,9 @@ _tw_agent=0; [ "${CLAUDECODE:-}" = 1 ] && _tw_agent=1
 _tw_ctl_agent=0; [ "$_tw_ctl" = 1 ] && [ "$_tw_agent" = 1 ] && _tw_ctl_agent=1
 # No command word at all (`tmux`, `tmux -L x`, `tmux --`): tmux runs its
 # default command, new-session. Nothing here can be a kill or an act.
-[ "$_tw_vfound" = 1 ] || [ "$_tw_ctl_agent" = 1 ] || exec "$_tw_real" "$@"
+# Not read-only by this file's definition (a new session can start a server and
+# read its config), so it starts a new alias-cache generation first (#1953).
+[ "$_tw_vfound" = 1 ] || [ "$_tw_ctl_agent" = 1 ] || { _tw_ac_bump; exec "$_tw_real" "$@"; }
 
 # Walk every command in the sequence and record where each begins. Pure argv
 # arithmetic — no subprocess, no server query — so the hot path pays only this.
@@ -1251,7 +1384,7 @@ _tw_classify() {
     _tw_cw="${_tw_argv[${_tw_starts[$1]}]}"
     _tw_end_of "$1"
     _tw_cmd_canon "$_tw_cw"
-    _tw_kv=$(_tw_kill_of "$_tw_cw")
+    _tw_kill_of "$_tw_cw"; _tw_kv="$_tw_ko_hit"     # bare, NOT $( ): no fork (#1953)
     # `unlink-window -k` kills the window when it is linked only once (#1583).
     if [ -z "$_tw_kv" ] && [ "$_tw_cc" = unlink-window ]; then
         _tw_act_target $((${_tw_starts[$1]} + 1)) "$_tw_ce" unlink-window
@@ -1338,15 +1471,21 @@ _tw_alias_tbl=""
 # This is a HOUSE DEFECT CLASS, not a one-off: state set inside `( )` or `$( )`
 # is invisible to the caller, which is the same reason an `assert_*` inside a
 # subshell cannot fail this repo's suites. Audited the rest of this file for a
-# second instance: `_tw_kill_of` and `_tw_rp` ARE captured in `$( )`, but their
-# globals are scratch and only stdout matters, so they are correct;
+# second instance: `_tw_rp` IS captured in `$( )`, but its globals are
+# scratch and only stdout matters, so it is correct (`_tw_kill_of` was too, until
+# #1953 made it assign rather than print, to drop the fork);
 # `_tw_sessions_get` is invoked BARE, so its cache does reach the caller.
 _tw_resolve_alias() {   # <word> -> _tw_ra_found (1 = an alias of that name exists) + _tw_ra_val (its text, possibly "")
     _tw_ra_val=""; _tw_ra_found=0
     [ -n "${1:-}" ] || return 0
     if [ "$_tw_alias_done" = 0 ]; then
         _tw_alias_done=1
-        _tw_alias_tbl=$("$_tw_real" ${_tw_g[@]+"${_tw_g[@]}"} show -s command-alias 2>/dev/null)
+        # An ELIGIBLE caller reads the cache first and publishes what it fetches (#1953).
+        if [ "$_tw_ac_elig" = 1 ]; then
+            _tw_ac_read || _tw_ac_fetch
+        else
+            _tw_alias_tbl=$("$_tw_real" ${_tw_g[@]+"${_tw_g[@]}"} show -s command-alias 2>/dev/null)
+        fi
     fi
     [ -n "$_tw_alias_tbl" ] || return 0
     # THE NAME IS COMPARED BY EQUALITY (#1578 bundle). It used to be a sed regex,
@@ -1538,6 +1677,45 @@ _tw_g=(${_tw_pglobals[@]+"${_tw_pglobals[@]}"})
 _tw_ci=0
 while [ "$_tw_ci" -lt "${#_tw_starts[@]}" ]; do _tw_classify "$_tw_ci"; _tw_ci=$((_tw_ci + 1)); done
 
+# READ-ONLY? (the alias-table cache, #1953). Decided on the classified sequence,
+# carried commands included, BEFORE any exec below. Anything else bumps the
+# generation, whoever the caller is: the watcher skips alias RESOLUTION, not this.
+#
+# DECIDED TWICE (#1954 skeptic F1). Here, on the typed (and carried) commands;
+# and AGAIN after alias resolution below, over every command it APPENDED. On a
+# tmux where an alias can shadow a built-in (3.x), a word that reads as
+# `list-windows` can expand to `set -s command-alias[…] …`: judged on the typed
+# word alone it was read-only, so it execed WITHOUT a bump, the table this very
+# call had just fetched (from before the write) stayed valid for the TTL, and a
+# following shadowed kill-server was judged against it and passed.
+_tw_ac_ro_check() {
+    _tw_ac_ro=0
+    if [ "${#_tw_starts[@]}" -gt 0 ] && [ "$_tw_ctl" = 0 ] && [ "$_tw_any_kill" = 0 ] \
+       && [ "$_tw_any_carrier" = 0 ] && [ "$_tw_any_crash" = 0 ] && [ -z "$_tw_cycle" ]; then
+        _tw_ac_ro=1; _tw_ci=0
+        while [ "$_tw_ci" -lt "${#_tw_starts[@]}" ]; do
+            _tw_cmd_canon "${_tw_argv[${_tw_starts[$_tw_ci]}]}"
+            case "$_TW_RO_CMDS" in *" ${_tw_cc:-?} "*) : ;; *) _tw_ac_ro=0; break ;; esac
+            _tw_ci=$((_tw_ci + 1))
+        done
+    fi
+    return 0
+}
+_tw_ac_ro_check
+_tw_ac_nst=${#_tw_starts[@]}       # what alias resolution may append to, re-judged below
+[ "$_tw_ac_ro" = 1 ] || _tw_ac_bump
+_tw_ac_elig=0
+if [ "$_tw_ac_ro" = 1 ] && [ "${NEXUS_TMUX_ALIAS_CACHE:-1}" != 0 ] && [ "${#_tw_globals[@]}" = 0 ]; then
+    _tw_ac_s="${TMUX:-}"; _tw_ac_p="${_tw_ac_s#*,}"; _tw_ac_p="${_tw_ac_p%%,*}"; _tw_ac_s="${_tw_ac_s%%,*}"
+    case "$_tw_ac_p" in
+        ''|*[!0-9]*) : ;;
+        *) case "$_tw_ac_s" in
+               /*) _tw_ac_elig=1
+                   _tw_ac_key="${_tw_ac_s//\//%}%${_tw_ac_p}%${_tw_real//\//%}" ;;
+           esac ;;
+    esac
+fi
+
 # THE FAST PATH THAT WAS HERE IS GONE, AND THE REASON MATTERS.
 #
 # Resolving on EVERY invocation costs a full extra round trip: measured 50ms
@@ -1716,6 +1894,13 @@ if [ "$_tw_any_unknown" = 1 ] \
         fi
         _tw_ai=$((_tw_ai + 1))
     done
+fi
+# THE SECOND READ-ONLY DECISION (F1 above): an expansion that is not read-only
+# makes the call a writer, so it bumps BEFORE any exec below — which also voids
+# the entry this call may have just published from the pre-write table.
+if [ "$_tw_ac_ro" = 1 ] && [ "${#_tw_starts[@]}" -gt "$_tw_ac_nst" ]; then
+    _tw_ac_ro_check
+    [ "$_tw_ac_ro" = 1 ] || { _tw_ac_bump; _tw_ac_elig=0; }
 fi
 
 # Does ANY act command carry a target that must be JUDGED? Pure argv arithmetic.

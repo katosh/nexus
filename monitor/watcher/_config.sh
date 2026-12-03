@@ -18,6 +18,44 @@
 #   _cfg        path to config/load.sh (executable)
 #   NEXUS_ROOT  resolved nexus root (consumed by the lookups only
 #               indirectly via _cfg's own config file resolution)
+# One config load (weak-points 4c): `$_cfg` becomes a shell function that
+# answers `<key> [<default>]` from ONE `--dump` and forks the real loader for
+# anything it cannot answer identically (flags, a key with no default, a
+# subtree key, a multi-line value, a failed dump). why: ~170 forks of load.sh
+# exceeded 15 s on a loaded filer. Call sites keep their `"$_cfg" <key> <default>`
+# shape (test-knob-default-agrees parses it; test stubs replace `$_cfg`).
+declare -gA _CFG_V=() _CFG_P=()   # leaf key -> value; proper prefixes of leaves
+_CFG_OK=0
+[[ "$_cfg" == _cfg_cached ]] || _cfg_real="$_cfg"
+_cfg_cached() {
+    if [[ "$_CFG_OK" == 1 && $# -ge 1 && $# -le 2 && "$1" != -* && -z "${_CFG_P[$1]+x}" ]]; then
+        if [[ -n "${_CFG_V[$1]+x}" ]]; then
+            printf '%s\n' "${_CFG_V[$1]}"; return 0
+        elif [[ $# -eq 2 ]]; then   # absent key + default: what load.sh prints
+            printf '%s\n' "$2"; return 0
+        fi
+    fi
+    "$_cfg_real" "$@"
+}
+_cfg_batch_load() {
+    local dump line k v
+    dump=$("$_cfg_real" --dump 2>/dev/null) || return 0
+    [[ -n "$dump" ]] || return 0
+    local -A leaf=() pre=()
+    while IFS= read -r line; do
+        # A line that is not `key=value` (a multi-line value) voids the batch.
+        [[ "$line" =~ ^[A-Za-z0-9_.-]+= ]] || return 0
+        k="${line%%=*}"; v="${line#*=}"
+        # `None` is a YAML null: load.sh treats it as an absent key.
+        [[ "$v" == None ]] || leaf["$k"]="$v"
+        while [[ "$k" == *.* ]]; do k="${k%.*}"; pre["$k"]=1; done
+    done <<<"$dump"
+    for k in "${!leaf[@]}"; do _CFG_V["$k"]="${leaf[$k]}"; done
+    for k in "${!pre[@]}"; do _CFG_P["$k"]=1; done
+    _CFG_OK=1
+}
+_cfg_batch_load
+_cfg=_cfg_cached
 INTERVAL="${MONITOR_INTERVAL:-$("$_cfg" monitor.interval_seconds 60)}"
 REPO="${MONITOR_REPO:-$("$_cfg" github.repo)}"
 USER_LOGIN="${MONITOR_USER_LOGIN:-$("$_cfg" github.user_login)}"
@@ -327,6 +365,13 @@ MONITOR_EMIT_DEDUP_RING_SIZE="${MONITOR_EMIT_DEDUP_RING_SIZE:-$("$_cfg" monitor.
 MONITOR_REEMIT_ENABLED="${MONITOR_REEMIT_ENABLED:-$("$_cfg" monitor.reemit_enabled true)}"
 MONITOR_REEMIT_MAX_AGE_SECONDS="${MONITOR_REEMIT_MAX_AGE_SECONDS:-$("$_cfg" monitor.reemit_max_age_seconds 259200)}"
 MONITOR_REEMIT_LIVE_RECHECK="${MONITOR_REEMIT_LIVE_RECHECK:-$("$_cfg" monitor.reemit_live_recheck true)}"
+# Live ack re-check before an in-$REPO comment is RE-emitted from the staged
+# snapshot (`_emit_live_acked`, _emit_filters.sh; your-org/nexus-code#1955 item
+# 3). The snapshot is up to 600 s old, so an ack posted after it (a bot 👀 not
+# made through `ng react`) was invisible and the comment re-emitted anyway. One
+# reactions read per re-emit candidate, i.e. at most one per comment per
+# MONITOR_EMIT_COOLDOWN_SECONDS; any failure re-emits as before. Default true.
+MONITOR_EMIT_LIVE_ACK_RECHECK="${MONITOR_EMIT_LIVE_ACK_RECHECK:-$("$_cfg" monitor.emit_live_ack_recheck true)}"
 # Body-INDEPENDENT re-emit backoff for cross-repo bot-mention blocks
 # (`_filter_reemit_backoff`, hop 7 of `_gh_filter_dedup_pipeline`). The
 # emit-cooldown filter keys its drop on (id, body-SHA), so a mention whose
@@ -696,11 +741,36 @@ MONITOR_STARTUP_RENDER_TIMEOUT_SECONDS="${MONITOR_STARTUP_RENDER_TIMEOUT_SECONDS
 # Per-window allowance ADDED to the budget above for the per-emit workspace
 # renders (your-org/nexus-code#1406). Those renders probe every worker pane, so
 # their cost is O(windows) — measured at ~1.3 s per live window at loadavg ~40
-# (0.5 s on an absent pane) — and a constant budget chosen when the board was
-# small is exceeded on exactly the days the board is busiest. Budget =
-# startup_render_timeout_seconds + windows × this. 0 restores the constant.
-MONITOR_RENDER_SECONDS_PER_WINDOW="${MONITOR_RENDER_SECONDS_PER_WINDOW:-$("$_cfg" monitor.render_seconds_per_window 2)}"
-[[ "$MONITOR_RENDER_SECONDS_PER_WINDOW" =~ ^[0-9]+$ ]] || MONITOR_RENDER_SECONDS_PER_WINDOW=2
+# (#1406), and 3.3–4.95 s per window at load 109–123 with the state dir on the
+# NFS filer (#1698, 2026-11-03: four complete renders of 15 windows, 55–79 s,
+# probes already parallel; the residue is per-window classification work) —
+# and a constant budget chosen when the board was small is exceeded on exactly
+# the days the board is busiest. Budget = startup_render_timeout_seconds +
+# windows × this. 0 restores the constant. Default 5: covers all four measured
+# renders (4 covered two of them).
+MONITOR_RENDER_SECONDS_PER_WINDOW="${MONITOR_RENDER_SECONDS_PER_WINDOW:-$("$_cfg" monitor.render_seconds_per_window 5)}"
+[[ "$MONITOR_RENDER_SECONDS_PER_WINDOW" =~ ^[0-9]+$ ]] || MONITOR_RENDER_SECONDS_PER_WINDOW=5
+# Concurrency cap for the prelude's pane-state.sh probes (your-org/nexus-code#1698):
+# a probe is ~1 s CPU but 5–7 s wall at load ~116, so up to this many run at
+# once in the background while the per-window loop proceeds. 1 (or 0) restores
+# the serial path. Default 4 is CHOSEN: 16 probes took 79.5 s serially, 26.0 s
+# at 4, 16.2 s at 8, for the same ~15 s CPU (live board, 2026-11-03).
+MONITOR_PROBE_PARALLEL="${MONITOR_PROBE_PARALLEL:-$("$_cfg" monitor.probe_parallel 4)}"
+[[ "$MONITOR_PROBE_PARALLEL" =~ ^[0-9]+$ ]] || MONITOR_PROBE_PARALLEL=4
+# Ceiling (s) on the TOTAL time the per-emit workspace renders may take in ONE
+# compose_emit fire (your-org/nexus-code#1987, skeptic F3). Every render in the
+# fire draws on one pool that ends this many seconds after the fire starts, so
+# the renders cannot add up past it however many run or however many windows
+# there are. Derived against the 300 s async watchdog from the MAXIMA of 1,197
+# live fires (2026-11-01..03, offset-aware timestamps): ≤19 s before the first
+# render, ≤7 s from a render's end to the next event, ≤166 s after it; at most
+# two renders a fire, each overrunning its share by ≤1 s before `_run_bounded`
+# kills it: 19 + (80 + 2) + 2×7 + 166 = 281 s, under 300 — and the after-phase
+# may grow to 185 s before even that sum reaches 300. Replaying each of the
+# 1,197 fires with its renders at their full share: worst 262 s. 80 still
+# covers every measured complete render (55–79 s, 15 windows). 0 = no ceiling.
+MONITOR_RENDER_BUDGET_MAX_SECONDS="${MONITOR_RENDER_BUDGET_MAX_SECONDS:-$("$_cfg" monitor.render_budget_max_seconds 80)}"
+[[ "$MONITOR_RENDER_BUDGET_MAX_SECONDS" =~ ^[0-9]+$ ]] || MONITOR_RENDER_BUDGET_MAX_SECONDS=80
 # Emit-FUNCTIONAL liveness is the HEARTBEAT itself (no separate knob). The
 # watcher bumps watcher-heartbeat ONLY at the end of a correct compose cycle
 # (main.sh), so `_watcher_alive`'s existing heartbeat-age thresholds
@@ -1053,6 +1123,7 @@ export MONITOR_IDLE_THRESHOLD_SECONDS MONITOR_IDLE_CLOSE_HOURS MONITOR_IDLE_POOL
        MONITOR_COMMENT_SURFACE_INTERVAL_SECONDS MONITOR_PANE_CACHE_TTL_SECONDS \
        MONITOR_EMIT_DEDUP_MAX_QUIET_SECONDS MONITOR_EMIT_DEDUP_RING_SIZE \
        MONITOR_REEMIT_ENABLED MONITOR_REEMIT_MAX_AGE_SECONDS MONITOR_REEMIT_LIVE_RECHECK \
+       MONITOR_EMIT_LIVE_ACK_RECHECK \
        MONITOR_REEMIT_BACKOFF_SECONDS \
        MONITOR_REEMIT_NOEYES_MINUTES MONITOR_REEMIT_NOROCKET_HOURS \
        MONITOR_REEMIT_EVICT_EYES_ON_CLOSED \
@@ -1060,7 +1131,7 @@ export MONITOR_IDLE_THRESHOLD_SECONDS MONITOR_IDLE_CLOSE_HOURS MONITOR_IDLE_POOL
        MONITOR_FUNCTIONAL_SLA_SECONDS MONITOR_FUNCTIONAL_MAX_EMITS \
        MONITOR_SNAPSHOT_GIT_ENABLED MONITOR_SNAPSHOT_REPORTS_TIMEOUT_SECONDS \
        MONITOR_SNAPSHOT_GIT_TIMEOUT_SECONDS MONITOR_STARTUP_RENDER_TIMEOUT_SECONDS \
-       MONITOR_RENDER_SECONDS_PER_WINDOW \
+       MONITOR_RENDER_SECONDS_PER_WINDOW MONITOR_PROBE_PARALLEL MONITOR_RENDER_BUDGET_MAX_SECONDS \
        MONITOR_WATCHER_SELF_HEAL_ENABLED MONITOR_EMIT_DELIVERY_FAIL_LIMIT \
        MONITOR_CC_UPDATE_INTERVAL_SECONDS MONITOR_CC_UPDATE_PACKAGE \
        MONITOR_CC_UPDATE_SKILL_PATH MONITOR_CC_UPDATE_FETCH_TIMEOUT_SECONDS \

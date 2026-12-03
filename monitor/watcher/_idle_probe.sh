@@ -867,6 +867,13 @@ _idle_render_defer() {
 
 _idle_pane_state_line() {
     local window_index="$1" expected_name="${2:-}"
+    # A PROBE the bounded-parallel prefetch already ran for THIS sweep is
+    # served first, re-validated at USE time (TTL and heartbeat class, as the
+    # cache would be), so re-forking it does not pay the probe twice. Windows
+    # the cache served at dispatch are NOT handed over: they fall through to
+    # the cache read below, evaluated now (your-org/nexus-code#1698, parallel
+    # prefetch; skeptic F1 on #1987).
+    _idle_prefetch_take "$window_index" "$expected_name" && return 0
     if declare -F _pane_cache_read >/dev/null 2>&1; then
         local _pc_line
         if _pc_line=$(_pane_cache_read "$window_index" "$expected_name"); then
@@ -874,6 +881,25 @@ _idle_pane_state_line() {
             return 0
         fi
     fi
+    # The sweep's prefetch directory existed and is GONE: only a dying sweep
+    # removes it (the dispatcher, once its owner is dead; or the sweep's own
+    # teardown). The caller here is then a per-window subshell that outlived
+    # a killed sweep — measured: it forked a probe 4 s after the kill, with
+    # nobody left to read it. Fork nothing (skeptic F2 on #1987).
+    if [[ -n "${MONITOR_PROBE_PREFETCH_DIR:-}" && ! -d "$MONITOR_PROBE_PREFETCH_DIR" ]]; then
+        printf 'probe=deferred probe_reason=sweep-gone\n'
+        return 0
+    fi
+    _idle_pane_probe_fork "$window_index"
+}
+
+# _idle_pane_probe_fork <target> — fork pane-state.sh for <target> once and
+# print exactly one line: the probe's own line (also written to the pane
+# cache), `probe=deferred …` (render deadline) or `probe=failed …` (no line).
+# The serial path above and the parallel prefetch below both call this, so a
+# prefetched result means exactly what a serial one would have meant.
+_idle_pane_probe_fork() {
+    local window_index="$1"
     local pane_state_script
     if [[ -n "${NEXUS_ROOT:-}" && -x "$NEXUS_ROOT/monitor/pane-state.sh" ]]; then
         pane_state_script="$NEXUS_ROOT/monitor/pane-state.sh"
@@ -938,7 +964,10 @@ _idle_pane_state_line() {
         fi
         _ps_bound=(timeout -k 1 "$_ps_left")
     fi
-    local _ps_line _ps_rc=0 _ps_errf="" _ps_err=""
+    local _ps_line _ps_rc=0 _ps_errf="" _ps_err="" _ps_t0="" _ps_t1=""
+    # Per-probe wall for the sweep's timing record (#1953 item 2): two builtin
+    # reads of /proc/uptime, no fork. Only inside a recording sweep.
+    [[ -n "${NEXUS_IDLE_PROBE_TIMING_FILE:-}" ]] && read -r _ps_t0 _ < /proc/uptime 2>/dev/null
     _ps_errf=$(mktemp "${TMPDIR:-/tmp}/pane-probe-err.XXXXXX" 2>/dev/null) || _ps_errf=""
     if [[ -n "$_ps_errf" ]]; then
         _ps_line=$(${_ps_bound[@]+"${_ps_bound[@]}"} "$pane_state_script" "${hb_args[@]}" "$window_index" 2>"$_ps_errf"); _ps_rc=$?
@@ -946,6 +975,10 @@ _idle_pane_state_line() {
         rm -f "$_ps_errf"
     else
         _ps_line=$(${_ps_bound[@]+"${_ps_bound[@]}"} "$pane_state_script" "${hb_args[@]}" "$window_index" 2>/dev/null); _ps_rc=$?
+    fi
+    if [[ -n "$_ps_t0" ]] && read -r _ps_t1 _ < /proc/uptime 2>/dev/null; then
+        printf '%s\t%s\t%s\t%s\n' "$window_index" "$_ps_t0" "$_ps_t1" "$_ps_rc" \
+            2>/dev/null >> "$NEXUS_IDLE_PROBE_TIMING_FILE" || true   # 2> FIRST: it must cover the >> failing
     fi
     # The SET a `timeout` wrapper injects (124 default, 137 after -k), not
     # one value. A pane-state.sh that itself exits 124 is read as deferred
@@ -964,6 +997,234 @@ _idle_pane_state_line() {
         printf 'probe=failed probe_rc=%s probe_stderr=%s\n' "$_ps_rc" "${_ps_err:-none}"
     fi
     return 0
+}
+
+# ---- asynchronous bounded-parallel probe prefetch (#1698) ----------------
+#
+# WHY. A pane-state.sh fork costs 5–7 s wall but ~1 s CPU at load ~116
+# (2026-11-03): it waits (the tmux wrapper chain, the filer), it does not
+# compute. Serial forks spend a render's budget idling. Measured on the live
+# 16-window board (state reads pointed at a copy, load 116–122): all 16 probes
+# take 79.5 s at 1 at a time, 51.0 s at 2, 26.0 s at 4, 16.2 s at 8 and 12.1 s
+# at 16, for the SAME 15–17 s total CPU.
+#
+# WHAT. A background DISPATCHER walks the windows in the loop's own order. A
+# window is CLAIMED before it starts; a window the pane cache serves gets its
+# recording written to the per-sweep directory (pass 1, in order), and every
+# other window is probed, at most MONITOR_PROBE_PARALLEL at a time (pass 2). The per-window loop starts at once and
+# does not wait for the dispatcher: `_idle_prefetch_take` serves a result that
+# is there, waits only for a window that is claimed and still in flight, and
+# otherwise lets the caller read the cache or fork as before. So probe wall
+# overlaps the body work of the windows before it. (A first cut that ran the
+# prefetch to completion BEFORE the loop was measured no better than serial:
+# one slow fork held all 16 windows.)
+#
+# Each probe result is exactly what `_idle_pane_probe_fork` prints, so
+# `probe=deferred` / `probe=failed` keep their meaning. Every fork runs under
+# `timeout` to the render's probe deadline when one is armed. A sweep that
+# RETURNS waits for the dispatcher (whose own children are reaped by its
+# `wait`) before it removes the directory. A sweep that is KILLED cannot, so
+# the dispatcher watches its owner: it starts no fork after the owner dies,
+# lets the forks in flight end (by the probe deadline when one is armed), and
+# removes the directory itself; a directory whose dispatcher was killed too is
+# collected by the next sweep (`_idle_prefetch_gc`).
+# MONITOR_PROBE_PARALLEL=1 (or 0) restores the serial path exactly; the
+# default 4 is CHOSEN from the table above (a 3x wall cut for no extra CPU,
+# at most 4 extra runnable processes).
+#
+# SCOPE. Only count-only callers (MONITOR_IDLE_PROBE_READONLY=1: the compose-
+# time prelude) prefetch by default. The authoritative recorder probes each
+# window just before acting on it; prefetching there would act on older
+# readings, so it is opt-in (MONITOR_PROBE_PREFETCH_ALL=1).
+
+# _idle_prefetch_cap — the concurrency cap, or fail when prefetch is off.
+_idle_prefetch_cap() {
+    local c="${MONITOR_PROBE_PARALLEL:-4}"
+    [[ "$c" =~ ^[0-9]+$ ]] || c=4
+    (( c > 1 )) || return 1
+    printf '%s' "$c"
+}
+
+# _idle_prefetch_wait_sleep — sleep ~0.1 s without a fork when possible.
+_idle_prefetch_wait_sleep() {
+    if [[ -n "${_IDLE_PF_SLEEP_FD:-}" ]]; then
+        read -r -t 0.1 -u "$_IDLE_PF_SLEEP_FD" _ 2>/dev/null
+        (( $? > 128 )) && return 0
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+}
+
+# _idle_prefetch_take <target> [expected_name] — print the dispatcher's PROBE
+# line for <target> and succeed, or fail (caller falls back to cache / fork).
+# A CLAIMED window is waited for until the dispatcher decides it: probed
+# (`<key>.out`), cache-served (`<key>.cached`, NOT a line: the caller reads the
+# cache itself, at use time) or the dispatcher is done / gone.
+#
+# USE-TIME VALIDATION (skeptic F1 on #1987). The loop may reach a window long
+# after its probe returned (up to the render budget), so a probe line is held
+# to the cache's own rules at the moment it is served:
+#   - older than MONITOR_PANE_CACHE_TTL_SECONDS → refused;
+#   - the worker's heartbeat is NEWER than the probe and in the other activity
+#     class (`_pane_cache_heartbeat_agrees`) → refused;
+#   - it must carry the expected name (window-index reuse guard).
+# A refused line makes the caller re-read the cache and, on a miss, probe
+# serially: exactly the serial path. An unreadable heartbeat does NOT refuse a
+# probe (it is a direct observation, not a recording waiting on a change
+# signal). A `probe=` diagnostic line carries no state and is served as is.
+_idle_prefetch_take() {
+    local dir="${MONITOR_PROBE_PREFETCH_DIR:-}" line="" key t=""
+    [[ -n "$dir" ]] || return 1
+    key="${1//[^A-Za-z0-9._-]/_}"
+    local f="$dir/$key.out"
+    if [[ ! -f "$f" && ! -f "$dir/$key.cached" && -f "$dir/$key.claim" ]]; then
+        # Bounded three ways: the line lands, the dispatcher finishes, or the
+        # dispatcher is gone (killed before `.done`). With a probe deadline
+        # armed, never past it + 2 s: its forks are cut at the deadline.
+        local _w_now _w_cap=""
+        [[ "${MONITOR_RENDER_PROBE_DEADLINE:-}" =~ ^[0-9]+$ ]] && _w_cap=$(( MONITOR_RENDER_PROBE_DEADLINE + 2 ))
+        while [[ ! -f "$f" && ! -f "$dir/$key.cached" && ! -f "$dir/.done" ]]; do
+            [[ -n "${_pf_pid:-}" ]] && ! kill -0 "$_pf_pid" 2>/dev/null && break
+            if [[ -n "$_w_cap" ]]; then
+                _idle_render_now _w_now
+                (( _w_now < _w_cap )) || break
+            fi
+            _idle_prefetch_wait_sleep
+        done
+    fi
+    [[ -f "$f" ]] || return 1
+    # <key>.out is two lines: the epoch the probe RETURNED, then its line.
+    { IFS= read -r t; IFS= read -r line; } < "$f" 2>/dev/null
+    [[ -n "$line" ]] || return 1
+    if [[ "$line" == *state=* ]]; then
+        local now ttl="${MONITOR_PANE_CACHE_TTL_SECONDS:-90}"
+        [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=90
+        [[ "$t" =~ ^[0-9]+$ ]] || return 1
+        printf -v now '%(%s)T' -1
+        (( now - t <= ttl )) || return 1
+        if [[ -n "${2:-}" ]]; then
+            if [[ "$line" =~ (^|[[:space:]])name=([^[:space:]]*) ]]; then
+                [[ "${BASH_REMATCH[2]}" == "$2" ]] || return 1
+            fi
+            if [[ -r "${STATE_DIR:-/nonexistent}/heartbeat/${2}.json" ]] \
+               && declare -F _pane_cache_heartbeat_agrees >/dev/null 2>&1; then
+                _pane_cache_heartbeat_agrees "$f" "$2" "$line" || return 1
+            fi
+        fi
+    fi
+    printf '%s\n' "$line"
+}
+
+# _idle_prefetch_owner_alive <dir> <owner_pid> — the dispatcher's lifeline:
+# true while the sweep that started it is alive and its directory exists.
+# Asked by the dispatcher about ITS PARENT: the owner is alive exactly while
+# it is still this process's parent (field 4 of /proc/<self>/stat). `kill -0`
+# is not enough: it is TRUE on a killed owner that is a zombie nobody has
+# reaped yet — measured, it let an orphaned dispatcher fork again. A child is
+# reparented the moment its parent exits, zombie or not. Builtins only
+# (`read`, `[[ ]]`), so it is cheap enough to ask before every fork (skeptic
+# F2 on #1987). Without /proc it falls back to `kill -0`.
+_idle_prefetch_owner_alive() {
+    [[ -d "$1" ]] || return 1
+    [[ -n "${2:-}" ]] || return 0
+    local -a _st=()
+    if { read -ra _st < "/proc/$BASHPID/stat"; } 2>/dev/null && [[ "${_st[3]:-}" =~ ^[0-9]+$ ]]; then
+        [[ "${_st[3]}" == "$2" ]]
+    else
+        kill -0 "$2" 2>/dev/null
+    fi
+}
+
+# _idle_prefetch_rmdir <dir> — remove a per-sweep directory, only if it has
+# the shape mktemp gave it (never a caller-supplied path).
+_idle_prefetch_rmdir() {
+    [[ -n "$1" && "$1" == "${TMPDIR:-/tmp}"/probe-prefetch.* && -d "$1" ]] || return 0
+    rm -rf -- "$1" 2>/dev/null || true
+}
+
+# _idle_prefetch_gc — drop per-sweep directories whose owner is gone (a
+# dispatcher killed outright cannot clean up after itself). Only directories
+# that RECORDED an owner pid, and only when `kill -0` says it is dead: a
+# recycled pid keeps a directory, never removes a live one.
+_idle_prefetch_gc() {
+    local d o
+    for d in "${TMPDIR:-/tmp}"/probe-prefetch.*; do
+        [[ -d "$d" && -r "$d/.owner" ]] || continue
+        o=""; { IFS= read -r o < "$d/.owner"; } 2>/dev/null
+        [[ "$o" =~ ^[0-9]+$ ]] || continue
+        kill -0 "$o" 2>/dev/null && continue
+        _idle_prefetch_rmdir "$d"
+    done
+}
+
+# _idle_probe_prefetch <dir> [owner_pid] — the dispatcher. Reads `name<TAB>
+# activity<TAB>index` rows on stdin (the caller has already written a
+# <key>.claim for each). Writes, per window, <key>.cached (the cache served it
+# at dispatch: the loop re-reads the cache itself, at use time) or <key>.out
+# (`<epoch>\n<probe line>`); then `.stat` (`forked=<n> cached=<n> cap=<n>`,
+# plus ` orphaned=1` when it stopped early) and finally `.done`.
+#
+# LIFETIME (skeptic F2 on #1987). An outer kill (`_run_bounded`, the scheduler
+# watchdog) reaches one process level, and this is a grandchild of it. So the
+# dispatcher checks its owner — the sweep shell — before EVERY fork and stops
+# forking the moment the owner is dead or the directory is gone. With no owner
+# left to reap it, it waits for the probes already in flight (each bounded by
+# the probe deadline when one is armed) and removes the directory itself.
+# Run it as a background SUBSHELL: `wait -n` must see only its own children.
+_idle_probe_prefetch() {
+    local dir="$1" owner="${2:-}" cap name _act idx target key running=0 forked=0 cached=0 left _pf_line orphaned=0
+    if ! cap=$(_idle_prefetch_cap); then
+        printf 'forked=0 cached=0 cap=1\n' > "$dir/.stat"; : > "$dir/.done"; return 0
+    fi
+    # Killed DIRECTLY (a one-level `pkill -P` of the sweep shell reaches this
+    # subshell): fork nothing more, remove the directory, go. The probes in
+    # flight are not waited for; each is bounded by `timeout` when a probe
+    # deadline is armed. A `( … )` subshell does not inherit this trap, so a
+    # probe fork never runs it.
+    trap '_idle_prefetch_rmdir "$dir"; exit 143' TERM
+    # Pass 1: the cache, decided window by window in loop order, so the loop
+    # (which waits on every CLAIMED window) advances in step with this pass.
+    # Only the DECISION is recorded, never the line: a line read now could be
+    # served after its TTL or after a heartbeat flip (skeptic F1).
+    local -a todo=()
+    while IFS=$'\t' read -r name _act idx; do
+        [[ -n "$name" ]] || continue
+        target="${idx:-$name}"; key="${target//[^A-Za-z0-9._-]/_}"
+        if declare -F _pane_cache_read >/dev/null 2>&1 \
+           && _pf_line=$(_pane_cache_read "$target" "$name" 2>/dev/null) && [[ -n "$_pf_line" ]]; then
+            : > "$dir/$key.cached" 2>/dev/null || true
+            cached=$(( cached + 1 )); continue
+        fi
+        todo+=("$target")
+    done
+    # Pass 2: the misses, at most <cap> forks in flight.
+    for target in ${todo[@]+"${todo[@]}"}; do
+        key="${target//[^A-Za-z0-9._-]/_}"
+        if (( running >= cap )); then
+            wait -n 2>/dev/null || true
+            running=$(( running - 1 ))
+        fi
+        _idle_prefetch_owner_alive "$dir" "$owner" || { orphaned=1; break; }
+        # No probe time left: record the deferral rather than fork a probe
+        # that `_idle_pane_probe_fork` would refuse anyway.
+        if left=$(_idle_render_probe_seconds_left) && (( left < 1 )); then
+            printf -v _pf_line '%(%s)T' -1
+            printf '%s\nprobe=deferred probe_reason=budget\n' "$_pf_line" > "$dir/$key.out" 2>/dev/null || true
+            continue
+        fi
+        ( _pf_l=$(_idle_pane_probe_fork "$target" 2>/dev/null); printf -v _pf_e '%(%s)T' -1
+          if [[ -n "$_pf_l" ]]; then
+              printf '%s\n%s\n' "$_pf_e" "$_pf_l" > "$dir/$key.out.tmp.$BASHPID" 2>/dev/null \
+                && mv -f "$dir/$key.out.tmp.$BASHPID" "$dir/$key.out" 2>/dev/null
+          fi ) &
+        running=$(( running + 1 )); forked=$(( forked + 1 ))
+    done
+    wait
+    if (( orphaned )) || ! _idle_prefetch_owner_alive "$dir" "$owner"; then
+        _idle_prefetch_rmdir "$dir"
+        return 0
+    fi
+    printf 'forked=%s cached=%s cap=%s\n' "$forked" "$cached" "$cap" > "$dir/.stat" 2>/dev/null
+    : > "$dir/.done" 2>/dev/null || true
 }
 
 # _idle_bg_membership_turnover <window> <digest>
@@ -2476,10 +2737,6 @@ _openg_mark_fresh() {
 # (no change stamp, or change aged out) we fail toward RELEASE, because
 # a released-but-wanted window is recoverable (respawn) whereas a
 # window held open on a bad mark lingers forever, the worse failure.
-#
-# Use `_openg_active` when "operator around right now" matters (the
-# soft `last`-submit grace for the away-phase close reminder, which
-# rides on top of this validity check).
 _openg_marked() {
     local window="$1"
     local row since last prompt_seen src reminded
@@ -2513,20 +2770,6 @@ _openg_marked() {
     now=$(date +%s)
     (( change_epoch > 0 )) || return 1
     (( now - change_epoch <= change_ttl )) || return 1
-    return 0
-}
-
-# Is `window` operator-engaged AND the operator around right now
-# (mark refreshed within the grace)? Marked-but-not-active is the
-# away phase: suppression continues, refresh-on-busy stops.
-_openg_active() {
-    local window="$1" now="$2" grace="$3"
-    _openg_marked "$window" || return 1
-    local row since last rest
-    row=$(_openg_lookup "$window")
-    IFS=$'\t' read -r since last rest <<<"$row"
-    [[ "$last" =~ ^[0-9]+$ ]] || return 1
-    (( now - last <= grace )) || return 1
     return 0
 }
 
@@ -2769,6 +3012,10 @@ _notifications_stamp_path() {
 # the operator's signal is "how many workers want my attention right
 # now", not "how many events arrived".
 #
+# `idle_prompt` rows are not counted (#1985): Claude Code fires one after about
+# a minute at the prompt, so they mean "went idle", which the idle axes already
+# report. Only blocked-on-the-operator types (permission_prompt, ...) count.
+#
 # THE ORCHESTRATOR IS NOT A WORKER AWAITING INPUT (your-org/nexus-code#1478).
 # It emits `idle_prompt` at the end of essentially every turn — waiting for
 # the operator is its RESTING state — so counting its rows inflated this
@@ -2789,7 +3036,7 @@ _notifications_count_distinct_since() {
     [[ "$since_epoch" =~ ^[0-9]+(\.[0-9]+)?$ ]] || since_epoch=0
     if command -v jq >/dev/null 2>&1; then
         jq -r --argjson since "$since_epoch" --arg excl "$exclude" \
-            'select((.ts // 0) > $since) | (.window // "") | select(. != $excl)' \
+            'select((.ts // 0) > $since and (.notification_type // "") != "idle_prompt") | (.window // "") | select(. != $excl)' \
             "$path" 2>/dev/null \
             | awk 'NF>0' \
             | sort -u \
@@ -2808,6 +3055,7 @@ _notifications_count_distinct_since() {
               }
               if (ts == "" || win == "") next
               if (win == excl) next
+              if ($0 ~ /"notification_type":[ ]*"idle_prompt"/) next
               if (ts+0 > since+0) print win
             }' "$path" 2>/dev/null \
             | sort -u \
@@ -3407,7 +3655,8 @@ _bg_orphan_grace_seconds() {
     printf '%s' "$g"
 }
 
-# Per-window background-CPU progress stamp: `<bg_cpu>\t<last_progress_epoch>`.
+# Per-window background-CPU progress stamp:
+# `<bg_cpu>\t<last_progress_epoch>[\t<bg_oldest_start>]`.
 _bg_progress_path() {
     printf '%s/background-progress/%s' "${STATE_DIR:-$(_ip_nostate_dir)}" "$1"
 }
@@ -3419,16 +3668,30 @@ _bg_progress_path() {
 # that frozen epoch is what lets a stalled shell age out. Echoes the
 # resolved `last_progress_epoch`. Forgiving: any failure echoes `now`
 # (treat as progressing — bias toward NOT reaping a live worker).
+#
+# A DIFFERENT CHILD IS A NEW EPISODE (your-org/nexus-code#1955 item 1). The
+# optional 4th argument is the eldest background-shell root's start epoch
+# (`bg_oldest_start`), stored as the stamp's 3rd field. When it differs from
+# the stored one, the child set the old epoch described is gone, so the clock
+# restarts at `now`. Without this a stamp outlived its episode: two unrelated
+# short-lived children an hour apart, each caught at the same tiny jiffy
+# count, read as ONE child frozen for the whole hour (a worker window, 2026-10-24:
+# "1 child(ren) idle 7554s" while its oldest live child was minutes old). An
+# empty or `0` value (unknown) compares as nothing and keeps the old rule.
 _bg_progress_check() {
-    local window="$1" bg_cpu="$2" now="$3" path tmp prev_cpu prev_epoch new_epoch
+    local window="$1" bg_cpu="$2" now="$3" oldest="${4:-}" path tmp prev_cpu prev_epoch prev_oldest new_epoch
     [[ -n "$window" && "$bg_cpu" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || { printf '%s' "$now"; return 0; }
+    [[ "$oldest" =~ ^[1-9][0-9]*$ ]] || oldest=""
     path=$(_bg_progress_path "$window")
-    prev_cpu=""; prev_epoch=0
+    prev_cpu=""; prev_epoch=0; prev_oldest=""
     if [[ -f "$path" ]]; then
-        IFS=$'\t' read -r prev_cpu prev_epoch < "$path" 2>/dev/null
+        IFS=$'\t' read -r prev_cpu prev_epoch prev_oldest < "$path" 2>/dev/null
         [[ "$prev_epoch" =~ ^[0-9]+$ ]] || prev_epoch=0
+        [[ "$prev_oldest" =~ ^[1-9][0-9]*$ ]] || prev_oldest=""
     fi
-    if [[ "$bg_cpu" == "$prev_cpu" ]]; then
+    if [[ -n "$oldest" && -n "$prev_oldest" && "$oldest" != "$prev_oldest" ]]; then
+        new_epoch="$now"
+    elif [[ "$bg_cpu" == "$prev_cpu" ]]; then
         new_epoch="$prev_epoch"
         (( new_epoch > 0 )) || new_epoch="$now"
     else
@@ -3436,7 +3699,7 @@ _bg_progress_check() {
     fi
     mkdir -p "$(dirname "$path")" 2>/dev/null || { printf '%s' "$new_epoch"; return 0; }
     tmp="${path}.$$.tmp"
-    if printf '%s\t%s\n' "$bg_cpu" "$new_epoch" > "$tmp" 2>/dev/null; then
+    if printf '%s\t%s\t%s\n' "$bg_cpu" "$new_epoch" "$oldest" > "$tmp" 2>/dev/null; then
         mv -f "$tmp" "$path" 2>/dev/null || rm -f "$tmp" 2>/dev/null
     else
         rm -f "$tmp" 2>/dev/null
@@ -3702,6 +3965,30 @@ _bg_window_is_wrapped() {
     return 0
 }
 
+# Did EVERY live child of a wrapped window start after its latest wrap-up?
+# $2 is the start epoch of the OLDEST live background child
+# (`bg_oldest_start`). Returns 0 (all children are new work) / 1 (at least one
+# predates the wrap-up, or the start is unknown).
+#
+# your-org/nexus-code#1961: a RETAINED window (a skeptic asked for a follow-up
+# glance) wraps up, receives a turn the machine-submit stamp does not record,
+# and runs a potency harness in a background shell. Read as wrapped, that child
+# was called an inconsistency and "close" was offered against live review work.
+#
+# Consulted ONLY in the last case-(b) arm, after the park, orphan and
+# protocol-wait arms. Those arms describe children that BY DESIGN start after
+# the wrap-up (the prescribed `skeptic-channel await` loop), so testing this
+# first would pre-empt them: a parked worker would read as case (a)
+# (ncbundle47-sk F1 on #1964). The comparison is on the OLDEST child, so one
+# child that predates the wrap-up keeps the inconsistency.
+_bg_children_postdate_wrap() {
+    local window="$1" child_start="${2:-0}" wrap_epoch
+    [[ "$child_start" =~ ^[0-9]+$ ]] && (( child_start > 0 )) || return 1
+    wrap_epoch=$(_openg_wrap_epoch "$window")
+    [[ "$wrap_epoch" =~ ^[0-9]+$ ]] && (( wrap_epoch > 0 )) || return 1
+    (( child_start > wrap_epoch ))
+}
+
 # Case (a): decide what an idle-with-live-children worker (NOT wrapped)
 # should surface this cycle. Reads/writes the backoff state and honours a
 # worker-health declaration. Args:
@@ -3718,7 +4005,12 @@ _bg_window_is_wrapped() {
 # Past it the window surfaces as a retire CANDIDATE; retire-preflight remains
 # the gate that decides an actual kill.
 _bg_children_decide() {
-    local window="$1" now="$2" stall_start="$3" child_count="$4" oldest_start="${5:-0}"
+    local window="$1" now="$2" stall_start="$3" child_count="$4" oldest_start="${5:-0}" child_name="${6:-}"
+    # The child is NAMED in the clarify row (your-org/nexus-code#1955 item 1),
+    # as case (b) names it (#590): the unnamed row was diagnosed by hand, and
+    # wrongly, as the longjob dispatcher when it was a hook shell.
+    local who=""
+    [[ -n "$child_name" && "$child_name" != "-" ]] && who=" [child: $child_name]"
     # Read-only mode (MONITOR_IDLE_PROBE_READONLY): the prelude/full-state/
     # canonical paths call list_really_idle_workers purely to COUNT, and both
     # they and the authoritative transition emit (render_idle_section) run per
@@ -3837,8 +4129,8 @@ _bg_children_decide() {
     if (( now - last >= interval )); then
         level=$(( level + 1 ))
         _bg_backoff_write "$window" "$sig" "$level" "$now"
-        printf 'idle-children-clarify\t%d child(ren) idle %ds waiting on a background job (nudge L%d) — ask the worker to declare runtime/health via monitor/worker-health.sh' \
-            "$child_count" "$bound_age" "$level"
+        printf 'idle-children-clarify\t%d child(ren)%s idle %ds waiting on a background job (nudge L%d) — ask the worker to declare runtime/health via monitor/worker-health.sh' \
+            "$child_count" "$who" "$bound_age" "$level"
         return 0
     fi
 
@@ -3870,48 +4162,6 @@ _bg_wrapped_children_detail() {
         esac
     fi
     printf '%d live child process(es) after wrap-up%s — ask for clarification (monitor/worker-health.sh) or close' "$child_count" "$who"
-}
-
-# ---- skeptic-await recognition (your-org/nexus-code#1183) -------------------
-#
-# Does a RECORDED COMMAND LINE invoke `skeptic-channel.sh await`? Decided by a
-# PROPERTY of the argv, not by a substring of it — the distinction #1121 is
-# about. The first version required argv[0] to BE the script, which missed the
-# form the documentation PRESCRIBES: `skills/nexus.skeptic/SKILL.md` tells every
-# worker to run `monitor/skeptic-channel.sh await <task>; rc=$?; …`, a `;`-list
-# that async-run.sh records as `bash -c '<list>'`. Measured on the primary's
-# live async-run state at the reopen: 20 awaits matched, SEVEN were missed —
-# `bash <path>/skeptic-channel.sh await …` (6) and `bash -c '<list>'` (1) — and
-# all seven were told to install a second listener, the one action #1178
-# forbids.
-#
-# A substring test (`*skeptic-channel.sh*` and `* await *`, which is what
-# skeptic-channel.sh's own `_await_pid_is_ours` uses) would recognise all
-# seven — and also `bash -c 'echo skeptic-channel.sh await x is armed'`, a
-# `grep` over a log, or any prompt that quotes the phrase. That over-match is
-# precisely what the strict predicate was written to prevent, so the fix
-# keeps the property and widens the PARSE: strip the interpreter and wrapper
-# words that can precede a command, split a `-c` list at its command
-# boundaries, and require that some COMMAND POSITION holds the script with
-# `await` as its first argument. An `echo`, a `grep` or a prompt puts the
-# phrase in an ARGUMENT position, never in a command position.
-#
-# `_idle_words_are_skeptic_await <word>…` — one simple command, already
-# word-split. Prints the awaited TASK (the word after `await`, "" when absent)
-# and returns 0 iff word0 is the script and word1 is `await`, after stripping
-# leading `VAR=value` assignments and known wrappers (an interpreter, `command`,
-# `exec`, `nohup`, `setsid`, `time`, `timeout [opts] DURATION`). An interpreter
-# followed by `-c` is NOT a direct invocation and returns 1 here; the caller
-# parses that form.
-_idle_words_are_skeptic_await() {
-    # ONE definition, shared with the await lock (your-org/nexus-code#1426):
-    # `monitor/_proc_argv.sh` carries the parser this function used to hold
-    # (#1183). The probe's n_await recognition and skeptic-channel.sh's
-    # ownership check must agree on what an await IS, or a waiter the probe
-    # counts is one the lock refuses to reap, and vice versa. Absent library →
-    # rc 1 (not an await): the fail-CLOSED direction for n_await.
-    _idle_proc_argv_lib || return 1
-    proc_words_are_skeptic_await "$@"
 }
 
 # `_idle_argv_skeptic_await_task <nul-separated-argv-file>` — the recorded
@@ -4378,6 +4628,39 @@ list_really_idle_workers() {
                 END { for (i = 0; i < n; i++) print r[(i + k) % n] }')
         fi
     fi
+    # Asynchronous bounded-parallel prefetch (see "asynchronous bounded-
+    # parallel probe prefetch" above `_idle_bg_membership_turnover`): a
+    # background dispatcher probes, MONITOR_PROBE_PARALLEL at a time and in the
+    # loop's order, the windows the cache cannot serve, while the loop below
+    # proceeds. Local (dynamic scope): visible to `_idle_pane_state_line` in
+    # this sweep only, and gone with it.
+    local MONITOR_PROBE_PREFETCH_DIR="" _pf_pid="" _pf_t0="" _IDLE_PF_SLEEP_FD=""
+    if [[ "${MONITOR_IDLE_PROBE_READONLY:-}" == 1 || "${MONITOR_PROBE_PREFETCH_ALL:-}" == 1 ]] \
+       && _idle_prefetch_cap >/dev/null \
+       && { _idle_prefetch_gc; true; } \
+       && MONITOR_PROBE_PREFETCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/probe-prefetch.XXXXXX" 2>/dev/null); then
+        _idle_render_now _pf_t0
+        # CLAIM every window before the dispatcher starts, so the loop never
+        # races it to a window and forks a probe the dispatcher also forks.
+        local _pf_n _pf_x _pf_i
+        while IFS=$'\t' read -r _pf_n _pf_x _pf_i; do
+            [[ -n "$_pf_n" ]] || continue
+            _pf_i="${_pf_i:-$_pf_n}"
+            : > "$MONITOR_PROBE_PREFETCH_DIR/${_pf_i//[^A-Za-z0-9._-]/_}.claim" 2>/dev/null || true
+        done <<<"$_rw_order"
+        # The OWNER is this sweep's shell: the dispatcher stops forking and
+        # cleans up when it dies (skeptic F2). `.owner` lets a later sweep's
+        # GC remove a directory whose dispatcher was itself killed outright.
+        # Captured HERE: `$BASHPID` inside the `( … )` below would name the
+        # dispatcher itself, which is always alive to itself.
+        local _pf_owner="$BASHPID"
+        printf '%s\n' "$_pf_owner" > "$MONITOR_PROBE_PREFETCH_DIR/.owner" 2>/dev/null || true
+        ( _idle_probe_prefetch "$MONITOR_PROBE_PREFETCH_DIR" "$_pf_owner" <<<"$_rw_order" ) </dev/null >/dev/null 2>&1 &
+        _pf_pid=$!
+        { exec {_IDLE_PF_SLEEP_FD}<> <(:); } 2>/dev/null || _IDLE_PF_SLEEP_FD=""
+    else
+        MONITOR_PROBE_PREFETCH_DIR=""
+    fi
     while IFS=$'\t' read -r name activity_epoch window_index; do
         [[ -n "$name" && "$activity_epoch" =~ ^[0-9]+$ ]] || continue
         _rw_seen=$(( _rw_seen + 1 ))
@@ -4459,7 +4742,8 @@ list_really_idle_workers() {
         local bg_stalled=0 bg_progress_epoch=0
         if [[ "$pane_state" == "working-background" && "$pane_bg_cpu" =~ ^[0-9]+$ ]]; then
             local bg_grace
-            bg_progress_epoch=$(_bg_progress_check "$name" "$pane_bg_cpu" "$now")
+            bg_progress_epoch=$(_bg_progress_check "$name" "$pane_bg_cpu" "$now" \
+                "$(_idle_pane_line_field "$pane_line" bg_oldest_start)")
             _idle_knob_memo MONITOR_BACKGROUND_ORPHAN_GRACE_SECONDS _bg_orphan_grace_seconds
             bg_grace=$(_bg_orphan_grace_seconds)
             if [[ "$bg_progress_epoch" =~ ^[0-9]+$ ]] \
@@ -4525,7 +4809,11 @@ list_really_idle_workers() {
             fi
             _idle_knob_memo MONITOR_BG_CHILDREN_GRACE_CEILING_SECONDS _bg_children_grace_ceiling_seconds
             bg_ceiling=$(_bg_children_grace_ceiling_seconds)
+            # 1 = take case (a) below: not wrapped, or wrapped but every child
+            # is new work started after the wrap-up (#1961).
+            local bg_case_a=1
             if _bg_window_is_wrapped "$name"; then
+                bg_case_a=0
                 # A wrapped worker with live children is NOT automatically an
                 # inconsistency — a skeptic-gated worker reaches exactly this
                 # shape by design. `ng wrap-up` is what WRITES the skeptic-
@@ -4581,6 +4869,16 @@ list_really_idle_workers() {
                     # through to case (b) below and surfaces WITH the loop named,
                     # so "no child may buy silence indefinitely" still holds.
                     bg_surface=0
+                elif (( pane_bg_task_shells > 0 )) \
+                     && _bg_children_postdate_wrap "$name" "$bg_oldest_start"; then
+                    # Wrapped, but every live child started AFTER the latest
+                    # wrap-up: new work on a retained window, not a child that
+                    # outlived the hand-off (#1961). Classify it as case (a).
+                    # Only with TASK work: a protocol-only set past the (b0)
+                    # ceiling always postdates the wrap-up (wrap-up prescribes
+                    # the await), and it must keep surfacing as case (b) with
+                    # the loop named, as the snapshot's infra-only arm does.
+                    bg_case_a=1
                 else
                     # Case (b): wrapped, no skeptic pending, and at least one
                     # live child that is NOT a protocol wait loop. Surface
@@ -4600,7 +4898,8 @@ list_really_idle_workers() {
                     bg_child_detail=$(_bg_wrapped_children_detail "$name" \
                         "$bg_report_count" "$pane_bg_cmd")
                 fi
-            else
+            fi
+            if (( bg_case_a == 1 )); then
                 # Case (a): idle worker waiting on a background job. Surface
                 # once its child's CPU has frozen for ≥ base seconds (a
                 # blocking wait on a Slurm job shows no CPU delta) — OR once
@@ -4618,7 +4917,7 @@ list_really_idle_workers() {
                     bg_surface=1
                     _idle_knob_memo MONITOR_BG_CHILDREN_BACKOFF_MULT _bg_children_backoff_mult
                     local bg_decision
-                    bg_decision=$(_bg_children_decide "$name" "$now" "$bg_stall_start" "$pane_bg_shells" "$bg_oldest_start")
+                    bg_decision=$(_bg_children_decide "$name" "$now" "$bg_stall_start" "$pane_bg_shells" "$bg_oldest_start" "$pane_bg_cmd")
                     bg_child_class="${bg_decision%%$'\t'*}"
                     bg_child_detail="${bg_decision#*$'\t'}"
                 fi
@@ -5094,6 +5393,21 @@ list_really_idle_workers() {
 
         printf '%s\t%s\t%s\t%s\n' "$name" "$cls" "$age" "$detail"
     done <<<"$_rw_order"
+    # Reap the dispatcher (its forks are bounded by the probe deadline when
+    # one is armed; a window the loop deferred still has its probe finish and
+    # land in the pane cache for the next render), then drop the directory.
+    if [[ -n "$_pf_pid" ]]; then
+        wait "$_pf_pid" 2>/dev/null || true
+        if [[ -n "${MONITOR_RENDER_DEFERRED_FILE:-}" ]]; then
+            local _pf_t1 _pf_stat=""
+            _idle_render_now _pf_t1
+            { IFS= read -r _pf_stat < "$MONITOR_PROBE_PREFETCH_DIR/.stat"; } 2>/dev/null
+            printf 'prefetch\t%s wall=%ss\n' "${_pf_stat:-?}" "$(( _pf_t1 - _pf_t0 ))" \
+                >> "$MONITOR_RENDER_DEFERRED_FILE" 2>/dev/null || true
+        fi
+    fi
+    [[ -n "$_IDLE_PF_SLEEP_FD" ]] && { exec {_IDLE_PF_SLEEP_FD}<&-; } 2>/dev/null
+    _idle_prefetch_rmdir "$MONITOR_PROBE_PREFETCH_DIR"
     # Next render starts at the first window this one did not start. A render
     # that started everything leaves the offset where it was.
     if [[ -n "$_rw_first_def" ]] && (( _rw_n > 0 )); then
@@ -5328,6 +5642,22 @@ list_idle_transitions() {
 # no stamp and reports 0 awaiting-input — accepted trade-off so
 # stale historical rows don't inflate the first count after a
 # watcher cold-start.
+# _notifications_stamp_write <epoch> — advance the awaiting-input scope stamp.
+# Atomic by rename (#1765): a plain `printf > file` truncates first, so a
+# concurrent reader (or a write cut short) saw an EMPTY stamp. Shared by the
+# render and by compose_report reusing a dry-run render (#1698, render once).
+_notifications_stamp_write() {
+    local stamp_path _st_tmp
+    stamp_path=$(_notifications_stamp_path)
+    _st_tmp="${stamp_path}.$$.tmp"
+    mkdir -p "$(dirname "$stamp_path")" 2>/dev/null || true
+    if printf '%s' "$1" > "$_st_tmp" 2>/dev/null; then
+        mv -f "$_st_tmp" "$stamp_path" 2>/dev/null || rm -f "$_st_tmp" 2>/dev/null
+    else
+        rm -f "$_st_tmp" 2>/dev/null
+    fi
+}
+
 render_idle_prelude() {
     # Clock the render deadline from ENTRY, as `_run_bounded`'s does (#1698).
     local _rd_start
@@ -5389,6 +5719,17 @@ render_idle_prelude() {
     if [[ -n "$_rd_sink" ]]; then
         n_unprobed=$(awk -F'\t' '$1=="deferred" && $2!="" && !seen[$2]++ {n++} END {print n+0}' "$_rd_sink" 2>/dev/null)
         [[ "$n_unprobed" =~ ^[0-9]+$ ]] || n_unprobed=0
+        # Say WHY in watcher.log (your-org/nexus-code#1698): `loop` = the
+        # window was never started (per-window body cost, not the probe),
+        # `budget`/`timeout` = its probe was refused or cut. Before this line
+        # the reasons died with the sink, and `unprobed` read as cache misses.
+        if (( n_unprobed > 0 )) && declare -F log >/dev/null 2>&1; then
+            log "prelude: ${n_unprobed} unprobed of ${total_workers} ($(awk -F'\t' '
+                $1=="deferred" && $2!="" && !seen[$2]++ { r[$3==""?"?":$3]++ }
+                $1=="prefetch" { pf=$2 }
+                END { s=""; for (k in r) s=s (s==""?"":" ") k "=" r[k];
+                      printf "%s; prefetch %s", s, (pf==""?"off":pf) }' "$_rd_sink" 2>/dev/null)) budget=${_rd_budget}s (your-org/nexus-code#1698)"
+        fi
         rm -f "$_rd_sink" 2>/dev/null || true
     fi
     local n_idle n_retained n_idle_too_long n_pane_absent n_over_limit n_orphan_async
@@ -5484,15 +5825,7 @@ render_idle_prelude() {
     # window and the operator-facing awaiting-input count is preserved
     # across suppression cycles.
     if [[ -z "${MONITOR_PRELUDE_DRY_RUN:-}" ]]; then
-        # Atomic by rename (#1765): a plain `printf > file` truncates first,
-        # so a concurrent reader (or a write cut short) saw an EMPTY stamp.
-        local _st_tmp="${stamp_path}.$$.tmp"
-        mkdir -p "$(dirname "$stamp_path")" 2>/dev/null || true
-        if printf '%s' "$now" > "$_st_tmp" 2>/dev/null; then
-            mv -f "$_st_tmp" "$stamp_path" 2>/dev/null || rm -f "$_st_tmp" 2>/dev/null
-        else
-            rm -f "$_st_tmp" 2>/dev/null
-        fi
+        _notifications_stamp_write "$now"
     fi
 
     local _rd_line
@@ -5598,6 +5931,12 @@ render_full_state_snapshot() {
             [[ -n "$snap_bg_cmd" && "$snap_bg_cmd" != "-" ]] || snap_bg_cmd=""
             snap_bg_task=$(( snap_bg_shells - snap_bg_infra ))
             (( snap_bg_task >= 0 )) || snap_bg_task=0
+            # your-org/nexus-code#1961: the same child-start test as the
+            # per-transition classifier, so new work after a wrap-up does not
+            # reappear here as an inconsistency at the full-state cadence.
+            local snap_bg_oldest
+            snap_bg_oldest=$(_idle_pane_line_field "$pane_line" bg_oldest_start)
+            [[ "$snap_bg_oldest" =~ ^[0-9]+$ ]] || snap_bg_oldest=0
             # your-org/nexus-code#1446: a child whose elapsed dwarfs its CPU is
             # BLOCKED, not long-running — three >5h stalls and a 5h36m waiter
             # all read `working-background` here with nothing to tell them from
@@ -5642,7 +5981,12 @@ render_full_state_snapshot() {
                 snap_wedge_note+=" — ${snap_lj_kept} counted child(ren) hold the longjob DISPATCHER and its ledger is NOT armed (stale last_poll, dead, or not this session's): this session's >30-min wake is DOWN — check \`monitor/ng longjob status\` in that window and respawn the session rather than stopping the child (your-org/nexus-code#1851)"
             fi
             if (( snap_bg_reliable == 1 )) && (( snap_bg_shells >= 1 )); then
-                if _bg_window_is_wrapped "$name"; then
+                # The protocol-wait arm is tested BEFORE the #1961 child-start
+                # test: the prescribed await loop starts after the wrap-up by
+                # design, and must still read as wrapped-awaiting-protocol.
+                if _bg_window_is_wrapped "$name" \
+                   && { { (( snap_bg_task <= 0 )) && (( snap_bg_infra >= 1 )); } \
+                        || ! _bg_children_postdate_wrap "$name" "$snap_bg_oldest"; }; then
                     if (( snap_bg_task <= 0 )) && (( snap_bg_infra >= 1 )); then
                         # Every live child is a nexus protocol wait loop — the
                         # prescribed post-wrap-up shape, not an inconsistency.
@@ -5914,6 +6258,56 @@ _full_state_reconcile_note() {
 # plus a `(N retained windows suppressed: …)` footer that collates
 # all currently-retained rows from this cycle's transitions.
 # Reasons over 40 chars are truncated with `…`.
+# ---------------------------------------------------------------------------
+# THE SWEEP'S TIMING RECORD (your-org/nexus-code#1953 item 2).
+# ---------------------------------------------------------------------------
+# One line per recording sweep in $STATE_DIR/idle-section-timing.tsv:
+#   end_epoch  complete  probes  probe_sum_s  probe_p50_s  probe_max_s  wall_s  load1
+# A profile of one sweep put 90% of its wall inside the per-window pane-state
+# probe, and the 300 s watchdog kills the sweeps that matter most. A killed
+# sweep never reaches its own end, so the per-probe file sits at a FIXED path
+# and the NEXT sweep's start summarises a leftover as `complete=0`; its wall is
+# then first-probe-start to last-probe-end, a LOWER bound on the killed sweep.
+# Best-effort throughout: a failed write never touches the sweep.
+_idle_timing_cur() { printf '%s/idle-probe-timing.cur' "${STATE_DIR:-$(_ip_nostate_dir)}"; }
+_idle_timing_summarise() {   # <complete 0|1> <sweep-start uptime or ""> <end uptime>
+    local cur out; cur=$(_idle_timing_cur); out="${STATE_DIR:-$(_ip_nostate_dir)}/idle-section-timing.tsv"
+    [[ -f "$cur" ]] || return 0
+    local l1=""; read -r l1 _ < /proc/loadavg 2>/dev/null
+    awk -F'\t' -v c="$1" -v s0="$2" -v s1="$3" -v l1="${l1:-?}" -v now="$(date +%s)" '
+        NF >= 3 && $2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ {
+            d[n++] = $3 - $2; sum += $3 - $2
+            if (lo == "" || $2 < lo) lo = $2; if ($3 > hi) hi = $3
+        }
+        END {
+            if (n == 0) { printf "%s\t%s\t0\t0\t-\t-\t-\t%s\n", now, c, l1; exit }
+            for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (d[j] < d[i]) { t = d[i]; d[i] = d[j]; d[j] = t }
+            w = (s0 != "" && s1 != "" ? s1 - s0 : hi - lo)
+            printf "%s\t%s\t%d\t%.1f\t%.1f\t%.1f\t%.1f\t%s\n", now, c, n, sum, d[int(n / 2)], d[n - 1], w, l1
+        }' "$cur" >> "$out" 2>/dev/null || true
+    rm -f "$cur" 2>/dev/null || true
+    # Bounded: past 1 MiB (~13k sweeps, about four days) keep the newest 5000.
+    local sz; sz=$(wc -c < "$out" 2>/dev/null) || sz=0
+    if [[ "$sz" =~ ^[0-9]+$ ]] && (( sz > 1048576 )); then
+        tail -n 5000 "$out" > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" 2>/dev/null
+        rm -f "$out.tmp.$$" 2>/dev/null
+    fi
+    return 0
+}
+_idle_timing_begin() {   # -> exports NEXUS_IDLE_PROBE_TIMING_FILE; summarises a killed predecessor
+    local cur; cur=$(_idle_timing_cur)
+    [[ -f "$cur" ]] && _idle_timing_summarise 0 "" ""
+    : > "$cur" 2>/dev/null || return 0
+    export NEXUS_IDLE_PROBE_TIMING_FILE="$cur"
+    read -r _IDLE_TIMING_T0 _ < /proc/uptime 2>/dev/null || _IDLE_TIMING_T0=""
+}
+_idle_timing_end() {
+    [[ -n "${NEXUS_IDLE_PROBE_TIMING_FILE:-}" ]] || return 0
+    local t1=""; read -r t1 _ < /proc/uptime 2>/dev/null
+    _idle_timing_summarise 1 "${_IDLE_TIMING_T0:-}" "${t1:-}"
+    unset NEXUS_IDLE_PROBE_TIMING_FILE _IDLE_TIMING_T0
+}
+
 render_idle_section() {
     local transitions
     transitions=$(list_idle_transitions)

@@ -196,6 +196,21 @@ run_tick() {
 }
 
 count_lines() { [[ -f "$1" ]] && wc -l < "$1" | tr -d ' ' || echo 0; }
+# The self-restart is launched DETACHED (`setsid … &` in _version_restart.sh:
+# the launcher SIGTERMs its caller), so the stub's capture line can land AFTER
+# the tick returns. Asserting the count at once raced it on a loaded Slurm node
+# (bundle-43 gate 1000102: "launched exactly once — got 0" while the history
+# and cooldown records of that same launch were already written). Wait for the
+# EXPECTED line, bounded (15 s), then assert the EXACT count as before: a missing
+# launch still fails, and a surplus one still fails.
+await_lines() {   # <file> <n>
+    local i
+    for (( i = 0; i < 150; i++ )); do
+        (( $(count_lines "$1") >= $2 )) && return 0
+        sleep 0.1
+    done
+    return 1
+}
 
 # =====================================================================
 echo '=== hashing primitives ==='
@@ -486,6 +501,7 @@ printf '#!/usr/bin/env bash\n# mod a v2\n' > "$WD/_mod_a.sh"
 run_tick   # pending
 assert_eq "watcher pending after first observation" "$(count_lines "$LAUNCH_CAPTURE")" "0"
 run_tick   # drift -> self-restart
+await_lines "$LAUNCH_CAPTURE" 1
 assert_eq "self-restart launched exactly once" "$(count_lines "$LAUNCH_CAPTURE")" "1"
 assert_contains "launcher invoked with --replace + target" \
     "$(cat "$LAUNCH_CAPTURE")" "--replace --target orch-test"
@@ -499,6 +515,7 @@ assert_eq "persistent drift inside cooldown does NOT re-fire" \
     "$(count_lines "$LAUNCH_CAPTURE")" "1"
 touch -d '20 minutes ago' "$VDIR/watcher.restart.last"
 run_tick
+await_lines "$LAUNCH_CAPTURE" 2
 assert_eq "after cooldown the retry fires once more" "$(count_lines "$LAUNCH_CAPTURE")" "2"
 
 echo '=== tick: loop guard suspends self-restart ==='
@@ -557,6 +574,11 @@ echo '=== clone-drift advisory names the services a pull will restart (your-org/
 # advisory's pull and the incoming set it names are the SAME ref the drift
 # record measured (your-org/nexus-code#1529, w241sk F3).
 git -C "$ROOT" init -q 2>/dev/null
+# PIN the branch: a bare `git init` names it from the operator's GLOBAL
+# init.defaultBranch, so on a host whose ~/.gitconfig says `main` the fixture
+# was on main and both mismatch-NOTE cases below went red, while CI (no such
+# config) stayed green. symbolic-ref, not `init -b`: git 2.17 has no -b.
+git -C "$ROOT" symbolic-ref HEAD refs/heads/master
 git -C "$ROOT" -c user.email=t@t -c user.name=t add -A >/dev/null 2>&1
 git -C "$ROOT" -c user.email=t@t -c user.name=t commit -q -m base >/dev/null 2>&1
 printf '#!/usr/bin/env bash\n# serve v3 (incoming)\nsleep 300\n' > "$ROOT/work/svc/serve.sh"
@@ -570,8 +592,8 @@ sec_cd=$(NEXUS_SERVICES_REGISTRY="$REGISTRY" _version_emit_section "$EM3" "$ROOT
 assert_contains "advisory: the pull recipe names the measured ref (#1529 w241sk F3)" "$sec_cd" "pull --ff-only origin dev"
 assert_contains "advisory: …and calls it the operator's configuration" "$sec_cd" "monitor.integration_branch"
 assert_not_contains "advisory: never prescribes a checkout on the clone" "$sec_cd" "git checkout"
-# w241sk D4: the fixture root is `git init` (master) and the record measured
-# dev, so the mismatch NOTE fires; a record measuring master does not.
+# w241sk D4: the fixture root is pinned to master above and the record
+# measured dev, so the mismatch NOTE fires; a record measuring master does not.
 assert_contains "advisory: checked-out branch (master) ≠ measured (dev) → mismatch NOTE" "$sec_cd" "checked out on master, not dev"
 EM3b="$WORK/em-clone-same"; mkdir -p "$EM3b"
 _version_write_drift_record "$EM3b" clone "" "$_incoming" "behind|1|2|master|1 commits behind (threshold 5)"

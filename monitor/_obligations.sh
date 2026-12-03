@@ -491,7 +491,10 @@ obl_preserve_pairing_closures() {
             "pairing already closed: the DONE sentinel for '$creditor' had released this edge, and the teardown of '$creditor' destroys that sentinel — recorded here so the release survives it (your-org/nexus-code#1270)" \
             || continue
         printf '%s\n' "$id"
-    done < <(obl_ids "$sd")
+    # Only records NAMED for this creditor (your-org/nexus-code#1924): the whole
+    # ledger cost an obl_get per record on every `retire-window`. The glob cannot
+    # miss one (see _obl_ids_matching), and the field check above stays the truth.
+    done < <(_obl_ids_matching "$sd" "*__$(obl_safe "$creditor")__*.rec")
     return 0
 }
 
@@ -575,7 +578,7 @@ _obl_ids_matching() {
     [[ -d "$dir" ]] || return 0
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
-        b=$(basename "$p")
+        b=${p##*/}       # not $(basename): a fork per record (your-org/nexus-code#1924)
         printf '%s\n' "${b%.rec}"
     done < <(find "$dir" -maxdepth 1 -type f -name "$glob" 2>/dev/null | sort)
 }
@@ -710,7 +713,7 @@ obl_ids() {
     local p b
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
-        b=$(basename "$p")
+        b=${p##*/}       # not $(basename): a fork per record (your-org/nexus-code#1924)
         printf '%s\n' "${b%.rec}"
     done < <(find "$dir" -maxdepth 1 -type f -name '*.rec' 2>/dev/null | sort)
 }

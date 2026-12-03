@@ -106,6 +106,11 @@ _NEXUS_SERVICE_HEALTH_LOADED=1
 : "${SERVICE_HEALTH_LABSH_EVIDENCE:=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/_labsh_build_evidence.sh}"
 # shellcheck source=../_labsh_build_evidence.sh
 [[ -r "$SERVICE_HEALTH_LABSH_EVIDENCE" ]] && source "$SERVICE_HEALTH_LABSH_EVIDENCE"
+# The detached-cwd predicate (your-org/nexus-code#1904). Absent file = the
+# check is skipped (nexus_cwd_reachable undefined), never a false DOWN.
+: "${SERVICE_HEALTH_CWD_HEAL:=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/_cwd_heal.sh}"
+# shellcheck source=../_cwd_heal.sh
+[[ -r "$SERVICE_HEALTH_CWD_HEAL" ]] && source "$SERVICE_HEALTH_CWD_HEAL"
 
 # ---- config / path resolution -------------------------------------------
 # All overridable so tests can aim the module at a throwaway fixture tree
@@ -449,11 +454,17 @@ _SH_FINDING_BODY=""
 # measured 1.6 s on this host. A check that needs longer than that on a
 # watcher tick reads UNKNOWN, which is the honest answer about it.
 _SH_HEALTH_TIMED_OUT=0
+# HARNESS FAULT (#2037): the harness could not even open its own stderr file
+# (EROFS blip). The check never ran, so the verdict is UNKNOWN, never DOWN:
+# reported through the same UNKNOWN path (`_SH_HEALTH_TIMED_OUT=1`), which
+# starts no grace clock and restarts nothing; this flag only changes the text.
+_SH_HEALTH_HARNESS_FAULT=0
 _SH_HEALTH_BOUND=60
 _sh_service_healthy() {
     local workdir="$1" health="$2"
     _SH_HEALTH_DETAIL=""
     _SH_HEALTH_TIMED_OUT=0
+    _SH_HEALTH_HARNESS_FAULT=0
     _SH_FINDING_KEY=""; _SH_FINDING_BAND=""; _SH_FINDING_BODY=""
     local bound="${MONITOR_SERVICE_HEALTH_CHECK_TIMEOUT_SECONDS:-60}" t0=$SECONDS
     [[ "$bound" =~ ^[1-9][0-9]*$ ]] || bound=60
@@ -495,8 +506,20 @@ _sh_service_healthy() {
     local err rc errf errd="${SERVICE_HEALTH_STATE_DIR:-}"
     [[ -n "$errd" && -d "$errd" && -w "$errd" ]] || errd="${TMPDIR:-/tmp}"
     if errf=$(mktemp "$errd/.health-err.XXXXXX" 2>/dev/null) && [[ -n "$errf" ]]; then
-        ( cd "$workdir" 2>/dev/null && timeout -k 2 "$bound" bash <(printf '%s' "$health") ) 2>"$errf" 1>/dev/null
+        # Open the stderr file BEFORE the check runs: a failed open is the
+        # harness's fault (UNKNOWN, #2037), where a failed redirect on the
+        # subshell below would skip the check and read as rc 1 = DOWN.
+        local _efd="" _eerr=""
+        if ! { exec {_efd}>"$errf"; } 2>/dev/null; then
+            _eerr=$( { : > "$errf"; } 2>&1 ); _eerr="${_eerr##*: }"
+            rm -f "$errf" 2>/dev/null
+            _SH_HEALTH_TIMED_OUT=1; _SH_HEALTH_HARNESS_FAULT=1
+            _SH_HEALTH_DETAIL="harness I/O error: cannot open ${errf} (${_eerr:-unknown error}); the healthcheck did not run — health UNKNOWN, not down (your-org/nexus-code#2037)"
+            return 1
+        fi
+        ( cd "$workdir" 2>/dev/null && timeout -k 2 "$bound" bash <(printf '%s' "$health") ) 2>&"$_efd" 1>/dev/null
         rc=$?
+        { exec {_efd}>&-; } 2>/dev/null
         err=$(cat "$errf" 2>/dev/null)
         rm -f "$errf" 2>/dev/null
     else
@@ -546,10 +569,11 @@ _sh_service_healthy() {
 }
 
 # ---- supervisor record (reuse of _recover_supervisor_state) --------------
-# IDENTICAL semantics to bootstrap-recover.sh's `_recover_supervisor_state`
-# — replicated inline for the same reason `_sh_service_healthy` is: the
+# Same semantics as bootstrap-recover.sh's `_recover_supervisor_state`, except a
+# foreign pid namespace is `foreign:` here (healthy/escalate, #2065) where
+# bootstrap-recover still calls it stale — replicated inline for the same reason `_sh_service_healthy` is: the
 # watcher must not `source` bootstrap-recover.sh. Emits `alive:<pid>`,
-# `stale:<pid>` (record present, process gone/recycled) or `absent`.
+# `stale:<pid>` (record present, process gone/recycled), `foreign:<pid>` (another pid namespace, #2065) or `absent`.
 #
 # The pidfile lives beside the service-health dir, under <state>/services/,
 # derived from SERVICE_HEALTH_STATE_DIR so fixtures relocate both together.
@@ -561,6 +585,22 @@ _sh_pidfile()      { printf '%s/%s.pid' "$(_sh_services_dir)" "$1"; }
 # it stands, a DOWN service is "stopped by request", never an outage: no
 # incident, no grace, no restart, no emit.
 _sh_stop_sentinel() { printf '%s/%s.stop-requested' "$(_sh_services_dir)" "$1"; }
+# Operator HOLD (your-org/nexus-code#1938): written by `svc.sh hold <name>`,
+# removed by `svc.sh release <name>`. IDENTICAL path to bootstrap-recover.sh's
+# `_recover_hold_file`; keep them in step. While it stands the watcher never
+# restarts the service: a DOWN one past grace ESCALATES exactly as an
+# `emit-only` row does (status `emit-only`, which the emit loop already
+# selects on), and its note names the hold. The `policy` field keeps the
+# registry's value: a hold is not a policy, and `ng service-incident` would
+# otherwise tell the reader the row is configured emit-only.
+_sh_hold_file() { printf '%s/%s.hold' "$(_sh_services_dir)" "$1"; }
+_sh_hold_desc() {
+    local f; f=$(_sh_hold_file "$1")
+    [[ -e "$f" ]] || return 1
+    printf 'since %s by %s: %s' "$(_sh_field "$f" iso 2>/dev/null || echo '?')" \
+        "$(_sh_field "$f" by 2>/dev/null || echo '?')" \
+        "$(_sh_field "$f" reason 2>/dev/null || echo 'no reason recorded')"
+}
 # Sidecar so the stop is logged + recorded ONCE per stop, not once per tick.
 # A sidecar, not a `status` value: `status` SELECTS (#1050).
 _sh_stop_noted_file() { printf '%s/%s.stop-noted' "$SERVICE_HEALTH_STATE_DIR" "$1"; }
@@ -597,7 +637,12 @@ _sh_supervisor_state() {
     [[ "$pid" =~ ^[0-9]+$ ]] || { printf 'stale:%s' "${pid:-?}"; return 0; }
     local cur_ns; cur_ns=$(readlink "/proc/$$/ns/pid" 2>/dev/null || true)
     if [[ -n "$rec_ns" && "$rec_ns" != unknown && -n "$cur_ns" && "$rec_ns" != "$cur_ns" ]]; then
-        printf 'stale:%s' "$pid"; return 0
+        # Another pid namespace (e.g. the host): this process cannot see the
+        # supervisor, so it is neither alive nor dead here (#2065). A passing
+        # check beside it is healthy; a failing one is never restarted from
+        # here (the restart would start a second supervisor in the wrong
+        # namespace).
+        printf 'foreign:%s' "$pid"; return 0
     fi
     kill -0 "$pid" 2>/dev/null || { printf 'stale:%s' "$pid"; return 0; }
     if [[ -n "$rec_start" && "$rec_start" != unknown ]]; then
@@ -1122,10 +1167,12 @@ _service_health_check_tick() {
                 > "$unk_file" 2>/dev/null || true
             _sh_log "service '$name' health UNKNOWN this tick ($unk_n consecutive): $_SH_HEALTH_DETAIL; state left as '${prev_status:-none}' (no grace, no restart, no recovery)"
             if (( unk_n >= unknown_ticks )); then
+                local _unk_why="its healthcheck did not finish within ${_SH_HEALTH_BOUND}s on any of them."
+                (( _SH_HEALTH_HARNESS_FAULT )) && _unk_why="the watcher could not run its healthcheck (${_SH_HEALTH_DETAIL})."
                 local unk_key; unk_key="$(_sh_unknown_alert_key "$name")"
                 "$_SERVICE_HEALTH_OPERATOR_ALERT_FN" due "$unk_key" \
                     && "$_SERVICE_HEALTH_OPERATOR_ALERT_FN" raise "$unk_key" warning \
-                        "service '${name}' health has been UNKNOWN for ${unk_n} consecutive watcher ticks (since ${unk_since_iso:-@$unk_since}): its healthcheck did not finish within ${_SH_HEALTH_BOUND}s on any of them. Last recorded status: '${prev_status:-healthy (no incident record)}'. The watcher does NOT restart, recover or open an incident on an unknown verdict, so nothing in-band is acting on this; run the service's healthcheck by hand and look at monitor/svc.sh status."
+                        "service '${name}' health has been UNKNOWN for ${unk_n} consecutive watcher ticks (since ${unk_since_iso:-@$unk_since}): ${_unk_why} Last recorded status: '${prev_status:-healthy (no incident record)}'. The watcher does NOT restart, recover or open an incident on an unknown verdict, so nothing in-band is acting on this; run the service's healthcheck by hand and look at monitor/svc.sh status."
             fi
             continue
         fi
@@ -1137,6 +1184,49 @@ _service_health_check_tick() {
         if "$_SERVICE_HEALTH_OPERATOR_ALERT_FN" standing "$(_sh_unknown_alert_key "$name")"; then
             "$_SERVICE_HEALTH_OPERATOR_ALERT_FN" clear "$(_sh_unknown_alert_key "$name")" \
                 "service '${name}' healthcheck finished again (health is known)"
+        fi
+        # A SUPERVISOR ON A DETACHED CWD IS DOWN, whatever its healthcheck says
+        # (your-org/nexus-code#1904). After a mount-guard repair its cwd sits on
+        # the old, detached mount: getcwd() fails, so git and anything that asks
+        # for its working directory fail inside the service for the rest of its
+        # life, while a healthcheck run in a FRESH cwd passes. Routed through
+        # the ordinary DOWN arm, so grace, cooldown, flap ceiling and the
+        # auto-restart/emit-only policy all apply unchanged; a supervisor that
+        # re-chdirs itself by path clears before grace ends and is never
+        # restarted. rc 2 (cannot tell) changes nothing.
+        #
+        # MONITOR_SERVICE_HEALTH_DETACHED_CWD selects WHICH unreachable cwd is
+        # DOWN (orchestrator decision 2026-10-21: a restart is itself breakage
+        # when repairs come several times an hour, above all mid-gate):
+        #   stale (default)  DOWN only when the cwd is READ-ONLY (every relative
+        #                    write fails) or DELETED. A merely DETACHED cwd
+        #                    (writes work, getcwd fails) is logged once per
+        #                    change and shown DEGRADED by `svc.sh status`; the
+        #                    remedy is a cd-by-path in the service's own loop.
+        #   all              DOWN for any unreachable cwd, detached included.
+        #   off | 0          never DOWN on a cwd (status still shows DEGRADED).
+        # `1`, the pre-release spelling, reads as `stale`; anything else too.
+        local _cwd_why="" _SH_CWD_DETAIL="" _cwd_mode="${MONITOR_SERVICE_HEALTH_DETACHED_CWD:-stale}"
+        case "$_cwd_mode" in all|off) ;; 0) _cwd_mode=off ;; *) _cwd_mode=stale ;; esac
+        if (( hrc == 0 || hrc == SH_RC_FINDING )) && [[ "$sup_state" == alive:* ]] \
+           && [[ "$_cwd_mode" != off ]] \
+           && declare -F nexus_cwd_tree_reachable >/dev/null 2>&1; then
+            local _cwd_rc=0 _cwd_class="" _cwd_sf
+            _cwd_why=$(nexus_cwd_tree_reachable "${sup_state#alive:}") || _cwd_rc=$?
+            _cwd_sf="$SERVICE_HEALTH_STATE_DIR/${name}.cwd"
+            if (( _cwd_rc == 1 )); then
+                _cwd_class=${_cwd_why%%:*}
+                if [[ "$_cwd_mode" == all || "$_cwd_class" != 'cwd detached' ]]; then
+                    hrc=1
+                    _SH_CWD_DETAIL="supervisor pid ${sup_state#alive:}: ${_cwd_why} (your-org/nexus-code#1904)"
+                    _SH_HEALTH_DETAIL="$_SH_CWD_DETAIL"
+                elif [[ "$(cat "$_cwd_sf" 2>/dev/null)" != "$_cwd_class" ]]; then
+                    _sh_log "service '$name' DEGRADED, not restarted: supervisor pid ${sup_state#alive:}: ${_cwd_why} (MONITOR_SERVICE_HEALTH_DETACHED_CWD=stale; your-org/nexus-code#1904)"
+                fi
+                printf '%s\n' "$_cwd_class" > "$_cwd_sf" 2>/dev/null || true
+            elif (( _cwd_rc == 0 )); then
+                rm -f "$_cwd_sf" 2>/dev/null || true
+            fi
         fi
         if (( hrc == SH_RC_FINDING )); then
             is_finding=1
@@ -1508,7 +1598,7 @@ _service_health_check_tick() {
             last_restart=0
             build_kills=0
             _sh_record_event "$name" detected-unhealthy "healthcheck failed: ${health} (policy ${policy})"
-            _sh_log "service '$name' UNHEALTHY (healthcheck: ${health}; policy ${policy})"
+            _sh_log "service '$name' UNHEALTHY (healthcheck: ${health}; policy ${policy})${_SH_CWD_DETAIL:+ — ${_SH_CWD_DETAIL}}"
         fi
 
         # Wall-clock since first detection — the grace gate. Robust to the
@@ -1549,7 +1639,7 @@ _service_health_check_tick() {
         # Reaching the act branch below with a live build implies the verdict
         # RELEASED it — so we pass SVC_FORCE=1 and svc.sh does not re-derive
         # it (it would reach the same verdict from the same shared sample).
-        local cb_build=0 cb_protect=0 cb_pid="" cb_age="" cb_verdict="" cb_ev=""
+        local hold_desc="" cb_build=0 cb_protect=0 cb_pid="" cb_age="" cb_verdict="" cb_ev=""
         if (( cbceiling > 0 )) && _sh_is_labsh_service "$launch" "$health" \
                && _sh_labsh_build_in_progress "$workdir"; then
             cb_build=1
@@ -1594,6 +1684,26 @@ _service_health_check_tick() {
             note="unhealthy ${elapsed}s; deferring to supervisor self-heal for grace ${grace}s before acting (policy ${policy})"
             [[ "$fresh" == 1 ]] && _sh_record_event "$name" grace-started \
                 "deferring ${grace}s to supervisor self-heal before acting (policy ${policy})"
+        elif hold_desc=$(_sh_hold_desc "$name"); then
+            # --- an operator HOLD (#1938): escalate, never restart. Same
+            #     status as emit-only, so the emit loop surfaces it.
+            status="emit-only"
+            if [[ "$prev_status" != "emit-only" ]]; then
+                _sh_record_event "$name" escalate-held \
+                    "grace elapsed, still unhealthy; HELD ${hold_desc} — no auto-restart, orchestrator decides"
+                _sh_log "service '$name' DOWN past grace; HELD (${hold_desc}) — escalating to orchestrator (no auto-restart)"
+            fi
+            note="HELD by operator (${hold_desc}) — watcher will NOT restart it; 'svc.sh release ${name}' ends the hold; orchestrator decides"
+        elif [[ "$sup_state" == foreign:* ]]; then
+            # --- supervisor in another pid namespace (#2065): escalate, never
+            #     restart from here.
+            status="emit-only"
+            if [[ "$prev_status" != "emit-only" ]]; then
+                _sh_record_event "$name" escalate-foreign-namespace \
+                    "grace elapsed, still unhealthy; supervisor ${sup_state#foreign:} runs in another pid namespace — no auto-restart from here, orchestrator decides"
+                _sh_log "service '$name' DOWN past grace; supervisor in another pid namespace (${sup_state}) — escalating (no auto-restart from this namespace)"
+            fi
+            note="supervisor pid ${sup_state#foreign:} runs in another pid namespace — the watcher will NOT restart it from here (a restart would start a second supervisor in the wrong namespace); restart it from its own namespace"
         elif [[ "$policy" == "emit-only" ]]; then
             # --- policy forbids auto-restart: escalate, never restart.
             status="emit-only"
@@ -1635,7 +1745,15 @@ _service_health_check_tick() {
                 _sh_log "service '$name' labsh build pid ${cb_pid:-?} RELEASED: ${cb_verdict#* } — forcing the restart through svc.sh's cold-build guard"
             fi
             _sh_restart_service "$name" "$cb_build" || rc=$?
-            if (( rc == 76 )); then
+            if (( rc == 77 )); then
+                # svc.sh REFUSED: a hold landed between this tick's check and
+                # the call (#1938). Nothing restarted, nothing counted; the
+                # next tick's held arm escalates.
+                _sh_record_event "$name" restart-refused "svc.sh refused (rc=77: HELD by operator); not counted as an attempt"
+                _sh_log "service '$name' restart REFUSED by svc.sh: HELD by operator — not restarting"
+                status="emit-only"
+                note="HELD by operator — svc.sh refused the restart (rc=77); not counted toward the ${ceiling}-attempt ceiling"
+            elif (( rc == 76 )); then
                 # svc.sh REFUSED: a stop request landed between this tick's
                 # sentinel check and the call (#1827). Nothing was restarted
                 # and nothing is counted; the next tick's stopped-by-request
@@ -1899,15 +2017,34 @@ _service_health_emit_section() {
                 # orchestrator's call. Surfaced once per incident.
                 last=$(cat "$surfaced_file" 2>/dev/null || true)
                 [[ "$last" == "$key" ]] && continue
-                printf 'service %s DOWN since %s — policy emit-only: the watcher will NOT auto-restart; this needs your judgment.\n' \
-                    "'$name'" "$first_iso"
+                # The same escalation status serves an operator HOLD (#1938);
+                # keyed on the hold FILE (the state now), so the text never
+                # claims an emit-only policy the registry does not have, nor
+                # offers a restart that svc.sh will refuse (rc 77).
+                local _eh=''
+                if _eh=$(_sh_hold_desc "$name"); then
+                    printf 'service %s DOWN since %s — HELD by operator (%s): the watcher will NOT restart it; this needs your judgment.\n' \
+                        "'$name'" "$first_iso" "$_eh"
+                else
+                    printf 'service %s DOWN since %s — policy emit-only: the watcher will NOT auto-restart; this needs your judgment.\n' \
+                        "'$name'" "$first_iso"
+                fi
                 printf '  failing healthcheck: %s\n' "$health"
                 [[ -n "$health_detail" ]] && printf '  diagnostic: %s\n' "$health_detail"
-                printf '  policy: emit-only\n'
+                if [[ -n "$_eh" ]]; then
+                    printf '  policy: %s (no restart while held)\n' "$policy"
+                else
+                    printf '  policy: emit-only\n'
+                fi
                 [[ -n "$logfile" ]] && printf '  logfile: %s\n' "$logfile"
                 printf '  incident state: %s   (history: %s)\n' "$sf" "$state_dir/$name.events"
                 printf '  ACTION (skills/nexus.service-recovery): decide, then if a restart is safe restore first + dispatch a root-cause worker + open an incident issue.\n'
-                printf '    restart now:    %smonitor/svc.sh restart %s\n' "${nexus_root:+$nexus_root/}" "$name"
+                if [[ -n "$_eh" ]]; then
+                    printf '    end the hold:   %smonitor/svc.sh release %s   (then recovery/the watcher may start it)\n' "${nexus_root:+$nexus_root/}" "$name"
+                    printf '    start anyway:   %smonitor/svc.sh --force restart %s   (keeps the hold)\n' "${nexus_root:+$nexus_root/}" "$name"
+                else
+                    printf '    restart now:    %smonitor/svc.sh restart %s\n' "${nexus_root:+$nexus_root/}" "$name"
+                fi
                 printf '    incident issue: %smonitor/ng service-incident %s\n' "${nexus_root:+$nexus_root/}" "$name"
                 printf '\n'
                 printf '%s\n' "$key" > "$surfaced_file" 2>/dev/null || true

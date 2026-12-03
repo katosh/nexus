@@ -1,0 +1,301 @@
+#!/bin/bash
+# ABSOLUTE INTERPRETER: same reason and hand-over as monitor/pipwrap/pip
+# (your-org/nexus-code#1953 item 1b).
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [ -z "${NEXUS_SHIM_BASH_REEXEC:-}" ]; then
+    NEXUS_SHIM_BASH_REEXEC=1 exec /usr/bin/env bash "$0" "$@"
+fi
+unset NEXUS_SHIM_BASH_REEXEC
+# monitor/uvwrap/uv — PATH-FRONT guard: never a COPY into a venv that holds
+# HARD-LINKED files (your-org/your-nexus#541).
+#
+# The workspace builds venvs with UV_LINK_MODE=hardlink (monitor/locals-env.sh),
+# so a venv's files ARE the shared uv cache's inodes. At 13:12 on 2026-11-12 a
+# `UV_LINK_MODE=copy uv sync` into a half-built hardlink venv wrote through
+# those paths and truncated the shared inodes: 702+ files zeroed in every
+# hard-linked venv (uv-repair census1, job 1000112). Operator ruling on
+# your-org/nexus-code#2041 (c6841077267): "We should keep it at hardlink and
+# avoid ever running copy after hardlink."
+#
+# WHAT IS REFUSED: an installing command (`sync`, `add`, `remove`, `run`,
+# `pip install`, `pip sync`) whose link mode copies bytes — `copy`, `clone`
+# (reflink is unsupported on this NFS, so uv falls back to copy), or
+# `hardlink` across filesystems (uv falls back to copy) — into a target that
+# holds at least one regular file with link count > 1. A scan that fails (an
+# unreadable entry, a symlink loop) or a target that cannot be resolved is a
+# refusal too (fail closed).
+#
+# HOW THE MODE AND TARGET ARE READ (fail-opens measured by dep-manager's skeptic on
+# the analogous dep-manager guard, reports/example-skeptic_2026-01-03_000000_*):
+#   * the mode is decided here (--link-mode, else UV_LINK_MODE, else the
+#     workspace default hardlink) and PASSED ON uv's CLI as --link-mode, which
+#     beats [tool.uv] / uv.toml / user-config link-mode: the mode checked is
+#     the mode that runs;
+#   * the target is resolved as uv resolves it: --project, --python, --target
+#     and the project search against --directory; a relative
+#     UV_PROJECT_ENVIRONMENT against the project (and the workspace root);
+#     physical paths throughout;
+#   * the scan is ONE `find -L` walk, so a symlinked venv root, inner dir or
+#     file is followed; the venv's own bin/python* links are pruned.
+#
+# WHAT PASSES (exec, argv unchanged except the added --link-mode): every other
+# command; hardlink and symlink mode on one filesystem; copy into a missing or
+# EMPTY directory, or into a venv with no hard-linked files; a target this
+# shim cannot resolve (e.g. `--python 3.12`, `--system`). Not covered:
+# `uv tool install/upgrade` and `uvx` (tool name parsing), and `uv venv --seed`.
+#
+# Escape hatch: UV_UNWRAPPED=1 (loud), mirroring pipwrap's PIP_UNWRAPPED. The
+# real uv by absolute path is not intercepted; this is a seatbelt, not a lock.
+
+set -u
+
+# --- RE-ENTRY BOUND (pipwrap's your-org/nexus-code#1033 backstop) ----------
+_uw_depth="${NEXUS_UVWRAP_DEPTH:-0}"
+case "$_uw_depth" in ''|*[!0-9]*) _uw_depth=0 ;; esac
+if [ "$_uw_depth" -ge "${NEXUS_UVWRAP_DEPTH_MAX:-4}" ]; then
+    printf 'uv shim: REFUSING — re-entered %s times without reaching a real binary; that is a resolution CYCLE (your-org/nexus-code#1033), not a slow call.\n' \
+        "$_uw_depth" >&2
+    exit 127
+fi
+export NEXUS_UVWRAP_DEPTH=$((_uw_depth + 1))
+
+# --- resolve the real uv: pipwrap/pip's three gates, verbatim in shape -----
+_uw_name=$(basename "$0")
+case "$0" in
+    */*) _uw_dir=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd || true) ;;
+    *)   _uw_cv=$(command -v "$0" 2>/dev/null || true)
+         case "$_uw_cv" in
+             */*) _uw_dir=$(CDPATH= cd "$(dirname "$_uw_cv")" 2>/dev/null && pwd || true) ;;
+             *)   _uw_dir="" ;;
+         esac ;;
+esac
+_uw_rp() {
+    if readlink -f / >/dev/null 2>&1; then
+        readlink -f "$1" 2>/dev/null && return 0
+    fi
+    _uw_rp_d=$(CDPATH= cd "$(dirname "$1")" 2>/dev/null && pwd) || return 1
+    printf '%s/%s\n' "$_uw_rp_d" "$(basename "$1")"
+}
+# CONTENT discriminator (#1033): a second COPY of this shim is never the real uv.
+_uw_is_nexus_wrapper() {
+    IFS= read -r -N 2 _uw_magic < "$1" 2>/dev/null || return 1
+    [ "$_uw_magic" = '#!' ] || return 1
+    _uw_scan=0
+    while [ "$_uw_scan" -lt 40 ] && IFS= read -r _uw_line; do
+        case "$_uw_line" in *monitor/uvwrap/uv*) return 0 ;; esac
+        _uw_scan=$((_uw_scan + 1))
+    done < "$1"
+    return 1
+}
+_uw_self_rp=""
+[ -n "$_uw_dir" ] && _uw_self_rp=$(_uw_rp "$_uw_dir/$_uw_name" 2>/dev/null || true)
+_uw_real=""
+_uw_ifs="$IFS"; IFS=:
+for _uw_d in ${PATH:-}; do
+    [ -n "$_uw_d" ] || continue
+    [ "$_uw_d" = "$_uw_dir" ] && continue
+    [ -x "$_uw_d/$_uw_name" ] && [ ! -d "$_uw_d/$_uw_name" ] || continue
+    if [ -n "$_uw_self_rp" ]; then
+        _uw_cand_rp=$(_uw_rp "$_uw_d/$_uw_name" 2>/dev/null || true)
+        [ "$_uw_cand_rp" = "$_uw_self_rp" ] && continue
+    fi
+    _uw_is_nexus_wrapper "$_uw_d/$_uw_name" && continue
+    _uw_real="$_uw_d/$_uw_name"
+    break
+done
+IFS="$_uw_ifs"
+if [ -z "$_uw_real" ]; then
+    echo "uv shim: no real '$_uw_name' found on PATH behind monitor/uvwrap." >&2
+    exit 127
+fi
+# NEXUS_UVWRAP_DEPTH stays exported, as in pipwrap: unsetting it here would let
+# two wrapper copies that slip past the gates exec each other forever.
+
+if [ "${UV_UNWRAPPED:-}" = "1" ]; then
+    echo "uv shim: UV_UNWRAPPED=1 — running $_uw_real with no link-mode guard (your-org/your-nexus#541)" >&2
+    exec "$_uw_real" "$@"
+fi
+
+# --- parse just enough of argv ----------------------------------------------
+# Options that take a SEPARATE value, so the value is never mistaken for the
+# subcommand. Unknown options are assumed flag-only.
+_uw_mode="" _uw_py="" _uw_dirarg="" _uw_proj="" _uw_tgt="" _uw_system=0 _uw_nosync=0
+_uw_pos=() _uw_posi=()
+_uw_next="" _uw_i=0
+for _uw_a in "$@"; do
+    _uw_i=$((_uw_i + 1))
+    if [ -n "$_uw_next" ]; then
+        case "$_uw_next" in
+            mode) _uw_mode="$_uw_a" ;;  py) _uw_py="$_uw_a" ;;
+            dir)  _uw_dirarg="$_uw_a" ;; proj) _uw_proj="$_uw_a" ;;
+            tgt)  _uw_tgt="$_uw_a" ;;   skip) : ;;
+        esac
+        _uw_next=""; continue
+    fi
+    case "$_uw_a" in
+        --) break ;;
+        --link-mode=*)  _uw_mode="${_uw_a#*=}" ;;
+        --link-mode)    _uw_next=mode ;;
+        --python=*)     _uw_py="${_uw_a#*=}" ;;
+        --python|-p)    _uw_next=py ;;
+        -p?*)           _uw_py="${_uw_a#-p}" ;;
+        --directory=*)  _uw_dirarg="${_uw_a#*=}" ;;
+        --directory)    _uw_next=dir ;;
+        --project=*)    _uw_proj="${_uw_a#*=}" ;;
+        --project)      _uw_next=proj ;;
+        --target=*|--prefix=*) _uw_tgt="${_uw_a#*=}" ;;
+        --target|--prefix)     _uw_next=tgt ;;
+        --system)       _uw_system=1 ;;
+        --no-sync)      _uw_nosync=1 ;;
+        --cache-dir|--config-file|--color|--python-preference|--allow-insecure-host|\
+        --index|--index-url|--extra-index-url|--default-index|-i|-f|--find-links|\
+        --package|--extra|--group|--only-group|--no-group|-r|--requirements|\
+        -c|--constraint|--constraints|--overrides|--with|--with-requirements|\
+        --with-editable|--env-file|--exclude-newer|--resolution|--prerelease|\
+        --index-strategy|--keyring-provider|--refresh-package|--reinstall-package|\
+        --upgrade-package|-P|--no-binary-package|--no-build-package|\
+        --only-binary|--no-binary|--config-setting|-C|--python-platform|\
+        --python-version|-o|--output-file|--script|-w|--optional|--dev-group|\
+        --branch|--tag|--rev|--marker|-m|--bounds|--build-constraints|-b)
+                        _uw_next=skip ;;
+        -*)             : ;;
+        *)              _uw_pos+=("$_uw_a"); _uw_posi+=("$_uw_i") ;;
+    esac
+done
+_uw_cmd="${_uw_pos[0]:-}" _uw_sub="${_uw_pos[1]:-}"
+case "$_uw_cmd" in
+    sync|add|remove) _uw_kind=project; _uw_at="${_uw_posi[0]}" ;;
+    run)  [ "$_uw_nosync" = 1 ] && exec "$_uw_real" "$@"; _uw_kind=project; _uw_at="${_uw_posi[0]}" ;;
+    pip)  case "$_uw_sub" in install|sync) _uw_kind=pip; _uw_at="${_uw_posi[1]}" ;; *) exec "$_uw_real" "$@" ;; esac ;;
+    *)    exec "$_uw_real" "$@" ;;
+esac
+
+# --- decide the link mode, and make it the one uv uses ------------------------
+# uv also reads link-mode from [tool.uv] in pyproject.toml, uv.toml and the
+# user config, so "UV_LINK_MODE unset" does NOT mean hardlink (measured by
+# dep-manager's skeptic: unset env + `link-mode = "copy"` in pyproject truncated
+# 8/8 cache files). The shim therefore passes its decided mode on uv's CLI,
+# which beats env and config: the mode checked below IS the mode that runs.
+_uw_cli_mode=0; [ -n "$_uw_mode" ] && _uw_cli_mode=1
+_uw_mode="${_uw_mode:-${UV_LINK_MODE:-hardlink}}"     # the workspace default
+case "$_uw_mode" in
+    copy|clone|hardlink|symlink) : ;;
+    *) exec "$_uw_real" "$@" ;;                       # unknown: let uv reject it
+esac
+_uw_argv=("$@")
+if [ "$_uw_cli_mode" = 0 ]; then
+    _uw_argv=("${@:1:$_uw_at}" --link-mode "$_uw_mode" "${@:$((_uw_at + 1))}")
+fi
+[ "$_uw_mode" = symlink ] && exec "$_uw_real" "${_uw_argv[@]}"
+
+# --- resolve every candidate target the way uv does ---------------------------
+# Relative paths: --directory is taken against the caller's cwd, and uv then
+# runs from there, so --project, --python, --target and the project search all
+# resolve against THAT directory (not the shim's $PWD). Physical paths
+# throughout (`cd -P`, `readlink -f`): a symlinked venv root is the venv it
+# points to.
+_uw_cwd=$(pwd -P)
+if [ -n "$_uw_dirarg" ]; then
+    _uw_cwd=$(CDPATH= cd -P "$_uw_cwd" 2>/dev/null && CDPATH= cd -P "$_uw_dirarg" 2>/dev/null && pwd -P) \
+        || exec "$_uw_real" "${_uw_argv[@]}"           # uv will report the bad dir
+fi
+_uw_abs() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$_uw_cwd" "$1" ;; esac; }
+_uw_up() {   # _uw_up <start> <test> <name>: nearest ancestor holding <name>
+    local d; d=$(CDPATH= cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    while :; do
+        [ "$2" "$d/$3" ] && { printf '%s' "$d"; return 0; }
+        [ "$d" = / ] && return 1
+        d=$(dirname "$d")
+    done
+}
+_uw_cands=()
+if [ "$_uw_kind" = pip ]; then
+    [ "$_uw_system" = 1 ] && exec "$_uw_real" "${_uw_argv[@]}"
+    if [ -n "$_uw_tgt" ]; then
+        _uw_cands+=("$(_uw_abs "$_uw_tgt")")
+    elif [ -n "$_uw_py" ]; then
+        _uw_pya=$(_uw_abs "$_uw_py")
+        if [ -d "$_uw_pya" ]; then _uw_cands+=("$_uw_pya")
+        else
+            case "$_uw_py" in
+                */*) _uw_v=$(dirname "$(dirname "$_uw_pya")")
+                     [ -f "$_uw_v/pyvenv.cfg" ] && _uw_cands+=("$_uw_v") ;;
+            esac
+        fi
+    elif [ -n "${VIRTUAL_ENV:-}" ]; then
+        _uw_cands+=("$(_uw_abs "$VIRTUAL_ENV")")
+    else
+        _uw_r=$(_uw_up "$_uw_cwd" -e .venv) && _uw_cands+=("$_uw_r/.venv")
+    fi
+else
+    _uw_base="$_uw_cwd"; [ -n "$_uw_proj" ] && _uw_base=$(_uw_abs "$_uw_proj")
+    _uw_root=$(_uw_up "$_uw_base" -f pyproject.toml) || exec "$_uw_real" "${_uw_argv[@]}"
+    # The workspace root, if any: the nearest ancestor whose pyproject declares
+    # [tool.uv.workspace]. Membership is not parsed: BOTH roots are candidates,
+    # so a misjudged workspace can only add a refusal, never hide one.
+    _uw_ws="$_uw_root" _uw_w="$_uw_root"
+    while [ "$_uw_w" != / ]; do
+        if [ -f "$_uw_w/pyproject.toml" ] && grep -q '^[[:space:]]*\[tool\.uv\.workspace\]' "$_uw_w/pyproject.toml" 2>/dev/null; then
+            _uw_ws="$_uw_w"; break
+        fi
+        _uw_w=$(dirname "$_uw_w")
+    done
+    for _uw_r in "$_uw_root" "$_uw_ws"; do
+        if [ -n "${UV_PROJECT_ENVIRONMENT:-}" ]; then
+            case "$UV_PROJECT_ENVIRONMENT" in
+                /*) _uw_cands+=("$UV_PROJECT_ENVIRONMENT") ;;
+                *)  _uw_cands+=("$_uw_r/$UV_PROJECT_ENVIRONMENT") ;;
+            esac
+        else
+            _uw_cands+=("$_uw_r/.venv")
+        fi
+    done
+fi
+
+# --- check each candidate: one find -L walk, one rc ---------------------------
+# find -L follows symlinked roots, dirs and files (a copy opens O_TRUNC through
+# a symlink as well); a loop or any unreadable entry is a non-zero rc, read as
+# "cannot tell" and refused. The venv's own bin/python* interpreter links are
+# pruned: uv does not write through them, and a base interpreter may be
+# hard-linked by the distribution (/usr/bin/python3.6 has nlink 2 here).
+_uw_refuse="" _uw_target="" _uw_how="$_uw_mode"
+for _uw_t in "${_uw_cands[@]}"; do
+    [ -e "$_uw_t" ] || continue                       # missing: a fresh build
+    _uw_tp=$(readlink -f "$_uw_t" 2>/dev/null) || { _uw_refuse="unresolvable"; _uw_target="$_uw_t"; break; }
+    [ -d "$_uw_tp" ] || continue
+    [ -n "$(ls -A "$_uw_tp" 2>/dev/null)" ] || continue   # EMPTY: nothing to write through
+    if [ "$_uw_mode" = hardlink ]; then
+        # hardlink copies only across filesystems (uv's fallback).
+        _uw_cache="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
+        _uw_dc=$(stat -L -c %d "$_uw_cache" 2>/dev/null) || continue
+        _uw_dt=$(stat -L -c %d "$_uw_tp" 2>/dev/null) || continue
+        [ "$_uw_dc" = "$_uw_dt" ] && continue
+        _uw_how="hardlink, which falls back to COPY here (cache $_uw_cache and target are on different filesystems)"
+    fi
+    _uw_hit=$(find -L "$_uw_tp" -path "$_uw_tp/bin/python*" -prune -o -type f -links +1 -print -quit 2>/dev/null)
+    _uw_frc=$?
+    if [ -n "$_uw_hit" ]; then _uw_refuse="linked"; _uw_target="$_uw_t"; break; fi
+    if [ "$_uw_frc" -ne 0 ]; then _uw_refuse="scan"; _uw_target="$_uw_t"; break; fi
+done
+[ -z "$_uw_refuse" ] && exec "$_uw_real" "${_uw_argv[@]}"
+
+case "$_uw_refuse" in
+    linked) _uw_why="it holds hard-linked files (e.g. $_uw_hit, link count $(stat -L -c %h "$_uw_hit" 2>/dev/null || echo '>1'))" ;;
+    scan)   _uw_why="its files could not be scanned for hard links (find -L rc $_uw_frc: unreadable entry or symlink loop), so this fails closed" ;;
+    *)      _uw_why="its path could not be resolved, so this fails closed" ;;
+esac
+[ "$_uw_target" != "${_uw_tp:-}" ] && [ -n "${_uw_tp:-}" ] && _uw_target="$_uw_target (-> $_uw_tp)"
+cat >&2 <<MSG
+uv shim: REFUSING \`uv $*\`
+  link mode: $_uw_how
+  target:    $_uw_target
+  because    $_uw_why.
+A copy written through a hard link truncates the shared uv-cache inode, and
+with it every venv linked to that file: 702+ files zeroed on 2026-11-12
+(your-org/your-nexus#541; operator ruling: "avoid ever running copy after
+hardlink"). Safe recoveries:
+  1. retry in hardlink mode:  UV_LINK_MODE=hardlink uv $*
+     (and drop any --link-mode copy/clone from the command);
+  2. or rebuild into an EMPTY directory (a new venv path), verify it, then
+     switch to it by \`mv\`. Never copy into this one.
+MSG
+exit 3

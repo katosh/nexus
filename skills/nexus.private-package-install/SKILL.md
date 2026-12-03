@@ -1,5 +1,5 @@
 ---
-description: "Installing private GitHub packages (R remotes::install_github, uv/pip git+, …) inside nexus workers: use the user's `gh auth token` via GITHUB_PAT / GITHUB_TOKEN, not the bot's installation token (which 404s silently). Fail loudly when the PAT is unset."
+description: "Installing private GitHub packages (R remotes::install_github, uv git+) in a worker: the user's `gh auth token` via GITHUB_PAT / GITHUB_TOKEN, never the bot token (404s silently); fail loudly when unset."
 ---
 
 # nexus.private-package-install — PAT-driven private installs
@@ -76,16 +76,9 @@ rm -f "$ap"
 
 **Never embed the token in the URL** (`https://x-access-token:$(gh auth token)@…`). That URL sits in the argv of `uv`, `git` and every `git-remote-https` it spawns, and argv is readable in `/proc` by every same-uid agent for the whole install (<your-org>/nexus-code#1840); a PAT outlives any session. The askpass form puts only the username in the URL; git asks the script for the password over a pipe.
 
-## Python — plain `pip install git+...` (fallback only)
+## Python — never plain `pip`
 
-Reach for plain `pip` only when `uv` is unavailable (e.g. an upstream container whose entrypoint hard-codes `pip`). Expect multi-minute hangs inside the agent-sandbox:
-
-```bash
-GITHUB_TOKEN="$(gh auth token)" pip install \
-  "git+https://github.com/<your-org>/<repo>@<sha>"
-```
-
-If a third-party `Makefile` or CI script you don't control hard-codes `pip`, alias it for the session: `alias pip='uv pip'`.
+The worker floor forbids `pip` in any form inside the agent-sandbox (it fork-storms). Use the `uv pip` form above. If a third-party `Makefile` or CI script you don't control hard-codes `pip`, alias it for the session: `alias pip='uv pip'`.
 
 ## The fail-loud rule
 

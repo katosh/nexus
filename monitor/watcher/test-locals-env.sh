@@ -271,6 +271,58 @@ else
     bad "PATH preservation" "existing PATH entry was lost"
 fi
 
+echo "=== #1925: a caller's stub dir can win over locals/bin (NEXUS_PATH_FRONT_OFF=locals) ==="
+# A fake locals tree and a stub dir that both provide `nxfoo1925`. The child is
+# a NEW bash with BASH_ENV set, exactly the shape that defeated PATH stubs.
+W1925=$(mktemp -d); mkdir -p "$W1925/locals/bin" "$W1925/stub"
+printf '#!/bin/sh\necho REAL\n' > "$W1925/locals/bin/nxfoo1925"
+printf '#!/bin/sh\necho STUB\n' > "$W1925/stub/nxfoo1925"
+chmod +x "$W1925/locals/bin/nxfoo1925" "$W1925/stub/nxfoo1925"
+_c1925() {   # <front-off value> <how: bashenv|source> -> what the child resolved
+    ( isolate_ambient_env
+      export NEXUS_ROOT="$_repo_root" NEXUS_LOCALS="$W1925/locals"
+      if [[ -n "$1" ]]; then export NEXUS_PATH_FRONT_OFF="$1"; else unset NEXUS_PATH_FRONT_OFF; fi
+      export PATH="$W1925/stub:$W1925/locals/bin:/usr/bin:/bin"
+      if [[ "$2" == bashenv ]]; then
+          BASH_ENV="$_repo_root/monitor/shellenv/bash_env.sh" bash -c 'nxfoo1925' 2>/dev/null
+      else
+          BASH_ENV= bash -c '. "$1"; nxfoo1925' _ "$ENVSH" 2>/dev/null
+      fi )
+}
+r=$(_c1925 "" bashenv)
+[[ "$r" == REAL ]] && ok "#1925 POTENCY without the opt-out the BASH_ENV prelude re-fronts locals/bin over the stub" \
+    || bad "#1925 potency (bash_env)" "got [$r], want REAL — the defect this case guards was not reproduced"
+r=$(_c1925 "locals" bashenv)
+[[ "$r" == STUB ]] && ok "#1925 NEXUS_PATH_FRONT_OFF=locals: the stub wins in a child bash under BASH_ENV" \
+    || bad "#1925 opt-out (bash_env)" "got [$r], want STUB"
+r=$(_c1925 "" source)
+[[ "$r" == REAL ]] && ok "#1925 POTENCY sourcing locals-env.sh re-fronts locals/bin over the stub" \
+    || bad "#1925 potency (locals-env)" "got [$r], want REAL"
+r=$(_c1925 "locals" source)
+[[ "$r" == STUB ]] && ok "#1925 NEXUS_PATH_FRONT_OFF=locals: the stub wins when locals-env.sh is sourced" \
+    || bad "#1925 opt-out (locals-env)" "got [$r], want STUB"
+r=$( ( isolate_ambient_env; export NEXUS_LOCALS="$W1925/locals" NEXUS_PATH_FRONT_OFF=locals PATH="/usr/bin:/bin"
+       . "$ENVSH"; printf '%s' "$PATH" ) )
+# (the safety wrappers still front: the opt-out names locals only)
+[[ "$r" == *":/usr/bin:/bin:$W1925/locals/bin" ]] && ok "#1925 …and an ABSENT locals/bin is appended after the caller's entries, not prepended" \
+    || bad "#1925 append when absent" "PATH=[$r]"
+# zsh, through the same vocabulary (front-path.zsh, skeptic F3).
+if command -v zsh >/dev/null 2>&1; then
+    _z1925() { ( isolate_ambient_env
+        export NEXUS_ROOT="$_repo_root" NEXUS_LOCALS="$W1925/locals"
+        if [[ -n "$1" ]]; then export NEXUS_PATH_FRONT_OFF="$1"; else unset NEXUS_PATH_FRONT_OFF; fi
+        PATH="$W1925/stub:$W1925/locals/bin:/usr/bin:/bin" zsh -f -c '. "$1"; nxfoo1925' _ "$_repo_root/monitor/shellenv/front-path.zsh" 2>/dev/null ) }
+    r=$(_z1925 "")
+    [[ "$r" == REAL ]] && ok "#1925 POTENCY zsh front-path.zsh re-fronts locals/bin over the stub" \
+        || bad "#1925 potency (zsh)" "got [$r], want REAL"
+    r=$(_z1925 locals)
+    [[ "$r" == STUB ]] && ok "#1925 NEXUS_PATH_FRONT_OFF=locals: the stub wins under zsh front-path.zsh" \
+        || bad "#1925 opt-out (zsh)" "got [$r], want STUB"
+else
+    printf '  SKIP: #1925 zsh cases — no zsh on PATH, so front-path.zsh is UNMEASURED here (not counted as a pass)\n' 
+fi
+rm -rf "$W1925"
+
 echo
 if [[ $FAIL -eq 0 ]]; then
     printf 'ALL TESTS PASSED (%d)\n' "$PASS"

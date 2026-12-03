@@ -1290,7 +1290,166 @@ if [[ "$discovered" == "$recorded" ]]; then
     # added, ZERO removed. Selection rate over the last 120 first-parent commits
     # of 2a5c2146 (0 empty), with the bundle-1015b method: 98/120 base, 98/120
     # head.
-    _TGFD_POP_EXPECTED=330
+    # +2 for bundle-1017f (your-org/nexus-code#1885 item 10): the new
+    # test-recover-service-tz-env.sh declares, and it names
+    # monitor/shellenv/tmpdir.sh, which no other row named; its other declared
+    # files were already in. MEASURED as a SET DIFFERENCE (`comm -3` of the
+    # sorted `--population` emits): a clean clone at origin/dev 4af32012 gives
+    # 330, equal to the pin committed there; the bundle-1017f head gives 332.
+    # TWO added, ZERO removed. Selection rate over the last 120 first-parent
+    # commits of 4af32012 (0 empty), with the bundle-1015b method: 98/120 base,
+    # 98/120 head.
+    # +6 for bundle 41 (your-org/nexus-code#1904, #1905): test-cwd-heal.sh and
+    # test-ro-retry.sh declare, bringing their own suite paths and four files
+    # no other row named (monitor/_cwd_heal.sh, monitor/_ro_retry.sh,
+    # monitor/watcher/_service_health.sh, monitor/hooks/decision-emit.sh).
+    # MEASURED as a SET DIFFERENCE (`comm -3` of the sorted `--population`
+    # emits): the clean base worktree at origin/dev 4a84e39c gives 332, equal to
+    # the pin committed there; the bundle-41 head gives 338. SIX added, ZERO
+    # removed. Selection rate over the last 120 first-parent commits of
+    # 4a84e39c (0 empty), with the bundle-1015b method: 97/120 base, 97/120 head.
+    # +1 for bundle 41 part 2 (your-org/nexus-code#1905, #1906, #1907):
+    # test-fs-blip.sh declares; its declared files were already named, so only
+    # the suite path is new. MEASURED as a SET DIFFERENCE (`comm -3` of the
+    # sorted `--population` emits): the part-1 head fe59bcee gives 338, equal to
+    # the pin committed there; the part-2 head gives 339. ONE added, ZERO
+    # removed. Selection rate over the last 120 first-parent commits of
+    # fe59bcee (0 empty), with the bundle-1015b method: 98/120 base, 98/120 head.
+    # +2 for ncperf (your-org/nexus-code#1924): test-longjob-cfg-batch.sh
+    # declares, bringing its own suite path and monitor/longjob-watch.sh, which
+    # no other row named (config/load.sh already was). MEASURED as a SET
+    # DIFFERENCE (`comm -3` of the sorted `--population` emits): a clean
+    # worktree at origin/dev 0ef9b7af gives 339, equal to the pin committed
+    # there; the ncperf head gives 341. TWO added, ZERO removed. Selection
+    # rate NOT re-measured for this change.
+    # +1 for skeptic F2 on #1948: test-perf-fastpaths.sh declares; its three
+    # declared files were already named, so only the suite path is new.
+    # MEASURED as a SET DIFFERENCE (`comm -3` of the sorted `--population`
+    # emits) in one worktree at c88396a0: 341 before the suite was tracked,
+    # 342 after. ONE added, ZERO removed. Selection rate NOT re-measured.
+    # +1 for #1949: docs/reference/agent-traps.md now holds the pinned blocks
+    # and is declared by the suites that execute them; CLAUDE.md stays named.
+    # MEASURED as a SET DIFFERENCE (`comm -3` of the sorted `--population`
+    # emits): a clean worktree at origin/dev 77a270a2 gives 342, equal to the
+    # pin committed there; the #1949 head gives 343. ONE added, ZERO removed.
+    # Then +3 when test-agent-shell.sh began declaring: the suite path and two
+    # sentinels no other row named (monitor/shellenv/agent-shell.sh,
+    # monitor/bootstrap-install.sh). Same method, 343 -> 346, THREE added, ZERO
+    # removed. Selection rate NOT re-measured.
+    # +2 for bundle 46 (your-org/nexus-code#1955): test-pane-state-hook-shell.sh
+    # and test-claude-md-herestring-tempfile.sh declare; their declared files
+    # were already named, so only the two suite paths are new. MEASURED as a
+    # SET DIFFERENCE (`comm -3` of the sorted `--population` emits): a clean
+    # worktree at origin/dev 018ff4ca gives 346, equal to the pin committed
+    # there; the bundle-46 head rebased onto it gives 348. TWO added, ZERO
+    # removed. Selection rate over the last 120 first-parent commits of
+    # 018ff4ca (0 empty), with the bundle-1015b method: 108/120 base, 108/120
+    # head.
+    # +6 for remote file/repo transfer (your-org/nexus-code#1963):
+    # test-remote-transfer.sh and test-remote-transfer-sshd.sh declare,
+    # bringing their own suite paths and four files no other row named
+    # (monitor/remote-transfer.py, monitor/remote-forced-command.sh,
+    # monitor/remote-enroll.sh, monitor/remote-sshd-supervised.sh). MEASURED as
+    # a SET DIFFERENCE (`comm -3` of the sorted `--population` emits): a clean
+    # worktree at origin/dev 7706f659 gives 348, equal to the pin committed
+    # there; the #1963 head gives 354. SIX added, ZERO removed. Selection rate
+    # over the last 120 first-parent commits of 7706f659 (0 empty), with the
+    # bundle-1015b method: 103/120 base, 103/120 head.
+    # +4 for the secrets/ convention (your-org/nexus-code#1915, PR #1916):
+    # test-secrets-convention.sh declares, bringing its own suite path and
+    # three files no other row named (monitor/secret-path.sh,
+    # monitor/secrets-guard.sh, secrets/.gitignore; .gitignore was already
+    # named). MEASURED as a SET DIFFERENCE (`comm -3` of the sorted
+    # `--population` emits): a clean worktree at origin/dev deb5bcf1 gives 354,
+    # equal to the pin committed there; the #1916 head gives 358. FOUR added,
+    # ZERO removed. Selection rate over the last 120 first-parent commits of
+    # deb5bcf1 (0 empty), with the bundle-1015b method: 108/120 base, 108/120
+    # head.
+    # +3 for bundle 49: test-job-scratch.sh declares, bringing its own suite
+    # path and monitor/job-scratch.sh, and test-claude-md-python-isolated-env.sh
+    # declares, bringing its own suite path (its two sentinels were already
+    # named). MEASURED as a SET DIFFERENCE (`comm -3` of the sorted
+    # `--population` emits): a clean worktree at origin/dev 6a888632 gives
+    # 358, equal to the pin committed there; the bundle-49 head gives 361.
+    # THREE added, ZERO removed. Selection rate over the last 120 first-parent
+    # commits of 6a888632 (0 empty), with the bundle-1015b method: 102/120
+    # base, 102/120 head.
+    # +2 for your-org/nexus-code#1997: test-job-precheck.sh declares, bringing
+    # its own suite path and monitor/job-precheck (repo-root.sh and monitor/ng
+    # were already named). MEASURED as a SET DIFFERENCE (`comm -3` of the
+    # sorted `--population` emits): a clean copy of origin/dev b277cf2c gives
+    # 361, equal to the pin committed there; the #1997 head gives 363. TWO
+    # added, ZERO removed. Selection rate over the last 120 first-parent
+    # commits of b277cf2c (0 empty), with the bundle-1015b method: 107/120
+    # base, 107/120 head.
+    # +5 for the standard Slurm job template (ng job-new): test-job-new.sh and
+    # test-slurm-rss-watchdog.sh declare, bringing their own suite paths and
+    # three files no other row named (monitor/job-new, monitor/slurm-rss-watchdog,
+    # monitor/job-template/netfb-control.txt). MEASURED as a SET DIFFERENCE
+    # (`comm` of the sorted `--population` emits, job 1000107): a fresh clone
+    # at origin/dev 20af73a8 gives 363, equal to the pin committed there; the
+    # job-new head gives 368. FIVE added, ZERO removed. Selection rate over the
+    # last 120 first-parent commits of 20af73a8 (0 empty), files per commit
+    # from `git log --first-parent -m --name-only`: 101/120 base, 101/120 head.
+    # +3 for your-org/nexus-code#2019: test-worker-floor-content.sh declares
+    # (its workspace-vocabulary check reads CLAUDE.md, so #1219 enrolment
+    # requires it), bringing its own suite path and two files no other row
+    # named (skills/nexus.worker-defaults/SKILL.md and its
+    # reference/on-demand.md; CLAUDE.md and monitor/spawn-worker.sh were
+    # already named). MEASURED as a SET DIFFERENCE (`comm -3` of the sorted
+    # `--population` emits): a clean worktree at origin/dev 39c14b1f gives
+    # 368, equal to the pin committed there; the #2019 head gives 371. THREE
+    # added, ZERO removed. Selection rate over the last 120 first-parent
+    # commits of 39c14b1f (0 empty), same method: 101/120 base, 101/120 head.
+    # +1 for your-org/nexus-code#2016, on top of #2019's 371:
+    # test-cockpit-paste-guard.sh declares, bringing its own suite path (every
+    # file it names was already in the population). MEASURED as a SET
+    # DIFFERENCE (`comm -3` of the sorted `--population` emits) on the merged
+    # tree, not summed: a worktree at origin/dev b4974260 gives 371, equal to
+    # the pin committed there; the #2016 merge with b4974260 gives 372. ONE added, ZERO removed.
+    # Selection rate over the last 120 first-parent commits of b4974260, same
+    # method: 103/120 base, 103/120 head.
+    # +2 for your-org/nexus-code#2075 (PR 2077): test-job-precheck-scan.sh
+    # declares, bringing its own suite path and its driver
+    # monitor/watcher/job_precheck_scan_fixture.py (monitor/job-precheck and
+    # monitor/repo-root.sh were already named). MEASURED as a SET DIFFERENCE
+    # (`comm -3` of the sorted `--population` emits, LC_ALL=C, job 1000114): a
+    # clean clone of origin/dev 5cd4859e gives 372, equal to the pin
+    # committed there; the #2075 head bccc9f9a gives 374. TWO added, ZERO
+    # removed. Selection rate over the last 120 first-parent commits of
+    # 5cd4859e (0 empty), files per commit from `git log --first-parent -m
+    # --name-only`: 103/120 base, 103/120 head.
+    # -39 for your-nexus#559 weak point 2: the 33 deleted test-claude-md-*
+    # suites, claude-md-markers.manifest and claude-md-block-coverage.sh left
+    # the population. MEASURED by this suite in job 1000116 at 1e04de7c: 335.
+    # +3 for your-org/your-nexus#560 (PR 2100): test-jupyter-root-dir.sh
+    # declares, bringing its own suite path and two sentinels no other row
+    # named (monitor/jupyter-root-dir.sh, monitor/jupyter-up.sh;
+    # monitor/bootstrap-recover.sh was already named by four rows). MEASURED
+    # as a SET DIFFERENCE (LC_ALL=C sorted `--population` emits): on dev
+    # c8241602 + this PR, 377 vs that dev's pin 374; rebased on dev fa55284f
+    # (after the -39 above), 338 vs this pin's base 335. THREE added, ZERO
+    # removed, both times. Selection rate over the last 120 first-parent
+    # commits of c8241602 (0 empty), files per commit from `git log
+    # --first-parent -m --name-only`: 101/120 base, 101/120 head.
+    # +4 for your-nexus#559 weak point 5 (pane-state side-by-side log):
+    # test-pane-state-shadow.sh declares, bringing its own suite path and three
+    # files no other row named (monitor/_hook_view.sh,
+    # monitor/pane-state-shadow-report.sh,
+    # monitor/watcher/pane-state-fixtures.manifest). MEASURED as a SET
+    # DIFFERENCE (`comm -3` of the sorted `--population` emits): a clean
+    # worktree at origin/dev b65af91f gives 338, equal to the pin committed
+    # there; this head gives 342. FOUR added, ZERO removed. Selection rate NOT
+    # re-measured.
+    # +2 for your-org/your-nexus#541 (uv link-mode guard): test-uv-link-guard.sh
+    # declares, bringing its own suite path and monitor/uvwrap/uv. MEASURED as a
+    # SET DIFFERENCE (`comm -3` of the sorted `--population` emits, Slurm job
+    # 1000113): a fresh clone at origin/dev c3f0d535 gives 372, equal to the
+    # pin committed there; the head 8ca305ae gives 374. TWO added, ZERO removed.
+    # Selection rate over the last 120 first-parent commits of c3f0d535, same
+    # method: 104/120 base, 104/120 head.
+    # Merged onto dev a75b2ff6 (pin 342): the same TWO added (expected 344); verified by this suite in the nc-prs Slurm job.
+    _TGFD_POP_EXPECTED=344
     _n_pop=$( gp_render "" 2>/dev/null | sort -u | "$REAL_GREP" -c . )
     _n_nosent=$(
         gp_population() { printf '%s\n' "$INDEX" "$PROTO" "$MANIFEST"
@@ -1476,6 +1635,13 @@ assert_contains "…and it is the guard whose population monitor/ng is in (#803 
     "$out" "test-ambient-shell-option-scope.sh"
 assert_contains "…with the REASON named, not just the suite" \
     "$out" "because it reads: monitor/ng"
+
+# #2085: a changed test-*.sh is selected as itself even when it declares no
+# population (monitor/watcher/test-read-allowlist-guard.sh declares none).
+printf 'monitor/watcher/test-read-allowlist-guard.sh\n' > "$WORK/changed-self.txt"
+out=$(cd "$REPO_ROOT" && bash "$INDEX" --changed-files "$WORK/changed-self.txt" 2>&1); rc=$?
+assert_rc "#2085 a diff holding only a population-less suite selects it (rc 0)" "$rc" 0
+assert_contains "#2085 …named as selected, with the reason" "$out" "test-read-allowlist-guard.sh (the suite is itself in your diff)"
 
 # A path no guard's enumerator can produce: not tracked, not shell, not under
 # monitor/. It must survive the `--changed-files` route unchanged.
@@ -2159,5 +2325,48 @@ assert_contains "…and printed FAIL"                    "$TOUT" "    FAIL $_gfd
 # A valueless --timeout is EX_USAGE, matching #990's unification.
 (cd "$REPO_ROOT" && timeout 20 bash "$INDEX" --run --timeout >/dev/null 2>&1); TRC=$?
 assert_rc "a valueless --timeout is EX_USAGE 64 (#990)" "$TRC" 64
+
+# ===========================================================================
+# 7. PARALLEL PROBES AND THE POPULATION CACHE (#2098 weak point 1)
+# ===========================================================================
+echo "=== 7. parallel probes select as serial does; the cache is used and invalidates; a probe error still refuses ==="
+_pc="$WORK/pc"; mkdir -p "$_pc"
+for _g in a b c; do
+    cat > "$_pc/test-pc-$_g.sh" <<GUARD
+#!/usr/bin/env bash
+GP_SELF=; source "$REPO_ROOT/monitor/_guard_population.sh"
+echo x >> "$_pc/count-$_g"
+gp_population() { printf '%s\n' "monitor/guards-for-diff.sh" "monitor/ng"; }
+gp_handle "\$@"
+GUARD
+done
+sed -i 's#"monitor/ng"#"monitor/_guard_population.sh"#' "$_pc/test-pc-c.sh"
+printf '%s\n' "$_pc/test-pc-a.sh" "$_pc/test-pc-b.sh" "$_pc/test-pc-c.sh" > "$_pc/suites"
+printf '%s\n' monitor/ng > "$_pc/changed"
+_pc_run() { ( cd "$REPO_ROOT" && GFD_JOBS="$1" bash "$INDEX" --changed-files "$_pc/changed" --suites-from "$_pc/suites" "${@:2}" 2>&1 ); }
+_s=$(_pc_run 1 --no-cache); _p=$(_pc_run 8 --no-cache)
+assert_eq "parallel (8 jobs) selection is byte-identical to serial (1 job)" "$_p" "$_s"
+assert_contains "…and selects the guards whose population has the changed file" "$_p" "$_pc/test-pc-a.sh"
+assert_contains "…and excludes the one that does not" "$_p" "population 2 files"
+rm -f "$_pc"/count-*
+_pc_run 8 >/dev/null; _pc_run 8 >/dev/null
+assert_eq "cache: two default runs probe each suite once" "$(cat "$_pc"/count-* | wc -l | tr -d ' ')" "3"
+_c=$(_pc_run 8)
+assert_eq "cache: a hit gives the same output as a probe" "$_c" "$_s"
+echo '# edit' >> "$_pc/test-pc-b.sh"
+_pc_run 8 >/dev/null
+assert_eq "cache: a changed suite blob re-probes that suite" "$(cat "$_pc/count-b" | wc -l | tr -d ' ')" "2"
+assert_eq "cache: …and only that suite" "$(cat "$_pc/count-a" | wc -l | tr -d ' ')" "1"
+_pc_run 8 --no-cache >/dev/null
+assert_eq "--no-cache probes every suite" "$(cat "$_pc"/count-* | wc -l | tr -d ' ')" "7"
+cat > "$_pc/test-pc-bad.sh" <<'GUARD'
+#!/usr/bin/env bash
+gp_population() { printf 'monitor/ng\n'; }
+gp_handle "$@"
+GUARD
+printf '%s\n' "$_pc/test-pc-a.sh" "$_pc/test-pc-bad.sh" "$_pc/test-pc-c.sh" > "$_pc/suites"
+_o=$(_pc_run 8); _rc=$?
+assert_rc "a failing probe among parallel probes still refuses (exit 2)" "$_rc" 2
+assert_contains "…naming the guard and its real rc" "$_o" "test-pc-bad.sh --population failed (rc 127)"
 
 th_summary_and_exit

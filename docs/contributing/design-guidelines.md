@@ -127,6 +127,12 @@ So a PR that states a new rule **MUST** carry, in its body, one of:
 A rule with none of the three is a rule the repo is already breaking,
 and nobody will find out from the rule.
 
+G1 applies to a defect too: **on finding instance N of a shape, sweep
+the changed surface by CONSTRUCTION FORM** (`|| true`, `2>/dev/null`
+feeding a conditional), not along the reporting tool's axis; a lint
+reports the first offender, never the population (`#1493`: five
+instances, the fifth found only by the sweep).
+
 ### G2 — Any enumeration feeding a decision MUST be a set-equality against a generator
 
 > **Every mechanism here verifies MEMBERS; almost none verifies
@@ -151,6 +157,12 @@ with an exception list is the `#1121` shape — a SAFE arm before a DENY
 arm, decided by a string — and it was measured at an **18% miss rate**
 on the `CLAUDE.md` marker corpus. Enumerate all rows explicitly.
 
+Enumerate on the hazard's **mechanism** axis, not the shape of the
+instance you hold: a sigpipe lint matched `printf … | grep -q` and missed
+`echo … | grep -q` (`#616`), and its control hard-coded the same regex
+instead of reading the live one. A population computed by grep also
+enrols every file that merely QUOTES the construct.
+
 ### G3 — Every new guard MUST ship with a positive control it demonstrably catches
 
 > **A guard that has never been seen to fail is a guard whose green
@@ -165,7 +177,7 @@ skeptic rounds missed** — because every one of those rounds asked the
 coverage question ("what spelling did you miss?") and the defect was
 in arm *order*.
 
-Two failure modes a naive positive control does not cover, both
+Three failure modes a naive positive control does not cover, all
 measured:
 
 - **The plant landed in the FILE and not in the RUN.** Prove both —
@@ -174,6 +186,12 @@ measured:
 - **The guard went red on the wrong assertion.** Record *which*
   assertion fired and what it says. See [Tests](tests.md), *"Red is
   not enough"* under Conventions.
+- **The guard was only ever seen to PASS, or only to FIRE.** A deploy
+  gate cited with only "PASS at 900/1400 px" printed PASS
+  unconditionally; a setup assert proven only to fire on sabotage then
+  refused a CLEAN setup. A check cited as a gate needs a FAIL fixture
+  and a clean-PASS fixture on the real unmutated input; hold the
+  dependent step until both exist.
 
 ### G4 — Prefer a metamorphic relation where you have no oracle
 
@@ -225,6 +243,52 @@ rule, with the measured traps, is the "count is a property of a tree"
 family in `CLAUDE.md`; it is not restated here, because a second copy
 is a second thing to keep true.
 
+## Guard-design traps, measured
+
+Each was a potent, tested, green guard that was still wrong. The reviewer's
+side is `skills/nexus.skeptic/reference/reviewing-fixes-and-guards.md`.
+
+- **A guard in a CALLER protects that caller, not the operation.** A
+  hand-fired route to a verb skipped the reconcile path's lock and two
+  claimants killed one window. Put exclusivity inside the operation.
+- **A fail-closed guard on the RECOVERY path self-latches**: 1,104 respawns
+  over ~18 h (`#1477`). There it warns, or has an out-of-band repair.
+- **A guard fitted to its attacker asserts the attacker's noun.** "Pin not
+  deleted" passed a pin set to 1, worse than deleting it. Mutate unlike the
+  finding.
+- **Mutate by DELETION.** A guard beside a fix tests it is CORRECT, not
+  PRESENT: a missing clear was caught by none of 17 suites (`#1143`/`#1171`).
+- **A repaired assertion can inherit vacuity**: a needle that prefixes the
+  input matches the parser's echoed error (`#1256`).
+- **Lexical gates and token allowlists cover only planted shapes** (an AST
+  scanner missed 7 of 9 reviewer plants; "contains `.ok`" accepted
+  `:not(.ok)`). Prefer a runtime gate or an exact-text pin plus a bypass
+  mutant.
+- **The hazard is what gets EXECUTED, not what git DOES**: `git show
+  origin/x:f | bash` passes a read-only verb allowlist. Deny any
+  `<remote-ref>:<path>` blob spec, `@{u}` included (`#1529`).
+- **A path guard over strings is bypassed by a symlink**: class the
+  RESOLVED path (lstat+readlink from `/`, bar list before each hop).
+- **A drift guard judged against the last ADMITTED state ratchets** (73 → 39
+  at ≤10%/step): anchor to a human-reset mark.
+- **Refusing an ambiguous sentinel moves the error** (`None` = failed and
+  = empty); separate the cases on a second channel. A guard's SUMMARY is
+  mechanism too (`#604`): assert over it.
+- **A comment narrower than the regex** let indented content read idle,
+  which authorises a kill (`#573`). Comment == code == CHANGELOG.
+- **A shared helper replacing N sites can narrow parts it never meant to**:
+  tabulate site × part × old/new scope first.
+- **Write the invariant before patching a stateful policy schedule by
+  schedule**: 1000 seeded schedules found what three review rounds missed
+  (`#1653`). `${VAR:-$(config)}` treats empty as unset, so blanking env
+  vars does not test "unconfigured" (a real email went out).
+- **Failures in the SAFE direction never get fixed**: file a false BLOCK as
+  a defect.
+- **Degraded (read-only-tree) mode writes small state to the session
+  scratchpad (`$TMPDIR`) or an orchestrator-owned dir**: never home, never a
+  guessed or literal `/tmp/...` path. Operator, 2026-10-10: "This is user
+  specific and we have to work for many users."
+
 ## Where the enforcement actually lives
 
 The doctrine is executable, and this is the index it did not have. The
@@ -232,10 +296,9 @@ canonical source in each row is the file, not this table.
 
 | Surface | What it holds | Where |
 |---|---|---|
-| **`CLAUDE.md` "Common gotchas"** | The trap catalogue: one entry per *tool that lies to you*, each with a fenced block that a suite EXECUTES. A `BEGIN`/`END` marker in that file is a promise that a suite runs the block. | repo root |
-| **`monitor/watcher/test-claude-md-*.sh`** | The suites that execute those blocks against planted fixtures — so the gotcha list is checked, not asserted. | `monitor/watcher/` |
+| **`docs/reference/agent-traps.md`** | The trap catalogue behind `CLAUDE.md`'s one-line rules: one entry per *tool that lies to you*. Advice to agents; no suite pins its wording. | `docs/reference/` |
 | **Test-file leading comments** | The single largest body of doctrine in the repo, and the reason this page exists: it is written where you find it after the fact. Individual suites' headers carry the mechanism, the incident, and the evidence standard. | `monitor/watcher/test-*.sh` |
-| **`monitor/watcher/*.manifest`** | Rules recorded as **data** rather than prose, "because prose cannot be made to fail" — guard populations, nullglob bare forms, early-exit readers, known-red tolerations, and marker ownership. Each is ratcheted by a suite. | `monitor/watcher/` |
+| **`monitor/watcher/*.manifest`** | Rules recorded as **data** rather than prose, "because prose cannot be made to fail" — guard populations, nullglob bare forms, early-exit readers, and known-red tolerations. Each is ratcheted by a suite. | `monitor/watcher/` |
 | **`ng guards-for-diff`** | Which registered guards READ your changed files — the gap between "I ran the suites near my edit" and `git push`. Read its blind-spot count, not its exit code: **0 is not a clearance**. | `monitor/guards-for-diff.sh` |
 | **[Tests](tests.md) § Conventions** | Test-authoring doctrine in normative form: construct-vs-observe, red-by-construction, annotate-what-breaks, and the three structural blindnesses from [`#1210`](https://github.com/<your-org>/nexus-code/issues/1210). | this site |
 | **[Development](development.md)** | The architectural invariants (no service, no daemon, no embedded DB) and the watcher-isolation rule. | this site |
@@ -244,12 +307,6 @@ Measured at `5bd6d400`, so you can calibrate how much of the corpus
 the machine-checked layer covers:
 
 ```bash
-# BEGIN/END marker blocks in CLAUDE.md that a suite promises to execute.
-# This count is no longer only a claim: claude-md-markers.manifest names an
-# owner for every one of them, and test-claude-md-marker-ownership.sh asserts
-# the two sets are EQUAL in both directions.
-git show 5bd6d400:CLAUDE.md | grep -cE '^ *<!-- BEGIN [A-Z0-9-]+ -->'          # 24
-
 # suites that declare a population to guards-for-diff
 git show 5bd6d400:monitor/watcher/guard-populations.manifest \
   | grep -cvE '^\s*(#|$)'                                                      # 27
@@ -303,19 +360,5 @@ Measured and negative, so nobody re-derives them:
   page itself is most exposed to: the enforcement index above is a
   hand-maintained enumeration with no generator, so treat it as a
   starting point and grep for what it missed.
-- G1's sweep obligation has no guard for the corpus at large. Its
-  `CLAUDE.md` half is now built: `monitor/watcher/claude-md-markers.manifest`
-  declares an owner for every marker block — **27** rows against
-  `CLAUDE.md`'s 27 markers at `a3177ef6`. (The manifest did not exist at
-  `5bd6d400`; it arrived at `9451e842` with 24 rows, and its own header
-  prose still says "all 24".) It is ratcheted by
-  `monitor/watcher/test-claude-md-marker-ownership.sh` —
-  set equality both directions against a generated marker set, so a
-  marker added without an owner and an owner row left behind by a
-  deleted marker are each RED. Ownership is DECLARED, never derived
-  from the marker NAME: measured while building it, the narrow
-  name-derived predicate reads 4 of 24 as unowned while three of them
-  are executed, and the broad one over-finds (`DASH-PATTERN-OPTION`
-  matches 6 files) — G2's own failure, in both directions at once.
-  What remains unguarded is the rest of G1: writing a rule still
+- G1's sweep obligation has no guard for the corpus at large: writing a rule
   triggers no sweep of the corpus OUTSIDE `CLAUDE.md`.

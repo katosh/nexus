@@ -90,7 +90,7 @@ or whatever they have open) what the file says — don't fabricate.
   GitHub settings page, derive the URL from values already
   established (their org, their bot slug). If you haven't asked
   yet, ask. Never hand a `github.com/user-attachments/...` URL
-  to a sub-agent or to Read — see CLAUDE.md "Common gotchas".
+  to a sub-agent or to Read — see CLAUDE.md "GitHub writes".
 - **Stop at unrecoverable forks.** Examples: nobody with org
   admin can create/install the App, `agent-sandbox` install is
   broken. (An unauthenticated personal `gh` is **not** such a
@@ -434,11 +434,11 @@ the asset+issue repo — re-do Phase 2.8.
 
 ```bash
 # 4. End-to-end asset upload.
-./monitor/ng upload README.md --message "preflight" --replace
+./monitor/ng upload README.md --repo-path 0/preflight-README.md --message "preflight" --replace
 ```
 
 Expected: a URL of the form
-`https://github.com/<ORG>/<REPO>/blob/<sha>/assets/general/README.md`.
+`https://github.com/<ORG>/<REPO>/blob/<sha>/assets/0/preflight-README.md`.
 This commits one file to the asset repo's main branch. Tell the
 operator they can delete it via the GitHub UI afterwards if they
 want a clean history.
@@ -639,6 +639,27 @@ nexus_detect_hpc
 nexus_detect_hpc_skills_installed
 nexus_detect_labsh_installed
 ```
+
+**Wiring the HPC probe to your cluster.** `nexus_detect_hpc` knows no
+cluster by default, so on every host it reads `hpc=0` until you
+configure it. It reads `hpc=1` only when BOTH of these environment
+variables are set AND both hold on this host:
+
+- `_NEXUS_HPC_MOUNT`: the absolute path of your cluster's shared
+  fast-storage mount (its `/scratch`, `/data`, …). It must exist here.
+- `_NEXUS_HPC_HOST_PREFIXES`: `|`-separated hostname prefixes of your
+  login and compute nodes, matched against the START of `hostname -s`,
+  e.g. `'login|gpu'`. It is used as a regex alternation, so quote it.
+
+Either one alone reads `hpc=0`: a mount alone could be a laptop with the
+share mounted over SSHFS, and a hostname alone could be a renamed VM.
+Set them in the environment that runs the bootstrap; a probe re-run
+later only sees them if that shell has them too. One more hook is
+optional: `_NEXUS_HPC_SKILLS_DIR` names your skills bundle's directory
+under `~/.claude/skills` (default `hpc-skills`) for the "installed"
+probe. `_NEXUS_HOSTNAME` overrides `hostname -s` and exists for tests.
+If the operator expected `HPC host: yes` and the context block says
+`no`, ask whether these are set before you skip 6.1.
 
 ### 6.1 — `hpc-skills` (general HPC + reproducibility/science)
 

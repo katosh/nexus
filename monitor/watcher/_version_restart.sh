@@ -146,15 +146,19 @@ _version_field() {
 # sorted, hashed again — so both content and the file LIST are pinned).
 # rc 1 with NO output when any file is missing/unreadable: that is the
 # torn-pull signal, and the caller must treat it as "do not act".
+#
+# ONE sha256sum for the whole list (your-org/nexus-code#1924): a fork per file
+# was 4.4 s for the 65-file watcher set at load 85, and this runs every 60 s.
+# The rows are byte-identical to the per-file ones, and sha256sum exits
+# non-zero when ANY file cannot be read, which keeps the TORN answer.
 _version_hash_files() {
     (( $# > 0 )) || return 1
-    local f line lines=""
+    local f lines
     for f in "$@"; do
         [[ -n "$f" ]] || return 1
-        line=$(sha256sum -- "$f" 2>/dev/null) || return 1
-        lines+="$line"$'\n'
     done
-    printf '%s' "$lines" | sort | sha256sum | awk '{print $1}'
+    lines=$(sha256sum -- "$@" 2>/dev/null) || return 1
+    printf '%s\n' "$lines" | sort | sha256sum | awk '{print $1}'
 }
 
 # _version_watcher_source_set <main_sh>
@@ -201,16 +205,28 @@ _version_watcher_source_set() {
     local dir monitor_dir
     dir=$(cd "$(dirname "$main_sh")" && pwd) || return 1
     monitor_dir=$(cd "$dir/.." && pwd) || return 1
-    local -A seen=()
+    local -A seen=() canon=()
     local -a queue=("$dir/$(basename "$main_sh")")
-    local f fdir rel cand base sfx
+    local f fdir rel cand base sfx cdir
+    # `cd <dir> && pwd`, memoised per directory string for this one call
+    # (your-org/nexus-code#1924): a subshell per candidate was most of the
+    # 8.4 s this walk took at load 85, over a handful of distinct directories.
+    # An unresolvable directory is memoised as unresolvable (an empty value).
+    _vr_canon() {   # <path-with-dir> -> cand (canonical) ; rc 1 when the dir does not resolve
+        cdir="${1%/*}"
+        if [[ -z "${canon[$cdir]+x}" ]]; then
+            canon[$cdir]=$(cd "$cdir" 2>/dev/null && pwd) || canon[$cdir]=""
+        fi
+        [[ -n "${canon[$cdir]}" ]] || return 1
+        cand="${canon[$cdir]}/${1##*/}"
+    }
     # main.sh's direct modules, on the original contract (listed if missing).
     # shellcheck disable=SC2016
     while IFS= read -r rel; do
         [[ -n "$rel" ]] || continue
         cand="$dir/$rel"
         if [[ -f "$cand" ]]; then
-            cand=$(cd "${cand%/*}" 2>/dev/null && printf '%s/%s' "$(pwd)" "${cand##*/}") || cand="$dir/$rel"
+            _vr_canon "$cand" || cand="$dir/$rel"
             queue+=("$cand")
         else
             seen[$cand]=1
@@ -228,7 +244,7 @@ _version_watcher_source_set() {
                 for base in "$fdir" "${fdir%/*}"; do
                     cand="$base/$sfx"
                     [[ -f "$cand" ]] || continue
-                    cand=$(cd "${cand%/*}" 2>/dev/null && printf '%s/%s' "$(pwd)" "${cand##*/}") || continue
+                    _vr_canon "$cand" || continue
                     case "$cand" in "$monitor_dir"/*) ;; *) continue ;; esac
                     [[ -n "${seen[$cand]:-}" ]] || queue+=("$cand")
                 done
@@ -237,6 +253,7 @@ _version_watcher_source_set() {
             done
         done < <(_version_source_refs "$f")
     done
+    unset -f _vr_canon
     printf '%s\n' "${!seen[@]}" | sort -u
 }
 
@@ -1048,6 +1065,11 @@ _version_check_tick() {
                             _version_record_running "$state_dir" "$comp" "$hash"
                             rm -f "$state_dir/$comp.pending" 2>/dev/null || true
                             _version_log "$comp restarted on new launch script"
+                        elif (( svc_rc == 77 )); then
+                            # An operator HOLD (your-org/nexus-code#1938): not a
+                            # failure. Pending kept, so the new code is picked
+                            # up after 'svc.sh release'.
+                            _version_log "$comp restart REFUSED: service is HELD (svc.sh rc=77); pending kept until released"
                         else
                             _version_log "$comp restart FAILED (svc.sh rc!=0); pending kept, cooldown gates retry"
                         fi

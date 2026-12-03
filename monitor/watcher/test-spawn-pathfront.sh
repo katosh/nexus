@@ -77,12 +77,14 @@ RESOLVE="for t in $TOOLS gh; do printf '%s|%s\\n' \"\$t\" \"\$(command -v \"\$t\
 # assert_resolution <label> <output> — every $TOOLS entry must be NEXUS
 # (FAKE_LOCALS/bin), and gh must be the ghwrap copy.
 assert_resolution() {
-    local label="$1" out="$2" t line got miss=0
+    local label="$1" out="$2" t line got want miss=0
     for t in $TOOLS; do
         line=$(grep "^$t|" <<<"$out")
-        got="${line#*|}"
-        if [[ "$got" != "$FAKE_LOCALS/bin/$t" ]]; then
-            bad "$label: $t" "resolved to '$got' (want $FAKE_LOCALS/bin/$t)"; miss=1
+        got="${line#*|}" want="$FAKE_LOCALS/bin/$t"
+        # uv is fronted by the link-mode guard (your-org/your-nexus#541).
+        [[ "$t" == uv ]] && want="$REPO_ROOT/monitor/uvwrap/uv"
+        if [[ "$got" != "$want" ]]; then
+            bad "$label: $t" "resolved to '$got' (want $want)"; miss=1
         fi
     done
     line=$(grep '^gh|' <<<"$out"); got="${line#*|}"
@@ -228,11 +230,12 @@ GHW="$REPO_ROOT/monitor/ghwrap"
 NTW="$REPO_ROOT/monitor/notifywrap"
 PPW="$REPO_ROOT/monitor/pipwrap"
 TMW="$REPO_ROOT/monitor/tmuxwrap"
+UVW="$REPO_ROOT/monitor/uvwrap"
 LBIN="$FAKE_LOCALS/bin"
 # The exact shape of the live failure: every nexus dir present but BURIED
 # behind a competing entry, as ~/.zshrc's linuxbrew re-prepend leaves it.
 # /usr/bin:/bin keep the spawned shell's own rc (Lmod's modules.sh) quiet.
-BURIED="$DECOY:$GHW:$NTW:$PPW:$TMW:$LBIN:/usr/bin:/bin"
+BURIED="$DECOY:$GHW:$NTW:$PPW:$TMW:$UVW:$LBIN:/usr/bin:/bin"
 
 # TEETH: the fixture must genuinely start buried, or the test proves nothing.
 if [[ "$(_pos "$GHW" "$BURIED")" == "1" ]]; then
@@ -246,13 +249,14 @@ for sh_bin in /bin/bash "$(command -v zsh 2>/dev/null)"; do
     sh_name=$(basename "$sh_bin")
 
     got=$(_source_path "$sh_bin" "$BURIED")
-    # ghwrap leads, then notifywrap, pipwrap, tmuxwrap, locals/bin — the
-    # established invariant, now reached from a buried start rather than an
-    # absent one. tmuxwrap (your-org/nexus-code#892) joins BEHIND the three
-    # incumbents precisely so ghwrap keeps the very-front slot.
+    # ghwrap leads, then notifywrap, pipwrap, tmuxwrap, uvwrap, locals/bin —
+    # the established invariant, now reached from a buried start rather than
+    # an absent one. tmuxwrap (your-org/nexus-code#892) joins BEHIND the three
+    # incumbents precisely so ghwrap keeps the very-front slot; uvwrap
+    # (your-org/your-nexus#541) joins behind tmuxwrap for the same reason.
     if [[ "$(_pos "$GHW" "$got")" == "1" && "$(_pos "$NTW" "$got")" == "2" \
        && "$(_pos "$PPW" "$got")" == "3" && "$(_pos "$TMW" "$got")" == "4" \
-       && "$(_pos "$LBIN" "$got")" == "5" ]]; then
+       && "$(_pos "$UVW" "$got")" == "5" && "$(_pos "$LBIN" "$got")" == "6" ]]; then
         ok "$sh_name: buried nexus dirs moved to front in order"
     else
         bad "$sh_name: buried nexus dirs moved to front in order" "got: $got"

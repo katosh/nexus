@@ -197,6 +197,12 @@
 #                        watch on the same job already exists — the launch
 #                        hook's auto-slurm-<id> — the rc file is ATTACHED to
 #                        it and no second watch is created, #1846 N4)
+#                        [--supersedes syn-<hex>]   (slurm: the PLACEHOLDER
+#                        wait the launch hook registered for a jid=$(sbatch …)
+#                        it could not read the id of; it must exist in this
+#                        window's heartbeat or the add is REFUSED. When THIS
+#                        watch ends TERMINAL (done/failed) that one row is
+#                        removed too; expired/unknown keep it — #1922)
 #   longjob-watch.sh run [--desc TEXT] [--id ID] [--notify …] [--for-lead NAME] -- <cmd…>
 #                        launch a LOCAL command via async-run.sh (rc retained)
 #                        AND watch its token — the one-liner for a long local job
@@ -249,6 +255,19 @@
 #   5  a required tool (jq) is missing
 
 set -uo pipefail
+# Re-resolve a cwd left on a DETACHED mount by a sandbox mount repair, before
+# anything resolves a path (your-org/nexus-code#1904; monitor/_cwd_heal.sh).
+# >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+    _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+    [[ -w . ]] && _nx_hw=1
+    builtin cd -- "$PWD" >/dev/null 2>&1
+    [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+    if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+    { exec {_nx_hfd}<&-; } 2>/dev/null
+    unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+fi
+# <<< nexus cwd heal <<<
 
 _lj_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NEXUS_ROOT="${NEXUS_ROOT:-$(cd "$_lj_dir/.." && pwd)}"
@@ -257,6 +276,11 @@ PROBES_DIR="${NEXUS_LONGJOB_PROBES_DIR:-$_lj_dir/longjob-probes.d}"
 LJ_VERSION=2   # v2: service field; retired/session_key/session_id removed
 
 die() { printf 'longjob-watch: %s\n' "$*" >&2; exit "${2:-2}"; }
+# Ride out a short read-only blip in `add` (your-org/nexus-code#1905). A copy
+# without the helper beside it writes once, exactly as before it existed.
+[[ -r "$_lj_dir/_ro_retry.sh" ]] && . "$_lj_dir/_ro_retry.sh"
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
 # Argument-loop progress guard (your-org/nexus-code#924): a value-taking flag
 # given LAST makes `shift 2` fail and the loop spin forever; every `while
 # (( $# ))` below records $# and refuses when it did not move. Exits 64.
@@ -281,14 +305,60 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 # ---- config (env > config/load.sh > default) --------------------------------
+# ALL keys come from ONE `load.sh --get` (your-org/nexus-code#1917). Each
+# separate load.sh is a bash, a dirname, a python3 and two opens on the filer,
+# and this script read ten keys that way on EVERY invocation — including the
+# `ledger-verdict` pane-state asks once per window, so the watcher's render paid
+# 150 config loads a cycle (measured 2026-10-22). Its header line tells it from an
+# older load.sh, which would read `--get` as a key name: then, and whenever the
+# batch did not answer a key, `_cfg` asks per key as before.
+#
+# A MISSING KEY IS AN EMPTY LINE, AND `$(…)` DELETES TRAILING EMPTY LINES. With
+# every key at its default (the normal config), the answer is the header alone,
+# so a loop that stopped at EOF marked nothing as answered and fell back to ten
+# per-key loads: the batch never took effect (measured 2026-10-23, 11 load.sh
+# per `ledger-verdict`, ~5 s at load 85). load.sh prints exactly one line per
+# key and exits 0 or 2 when it ran to the end, so for those codes a key with no
+# line is a key whose line was empty. Any other rc (a crash mid-list) answers
+# only the lines it printed.
+declare -gA _LJ_CFG=() _LJ_CFG_HAVE=()
+_cfg_batch() {   # <key>...
+    [[ -x "$NEXUS_ROOT/config/load.sh" ]] || return 0
+    local out hdr spec line rc=0 complete=0
+    out=$("$NEXUS_ROOT/config/load.sh" --get "$@" 2>/dev/null) || rc=$?
+    (( rc == 0 || rc == 2 )) && complete=1
+    {
+        IFS= read -r hdr || return 0
+        [[ "$hdr" == 'load.sh --get v1' ]] || return 0
+        for spec in "$@"; do
+            if ! IFS= read -r line; then
+                (( complete )) || break
+                line=""
+            fi
+            _LJ_CFG[${spec%%=*}]="$line"; _LJ_CFG_HAVE[${spec%%=*}]=1
+        done
+    } <<<"$out"
+    return 0
+}
 _cfg() {   # <env-name> <config-key> <default>
     local v="${!1:-}"
-    if [[ -z "$v" && -x "$NEXUS_ROOT/config/load.sh" ]]; then
-        v=$("$NEXUS_ROOT/config/load.sh" "$2" "$3" 2>/dev/null) || v=""
+    if [[ -z "$v" ]]; then
+        if [[ -n "${_LJ_CFG_HAVE[$2]:-}" ]]; then
+            v="${_LJ_CFG[$2]}"
+        elif [[ -x "$NEXUS_ROOT/config/load.sh" ]]; then
+            v=$("$NEXUS_ROOT/config/load.sh" "$2" "$3" 2>/dev/null) || v=""
+        fi
     fi
     [[ "$v" =~ ^[0-9]+$ ]] || v="$3"
     printf '%s' "$v"
 }
+# Keys only, NO defaults: a missing key comes back EMPTY and `_cfg` applies its
+# own per-call default, so the batch cannot carry a second, drifting copy.
+_cfg_batch monitor.longjob.poll_seconds monitor.longjob.default_interval_seconds \
+    monitor.longjob.session_max_events monitor.longjob.watch_max_events \
+    monitor.longjob.unknown_max monitor.longjob.ttl_seconds \
+    monitor.longjob.probe_timeout_seconds monitor.longjob.slurm_backoff_base_seconds \
+    monitor.longjob.slurm_backoff_limit_seconds monitor.longjob.emit_min_gap_ms
 POLL_SECONDS=$(_cfg MONITOR_LONGJOB_POLL_SECONDS monitor.longjob.poll_seconds 20)
 DEFAULT_INTERVAL=$(_cfg MONITOR_LONGJOB_DEFAULT_INTERVAL_SECONDS monitor.longjob.default_interval_seconds 60)
 SESSION_MAX_EVENTS=$(_cfg MONITOR_LONGJOB_SESSION_MAX_EVENTS monitor.longjob.session_max_events 60)
@@ -529,21 +599,38 @@ _ledger_write() {
 _ledger_verdict() {
     local l; l=$(_ledger_path)
     [[ -f "$l" ]] || { printf 'absent|no dispatcher ledger in %s — no dispatcher has ever polled this session'"'"'s spool' "$SPOOL"; return 0; }
-    local pid ps last muted now age live=0 lpoll fresh ver svc
-    ver=$(jq -r '.version // "none"' "$l" 2>/dev/null)
+    local pid ps last muted now age live=0 lpoll fresh ver svc opid ops
+    # ONE jq for every field (your-org/nexus-code#1924): nine jq processes on
+    # one file were ~0.3 s per call at load 85, and pane-state asks this once
+    # per window. One read is also one snapshot: the dispatcher rewrites this
+    # file every poll, and nine reads could straddle a rewrite. The separator is
+    # US (0x1f), never a tab: IFS whitespace would merge the empty fields
+    # (pid_start, owner_*) and shift every later one. Each expression is the
+    # one each field used to be read with, so an unreadable file still yields
+    # nine empty fields, and `ver` empty is refused below exactly as before.
+    # MORE THAN ONE LINE is refused too: a file holding two JSON values gave
+    # the per-field reads a two-line `ver`, which never equals LJ_VERSION, so
+    # it read `absent`; reading only the first line could say `armed` instead.
+    # `armed` with ZERO live watches is what the footer discount reads, the
+    # kill-permitting direction; with live watches it is a HOLD, so a torn
+    # ledger read as not-armed can cost a hold, and only where the footer is
+    # unreadable (skeptic F3 on #1948). Such a file stays `absent`, as before.
+    local _lv_row
+    _lv_row=$(jq -r '[(.version // "none"), (.service // "unscoped"), (.pid // 0),
+                      (.pid_start // ""), (.last_poll // 0), (.muted // 0),
+                      (.poll_seconds // ""), (.owner_pid // ""), (.owner_start // "")]
+                     | map(tostring) | join("\u001f")' "$l" 2>/dev/null) || _lv_row=
+    [[ "$_lv_row" == *$'\n'* ]] && _lv_row=
+    IFS=$'\x1f' read -r ver svc pid ps last muted lpoll opid ops <<<"$_lv_row"
     if [[ "$ver" != "$LJ_VERSION" ]]; then
         # The schema version's reader, and the migration gate: an older or
         # newer ledger is not read as anything — least of all as armed.
         printf 'absent|ledger schema version %s is not this reader'"'"'s %s — not read (the dispatcher that wrote it is a different build; respawn the session)' "$ver" "$LJ_VERSION"; return 0
     fi
-    svc=$(jq -r '.service // "unscoped"' "$l" 2>/dev/null)
-    pid=$(jq -r '.pid // 0' "$l" 2>/dev/null); ps=$(jq -r '.pid_start // ""' "$l" 2>/dev/null)
-    last=$(jq -r '.last_poll // 0' "$l" 2>/dev/null); muted=$(jq -r '.muted // 0' "$l" 2>/dev/null)
     # Freshness is judged against the DISPATCHER's recorded cadence, never the
     # reader's own config (skeptic D2): a reader defaulting to 20 s read a
     # 5 s-cadence ledger as armed at 57 s and a 120 s-cadence ledger as stale
     # at 200 s — the second direction freezes the board.
-    lpoll=$(jq -r '.poll_seconds // empty' "$l" 2>/dev/null)
     [[ "$lpoll" =~ ^[0-9]+$ ]] || lpoll="$POLL_SECONDS"
     fresh=$(( lpoll * 3 + 30 ))
     [[ "$last" =~ ^[0-9]+$ ]] || last=0
@@ -557,8 +644,6 @@ _ledger_verdict() {
     # while every line it prints goes to a pipe with no reader. It exits on its
     # own within one poll; this reads it `dead` in that window (and for a
     # dispatcher wedged in it). An absent or empty owner is not consulted.
-    local opid ops
-    opid=$(jq -r '.owner_pid // ""' "$l" 2>/dev/null); ops=$(jq -r '.owner_start // ""' "$l" 2>/dev/null)
     if (( live == 1 )) && _owner_gone "$opid" "$ops"; then
         printf 'dead|dispatcher pid %s is alive but ORPHANED: its session (claude pid %s) is gone, so nothing reads what it prints — this session is NOT armed' "$pid" "$opid"
     elif (( live == 0 )); then
@@ -756,22 +841,52 @@ _attach_payload_rc() {
     done
     return 1
 }
+# _supersedes_row_kind <syn-id> → the `kind` of THIS window's heartbeat
+# `external_waits` row carrying that placeholder id, restricted to the kinds
+# the launch hook mints a slurm placeholder under (your-org/nexus-code#1922).
+# rc 0 found (kind on stdout), 1 positively absent, 2 COULD NOT LOOK (no
+# window, heartbeat missing or unparseable). The caller refuses on 1 AND 2:
+# recording a pairing with a row nobody saw would promise a retirement that
+# cannot happen, and an unreadable heartbeat is not evidence of the row.
+_supersedes_row_kind() {
+    local hb k
+    [[ -n "$WINDOW_NAME" ]] || return 2
+    hb="$STATE_DIR/heartbeat/$WINDOW_NAME.json"
+    [[ -r "$hb" ]] || return 2
+    k=$(jq -r --arg i "$1" '[(.external_waits // [])[] | select((.kind == "slurm" or .kind == "slurm-srun-async") and .id == $i) | .kind][0] // empty' "$hb" 2>/dev/null) || return 2
+    [[ -n "$k" ]] || return 1
+    printf '%s' "$k"
+}
+# _attach_supersedes <id> <syn-id> <kind> — record the pairing on a live watch
+# the add MERGED into (the #1846 N4 merge path), then READ IT BACK, for the
+# same no-flock reason as _attach_payload_rc. rc 1 when it did not stick.
+_attach_supersedes() {
+    local f j k
+    f=$(_spec_path "$1")
+    for k in 1 2 3 4 5; do
+        j=$(jq --arg s "$2" --arg sk "$3" '.supersedes = $s | .supersedes_kind = $sk' "$f" 2>/dev/null) || return 1
+        _spec_write "$f" "$j" 2>/dev/null || return 1
+        sleep 0.2
+        [[ "$(_spec_get "$f" .supersedes)" == "$2" ]] && return 0
+    done
+    return 1
+}
 
 # ---- verbs --------------------------------------------------------------------
 cmd_add() {
     # The key is checked now; the spool is CREATED just before the write, so a
     # spool that cannot be created is refused with the subject in hand (#1724).
     [[ -n "$SPOOL" ]] || _require_spool
-    local subject="" desc="" id="" interval="$DEFAULT_INTERVAL" ttl="$TTL_SECONDS" notify=terminal persistent=0
+    local iv_explicit=false subject="" desc="" id="" interval="$DEFAULT_INTERVAL" ttl="$TTL_SECONDS" notify=terminal persistent=0
     local max_events="$WATCH_MAX_EVENTS" unknown_max="$UNKNOWN_MAX" when="" pattern="" no_declare=0 no_first_probe=0
-    local fail_pattern="" fail_set=0 handoff="" payload_rc=""
+    local fail_pattern="" fail_set=0 handoff="" payload_rc="" supersedes="" supersedes_kind=""
     _argloop_prev_1=-1; while (( $# )); do (( $# != _argloop_prev_1 )) || _argloop_stuck "$1"; _argloop_prev_1=$#
         case "$1" in
             --desc) desc="${2:-}"; shift 2 ;;
             --no-declare) no_declare=1; shift ;;          # the caller already declared the wait (the launch hook)
             --no-first-probe) no_first_probe=1; shift ;;  # hot path (a hook): skip the synchronous probe
             --id) id="${2:-}"; shift 2 ;;
-            --interval) interval="${2:-}"; shift 2 ;;
+            --interval) interval="${2:-}"; iv_explicit=true; shift 2 ;;
             --ttl) ttl="${2:-}"; shift 2 ;;
             --notify) notify="${2:-}"; shift 2 ;;
             --persistent) persistent=1; shift ;;
@@ -782,6 +897,7 @@ cmd_add() {
             --fail-pattern) fail_pattern="${2:-}"; fail_set=1; shift 2 ;;
             --for-lead) handoff="${2:-}"; [[ -n "$handoff" ]] || die "add: --for-lead needs the sub-agent's SendMessage name"; shift 2 ;;
             --payload-rc) payload_rc="${2:-}"; [[ -n "$payload_rc" ]] || die "add: --payload-rc needs a file path"; shift 2 ;;
+            --supersedes) supersedes="${2:-}"; [[ -n "$supersedes" ]] || die "add: --supersedes needs the placeholder's id (syn-<hex>, named in the launch hook's NOT-ARMED notice)"; shift 2 ;;
             -h|--help) _usage; exit 0 ;;
             --*) die "add: unknown option $1" ;;
             *) [[ -z "$subject" ]] || die "add: one subject only (got '$subject' and '$1')"; subject="$1"; shift ;;
@@ -854,6 +970,30 @@ cmd_add() {
                 *) die "add: slurm target must be a positive Slurm job id (e.g. 123456, 123456_3), got '$target' — job id 0 does not exist, and 'sacct -j 0' answers about OTHER jobs; read the real id from sbatch's output" ;;
             esac ;;
     esac
+    # --supersedes syn-<hex> (your-org/nexus-code#1922). A `jid=$(sbatch …)`
+    # hides the job id from the launch hook, so the hook registers a
+    # PLACEHOLDER wait `slurm:syn-<sha1(cmd)[0:12]>` that nothing could ever
+    # retire: the orphan-async resolver calls every `syn-` id `unresolvable`
+    # on purpose, and _resolve_waits removed `slurm:<real id>` only — measured,
+    # 26 of 27 orphan-async wakes in one watcher.log were syn rows, seven
+    # windows holding one beside a real watch of the same submission. The agent
+    # KNOWS the pairing (it captured the id); this flag is where it says so.
+    # Checked HERE, before anything is written: the row must exist in this
+    # window's heartbeat now, so a typo or a stale id is refused rather than
+    # recorded as a retirement that can never match. Retiring every `syn-` row
+    # of the window instead was rejected: one finished job would clear a
+    # different submission that is still running.
+    if [[ -n "$supersedes" ]]; then
+        [[ "$kind" == slurm ]] || die "add: --supersedes applies only to slurm: subjects (the launch hook mints its placeholder for sbatch)"
+        [[ "$supersedes" =~ ^syn-[A-Za-z0-9]{1,64}$ ]] || die "add: --supersedes takes a placeholder id of the form syn-<hex> (as the launch hook's notice names it), got '$supersedes'"
+        local _sk_rc=0
+        supersedes_kind=$(_supersedes_row_kind "$supersedes") || _sk_rc=$?
+        case "$_sk_rc" in
+            0) ;;
+            1) die "add: --supersedes $supersedes: no such placeholder wait in window '$WINDOW_NAME' heartbeat external_waits (kind slurm) — nothing to supersede; check the id in the hook's notice (monitor/ng longjob add is REFUSED so a pairing that can never match is not recorded)" ;;
+            *) die "add: --supersedes $supersedes: cannot read this window's heartbeat (window '${WINDOW_NAME:-<unset>}', $STATE_DIR/heartbeat/) — refusing to record a pairing with a row nobody saw" ;;
+        esac
+    fi
     # ONE WATCH PER SLURM JOB WHEN A PAYLOAD RC IS INVOLVED (your-org/nexus-code
     # #1846 skeptic N4). The launch hook auto-watches a parsed `sbatch` as
     # `auto-slurm-<id>` BEFORE the agent's `add slurm:<id> --payload-rc F` can
@@ -882,12 +1022,20 @@ cmd_add() {
                     || die "add: could not attach --payload-rc to $_dup (spec unwritable or rewritten under us) — NOTHING changed; retry the add"
             fi
             [[ -z "$_dup_ho" && -n "$handoff" ]] && _dup_ho="$handoff"
-            printf 'merged: slurm:%s was already watched by %s — that watch now carries --payload-rc %s (no second watch created; its other settings are kept)\n' "$target" "$_dup" "$payload_rc"
+            if [[ -n "$supersedes" ]]; then
+                _attach_supersedes "$_dup" "$supersedes" "$supersedes_kind" \
+                    || die "add: could not attach --supersedes $supersedes to $_dup (spec unwritable or rewritten under us) — retry the add"
+            fi
+            printf 'merged: slurm:%s was already watched by %s — that watch now carries --payload-rc %s%s (no second watch created; its other settings are kept)\n' "$target" "$_dup" "$payload_rc" "${supersedes:+ and supersedes $supersedes}"
             _add_dispatcher_verdict "$_dup" "$_dup_ho"
             return $?
         fi
         if [[ -n "$_dup" && -z "$payload_rc" && -n "$_dup_prc" ]]; then
-            printf 'merged: slurm:%s is already watched by %s, which carries --payload-rc %s (no second watch created)\n' "$target" "$_dup" "$_dup_prc"
+            if [[ -n "$supersedes" ]]; then
+                _attach_supersedes "$_dup" "$supersedes" "$supersedes_kind" \
+                    || die "add: could not attach --supersedes $supersedes to $_dup (spec unwritable or rewritten under us) — retry the add"
+            fi
+            printf 'merged: slurm:%s is already watched by %s, which carries --payload-rc %s%s (no second watch created)\n' "$target" "$_dup" "$_dup_prc" "${supersedes:+; it now supersedes $supersedes}"
             _add_dispatcher_verdict "$_dup" "${_dup_ho:-$handoff}"
             return $?
         fi
@@ -895,13 +1043,14 @@ cmd_add() {
     local now; now=$(_now)
     local spec
     spec=$(jq -n --arg id "$id" --arg kind "$kind" --arg target "$target" --arg desc "$desc" \
-                 --arg now "$now" --arg interval "$interval" --arg ttl "$ttl" --arg notify "$notify" \
+                 --argjson ivx "$iv_explicit" --arg now "$now" --arg interval "$interval" --arg ttl "$ttl" --arg notify "$notify" \
                  --arg persistent "$persistent" --arg max "$max_events" --arg umax "$unknown_max" \
                  --arg when "$when" --arg pattern "$pattern" --arg size0 "$size0" --arg key "$SESSION_KEY" \
                  --arg fail "$fail_pattern" --arg lines0 "$lines0" --arg handoff "$handoff" --arg prc "$payload_rc" \
+                 --arg sup "$supersedes" --arg supk "$supersedes_kind" \
            '{id:$id, kind:$kind, target:$target, desc:$desc, session_key:$key, handoff:$handoff,
-             payload_rc:$prc,
-             added_at:($now|tonumber), interval:($interval|tonumber), ttl:($ttl|tonumber),
+             payload_rc:$prc, supersedes:$sup, supersedes_kind:$supk,
+             added_at:($now|tonumber), interval:($interval|tonumber), interval_explicit:$ivx, ttl:($ttl|tonumber),
              notify:$notify, persistent:($persistent=="1"), max_events:($max|tonumber),
              unknown_max:($umax|tonumber), when:$when, pattern:$pattern, size0:($size0|tonumber),
              fail_pattern:$fail, lines0:($lines0|tonumber),
@@ -920,14 +1069,15 @@ cmd_add() {
         fi
     fi
     local _werr
-    _werr=$(mkdir -p "$SPOOL/watches" 2>&1) \
+    _werr=$(nexus_ro_retry --label longjob-spool "$SPOOL" mkdir -p "$SPOOL/watches" 2>&1) \
         || _add_refuse_unwritable "spool directory" "$SPOOL/watches" "$_werr" "$kind:$target" "${_pargs[@]}"
-    if ! _werr=$(_spec_write "$(_spec_path "$id")" "$spec" 2>&1); then
+    if ! _werr=$(nexus_ro_retry --label longjob-spec "$SPOOL/watches" _spec_write "$(_spec_path "$id")" "$spec" 2>&1); then
         rm -f "$(_spec_path "$id").$$.tmp" 2>/dev/null
         _add_refuse_unwritable "watch spec" "$(_spec_path "$id")" "$_werr" "$kind:$target" "${_pargs[@]}"
     fi
     (( no_declare )) || _declare_wait "$id" "${desc:-$kind:$target}"
     printf 'added %s  %s:%s  interval=%ss notify=%s%s\n' "$id" "$kind" "$target" "$interval" "$notify" "$( (( persistent )) && printf ' persistent')"
+    [[ -n "$supersedes" ]] && printf 'supersedes: %s:%s — that placeholder wait is removed when THIS watch ends done/failed; an expired or parked (unknown) watch keeps it\n' "$supersedes_kind" "$supersedes"
     if [[ "$kind" == file && "$when" == match ]]; then
         if [[ -n "$fail_pattern" ]]; then
             printf 'failure arm: /%s/%s — a matching line written after now (and before a success line) ends the watch FAILED, so an abort wakes you\n' \
@@ -1005,7 +1155,21 @@ cmd_list() {
 }
 
 cmd_show()   { _require_spool; [[ -n "${1:-}" ]] || die "show: id required"; [[ -f "$(_spec_path "$1")" ]] || die "show: no such watch $1"; jq . "$(_spec_path "$1")"; }
-cmd_rm()     { _require_spool; [[ -n "${1:-}" ]] || die "rm: id required"; [[ -f "$(_spec_path "$1")" ]] || die "rm: no such watch $1"; rm -f "$(_spec_path "$1")"; _undeclare_wait "$1"; printf 'removed %s\n' "$1"; }
+cmd_rm()     {
+    _require_spool; [[ -n "${1:-}" ]] || die "rm: id required"
+    if [[ ! -f "$(_spec_path "$1")" ]]; then
+        # An EXISTING `syn-` placeholder wait (minted by an older launch hook) lives in
+        # the heartbeat, not the spool: clear that row (your-org/nexus-code#2094).
+        local _k
+        if [[ "$1" =~ ^syn-[A-Za-z0-9]{1,64}$ ]] && _k=$(_supersedes_row_kind "$1") \
+            && [[ -x "$_lj_dir/declare-wait.sh" ]] \
+            && NEXUS_WORKER_WINDOW="$WINDOW_NAME" NEXUS_STATE_DIR="$STATE_DIR" "$_lj_dir/declare-wait.sh" --remove "$_k" "$1" >/dev/null 2>&1; then
+            printf 'removed placeholder wait %s:%s\n' "$_k" "$1"; return 0
+        fi
+        die "rm: no such watch $1"
+    fi
+    rm -f "$(_spec_path "$1")"; _undeclare_wait "$1"; printf 'removed %s\n' "$1"
+}
 cmd_events() { _require_spool; local n="${1:-20}"; [[ -f "$SPOOL/events.log" ]] || { printf '(no events)\n'; return 0; }; tail -n "$n" "$SPOOL/events.log"; }
 cmd_unmute() { _require_spool; local l; l=$(_ledger_path); [[ -f "$l" ]] || die "unmute: no ledger"; touch "$SPOOL/unmute.flag"; printf 'unmute requested; the dispatcher clears its mute on the next poll (≤ %ss)\n' "$POLL_SECONDS"; }
 cmd_reset()  { _require_spool; rm -rf "$SPOOL/watches"; mkdir -p "$SPOOL/watches"; : > "$SPOOL/events.log"; printf 'spool reset: %s\n' "$SPOOL"; }
@@ -1027,7 +1191,35 @@ cmd_ledger_verdict() {
     # and the next write it still says 0, which read as `idle`, which is
     # kill-authorised, over a worker parked on a 4-hour job (skeptic C2).
     local f n=0
-    for f in "$SPOOL"/watches/*.json; do [[ -f "$f" ]] || continue; [[ "$(jq -r 'if .retired == false then "live" else "x" end' "$f" 2>/dev/null)" == live ]] && n=$(( n + 1 )); done
+    # ONE interpreter for the whole spool, not one `jq` per watch file
+    # (your-org/nexus-code#1917): pane-state asks this once per window and
+    # retired watches stay in the spool, so the watcher's render spawned 478 jq
+    # in one cycle, ~245 for a single session. The predicate is the jq one, file
+    # by file: live iff the file holds exactly ONE JSON object whose `retired` is
+    # JSON false; a file that does not parse is not live, as a failing jq was not.
+    # The count is printed ONLY on success; anything else falls back to the
+    # per-file jq loop, so a broken interpreter cannot turn into `active=0`.
+    local _lv_n
+    if _lv_n=$(python3 - "$SPOOL"/watches/*.json 2>/dev/null <<'PY'
+import json, os, sys
+n = 0
+for f in sys.argv[1:]:
+    if not os.path.isfile(f):
+        continue
+    try:
+        with open(f, "rb") as fh:
+            d = json.load(fh)
+    except Exception:
+        continue
+    if isinstance(d, dict) and d.get('retired') is False:
+        n += 1
+print(n)
+PY
+) && [[ "$_lv_n" =~ ^[0-9]+$ ]]; then
+        n=$_lv_n
+    else
+        for f in "$SPOOL"/watches/*.json; do [[ -f "$f" ]] || continue; [[ "$(jq -r 'if .retired == false then "live" else "x" end' "$f" 2>/dev/null)" == live ]] && n=$(( n + 1 )); done
+    fi
     printf '%s|active=%s\n' "$(_ledger_verdict)" "$n"
 }
 
@@ -1365,6 +1557,20 @@ _poll_once() {
         [[ "$umax" =~ ^[0-9]+$ ]] || { umax="$UNKNOWN_MAX"; _bad="$_bad unknown_max"; }
         [[ "$streak" =~ ^[0-9]+$ ]] || { streak=0; _bad="$_bad unknown_streak"; }
         [[ -n "$_bad" ]] && _log_event "$id" corrupt not-printed "non-numeric field(s):$_bad — defaults used"
+        # A long Slurm watch on the DEFAULT interval polls less often
+        # (your-org/nexus-code#2061): the interval grows to age/10 up to 300 s,
+        # plus a per-(watch, probe) jitter of up to min(15, interval/4) s, so N
+        # watches do not hit the chaperon in lockstep. An explicit --interval is
+        # never raised, and the first poll (last_probe 0) stays prompt. The 10,
+        # 300 and 15 are chosen constants.
+        if [[ "$kind" == slurm ]] && (( last > 0 )) \
+           && [[ "$(printf '%s' "$spec" | jq -r '.interval_explicit // false')" != true ]]; then
+            local _eff=$(( (now - added) / 10 )) _jm
+            (( _eff > 300 )) && _eff=300; (( _eff < interval )) && _eff=$interval
+            _jm=$(( _eff / 4 )); (( _jm > 15 )) && _jm=15
+            (( _jm > 0 )) && _eff=$(( _eff + $(printf '%s %s' "$id" "$last" | cksum | cut -d' ' -f1) % (_jm + 1) ))
+            (( now - last < _eff )) && continue
+        fi
         (( now - last < interval )) && continue
         # Inside a Slurm backoff window a slurm watch is not probed at all (and
         # its last_probe is not moved, so it is due the moment the window ends).
@@ -1466,12 +1672,14 @@ _poll_once() {
         if (( MUTED )); then _log_event "$id" "$new_state" muted "$detail"; (( resolve )) && _resolve_waits "$id" "$kind" "$target"; continue; fi
         if (( EMITTED >= SESSION_MAX_EVENTS )); then
             MUTED=1
-            # The event that TRIPPED the cap is itself undelivered: log it as
-            # MUTED so events.log holds every transition, printed or not.
-            _log_event "$id" "$new_state" muted "$detail"
+            # The transition that TRIPPED the cap rides inside the notice, so it
+            # is delivered and named (your-org/nexus-code#2035); later ones are
+            # logged `muted` and not delivered.
             (( resolve )) && _resolve_waits "$id" "$kind" "$target"
             _log_event dispatcher muted not-printed "session event cap $SESSION_MAX_EVENTS reached"
-            _emit "longjob-watch: MUTED — this session's event cap ($SESSION_MAX_EVENTS) is reached; further transitions are logged to $SPOOL/events.log but NOT delivered. Run monitor/longjob-watch.sh unmute to resume." || { EMIT_FAILURES=$(( EMIT_FAILURES + 1 )); STDOUT_CLOSED=1; }
+            if _emit "longjob-watch: MUTED — this session's event cap ($SESSION_MAX_EVENTS) is reached. The transition that tripped it (delivered here): $line  Further transitions are logged to $SPOOL/events.log but NOT delivered. Run monitor/longjob-watch.sh unmute to resume."; then printed=written
+            else printed=write-failed; EMIT_FAILURES=$(( EMIT_FAILURES + 1 )); STDOUT_CLOSED=1; fi
+            _log_event "$id" "$new_state" "$printed" "$detail"
             EMITTED=$(( EMITTED + 1 ))
             (( STDOUT_CLOSED )) && break
             continue
@@ -1567,6 +1775,22 @@ _resolve_waits() {
         slurm)    [[ -n "$WINDOW_NAME" && -x "$_lj_dir/declare-wait.sh" ]] && for k in slurm slurm-srun-async; do NEXUS_WORKER_WINDOW="$WINDOW_NAME" NEXUS_STATE_DIR="$STATE_DIR" "$_lj_dir/declare-wait.sh" --remove "$k" "$target" >/dev/null 2>&1 || true; done ;;
         asyncrun) [[ -n "$WINDOW_NAME" && -x "$_lj_dir/declare-wait.sh" ]] && NEXUS_WORKER_WINDOW="$WINDOW_NAME" NEXUS_STATE_DIR="$STATE_DIR" "$_lj_dir/declare-wait.sh" --remove asyncrun "$target" >/dev/null 2>&1 || true ;;
     esac
+    # …AND THE ONE PLACEHOLDER THIS WATCH WAS TOLD IT SUPERSEDES
+    # (your-org/nexus-code#1922). `add --supersedes syn-<hex>` recorded the
+    # pairing after seeing the row; the job it stands for is now terminal and
+    # the agent has been told, so the placeholder goes by the same remove path
+    # as the real id. EXACTLY that (kind, id): other `syn-` rows of the window
+    # may be other submissions still running. Terminal-only by the CALLER's
+    # gate (`resolve`, set only on a done/failed retirement), the same gate the
+    # real-id removal above relies on; expired/unknown/event-cap-without-a-
+    # verdict never reach this function, so the placeholder stays declared and
+    # the orphan-async backstop still has it.
+    local _sup _supk
+    _sup=$(_spec_get "$(_spec_path "$1")" .supersedes)
+    _supk=$(_spec_get "$(_spec_path "$1")" .supersedes_kind)
+    if [[ "$kind" == slurm && "$_sup" == syn-* && -n "$WINDOW_NAME" && -x "$_lj_dir/declare-wait.sh" ]]; then
+        NEXUS_WORKER_WINDOW="$WINDOW_NAME" NEXUS_STATE_DIR="$STATE_DIR" "$_lj_dir/declare-wait.sh" --remove "${_supk:-slurm}" "$_sup" >/dev/null 2>&1 || true
+    fi
     return 0
 }
 _bump_events() { local j; j=$(jq '.events=((.events // 0)+1)' "$1" 2>/dev/null) && _spec_write "$1" "$j"; }

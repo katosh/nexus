@@ -590,11 +590,35 @@ fi
 # holds this lock for its lifetime and is the authoritative gate; here
 # we only PROBE it so a doomed second start refuses immediately with an
 # actionable message instead of burning ~15s of config-sourcing before
-# main.sh refuses itself. A `--replace` has already terminated the prior
-# watcher above, releasing its flock, so this probe passes and
-# succession is unaffected.
+# main.sh refuses itself.
+#
+# A `--replace` that has reaped the prior watcher's WHOLE group does NOT
+# mean its flock is free (bundle 44, measured 2026-10-24 05:11): the lock
+# was still held 15 s later, the refusal named the dead pid 22462 as "a
+# cockpit in another sandbox", and the watcher stayed DOWN until a hand
+# restart. A flock outlives its holder through an fd leaked to a survivor
+# outside the group, or an NFS unlock in flight (the state dir is on the
+# filer). When the recorded holder is dead IN THIS pid namespace
+# (`release-pending`), wait for the release, bounded, instead of refusing:
+#   WATCHER_INSTANCE_RELEASE_WAIT  seconds (default 120; the incident's
+#                                  lock cleared within ~90 s)
+# A verdict that turns into anything else mid-wait (a live holder, another
+# namespace) refuses at once, exactly as before.
 INSTANCE_LOCK="$_nexus_root/monitor/.state/nexus-instance.lock"
 mkdir -p "$_nexus_root/monitor/.state" 2>/dev/null || true
+if _instance_holder=$(_nexus_instance_lock_live "$INSTANCE_LOCK") \
+   && [[ "$(_nexus_instance_lock_assess "$_instance_holder")" == release-pending ]]; then
+    _rel_wait="${WATCHER_INSTANCE_RELEASE_WAIT:-120}"
+    [[ "$_rel_wait" =~ ^[0-9]+$ ]] || _rel_wait=120
+    _rel_pid=$(_nexus_instance_lock_field "$_instance_holder" pid) || _rel_pid="?"
+    echo "launcher.sh: the instance lock is still held, but its recorded holder (pid ${_rel_pid}, this pid namespace) is DEAD — a release in flight; waiting up to ${_rel_wait}s for it" >&2
+    _rel_t0=$SECONDS _rel_rc=0
+    _instance_holder=$(_nexus_instance_lock_await_release "$INSTANCE_LOCK" "$_rel_wait") || _rel_rc=$?
+    if (( _rel_rc == 0 )); then
+        echo "launcher.sh: the instance lock was released after $(( SECONDS - _rel_t0 ))s — proceeding" >&2
+        _launch_audit "instance-lock-release-waited s=$(( SECONDS - _rel_t0 )) dead_holder=${_rel_pid}"
+    fi
+fi
 if _instance_holder=$(_nexus_instance_lock_live "$INSTANCE_LOCK"); then
     {
         echo "launcher.sh: REFUSING to spawn — another nexus cockpit holds the instance lock for this NEXUS_ROOT."

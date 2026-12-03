@@ -144,6 +144,10 @@ chmod +x "$WORK/bin/openssl"
 # accidentally returns the App JWT instead.
 cat > "$WORK/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+# Drain every `-H @<file>` header pipe (#1885): mint-token.sh writes the JWT
+# into a process substitution, and a pipe nobody reads makes its printf
+# fail EPIPE under load (`printf: write error: Broken pipe`).
+for _a in "$@"; do [[ "$_a" == @* ]] && cat -- "${_a#@}" >/dev/null 2>&1; done
 # Discard args; emit a fixed installation-token payload.
 printf '{"token":"ghs_testtoken123abc","expires_at":"2099-01-01T00:00:00Z"}'
 STUB
@@ -386,6 +390,10 @@ echo '=== #488: unparseable expires_at — token returned, cache skipped ==='
 clean_cache
 cat > "$WORK/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+# Drain every `-H @<file>` header pipe (#1885): mint-token.sh writes the JWT
+# into a process substitution, and a pipe nobody reads makes its printf
+# fail EPIPE under load (`printf: write error: Broken pipe`).
+for _a in "$@"; do [[ "$_a" == @* ]] && cat -- "${_a#@}" >/dev/null 2>&1; done
 printf '{"token":"ghs_testtoken123abc","expires_at":"not-a-date"}'
 STUB
 chmod +x "$WORK/bin/curl"
@@ -403,6 +411,10 @@ assert_eq "488/no-residue: zero cache tempfiles left" "$leftover" "0"
 # Restore the good curl stub for the remaining cases.
 cat > "$WORK/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+# Drain every `-H @<file>` header pipe (#1885): mint-token.sh writes the JWT
+# into a process substitution, and a pipe nobody reads makes its printf
+# fail EPIPE under load (`printf: write error: Broken pipe`).
+for _a in "$@"; do [[ "$_a" == @* ]] && cat -- "${_a#@}" >/dev/null 2>&1; done
 printf '{"token":"ghs_testtoken123abc","expires_at":"2099-01-01T00:00:00Z"}'
 STUB
 chmod +x "$WORK/bin/curl"
@@ -442,12 +454,20 @@ echo '=== #488: (control) a genuine mint FAILURE is still fatal (no false negati
 clean_cache
 cat > "$WORK/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+# Drain every `-H @<file>` header pipe (#1885): mint-token.sh writes the JWT
+# into a process substitution, and a pipe nobody reads makes its printf
+# fail EPIPE under load (`printf: write error: Broken pipe`).
+for _a in "$@"; do [[ "$_a" == @* ]] && cat -- "${_a#@}" >/dev/null 2>&1; done
 printf '{"message":"Bad credentials"}'
 STUB
 chmod +x "$WORK/bin/curl"
 out=$(env "${HAPPY_ENV[@]}" "$NEXUS/monitor/mint-token.sh" 2>"$WORK/err.txt"); rc=$?
 cat > "$WORK/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+# Drain every `-H @<file>` header pipe (#1885): mint-token.sh writes the JWT
+# into a process substitution, and a pipe nobody reads makes its printf
+# fail EPIPE under load (`printf: write error: Broken pipe`).
+for _a in "$@"; do [[ "$_a" == @* ]] && cat -- "${_a#@}" >/dev/null 2>&1; done
 printf '{"token":"ghs_testtoken123abc","expires_at":"2099-01-01T00:00:00Z"}'
 STUB
 chmod +x "$WORK/bin/curl"
@@ -578,6 +598,8 @@ mkdir -p "$WORK/bin1651"
 cat > "$WORK/bin1651/curl" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$REC"
+# Drain the JWT header pipe, as the stubs above do (#1885).
+for _a in "\$@"; do [[ "\$_a" == @* ]] && cat -- "\${_a#@}" >/dev/null 2>&1; done
 printf '{"token":"ghs_testtoken123abc","expires_at":"2099-01-01T00:00:00Z"}'
 STUB
 chmod +x "$WORK/bin1651/curl"
@@ -636,6 +658,14 @@ assert_eq       "#1652 U: a MALFORMED own config is refused (exit 2)"   "$rc" "2
 assert_eq       "#1652 U: no token on stdout"                           "$out" ""
 assert_eq       "#1652 U: the token exchange was never called"          "$rec" ""
 assert_contains "#1652 U: the refusal says the config cannot be read"   "$err" "cannot be read"
+# #1994 #2131: a non-ASCII byte in nexus.yml under LC_ALL=C (python 3.6 reads ASCII) is read, not exit 2.
+_mk_1651_tree "$T1651/U" u-org/u-repo 7005
+printf '# em dash \xe2\x80\x94 here\n' >> "$T1651/U/config/nexus.yml"
+LC_ALL=C mint1651 "$T1651/U" "$T1651/U"
+assert_eq       "#1994 V: non-ASCII config under LC_ALL=C mints (exit 0)" "$rc" "0"
+assert_contains "#1994 V: …from the U tree's installation"             "$rec" "installations/7005/"
+( . "$_test_dir/../_nexus-root.sh"; LC_ALL=C nexus_yml_unmapped "$T1651/U/config/nexus.yml" >/dev/null ); rc=$?
+assert_eq       "#2131 W: nexus_yml_unmapped reads non-ASCII under LC_ALL=C (a mapping: rc 1, not 2)" "$rc" "1"
 
 echo
 echo "=== summary: $PASS passed, $FAIL failed ==="

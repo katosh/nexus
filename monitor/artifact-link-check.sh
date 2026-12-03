@@ -54,7 +54,7 @@ alc_warn() {
     {
         printf 'WARNING (your-org/nexus-code#1856): %s links a claude.ai Artifact and carries NO nexus asset link.\n' "$where"
         printf '  A GitHub reader cannot open claude.ai Artifacts, so the deliverable is missing for them.\n'
-        printf '  Upload it as a nexus asset and link THAT:  monitor/ng upload <file> [--issue N]\n'
+        printf '  Upload it as a nexus asset and link THAT:  monitor/ng upload <file> --issue N\n'
         printf '  md, SVG and PNG render on GitHub; raw HTML does NOT, so ship an .md (or images) beside any HTML.\n'
         printf '  An Artifact link may stay as an optional extra, never as the only copy.\n'
     } >&2

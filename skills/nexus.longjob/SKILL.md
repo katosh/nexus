@@ -1,5 +1,5 @@
 ---
-description: "Being WOKEN when a long computation ends, fails, or does anything you asked to be told about — a Slurm job, a multi-hour local command, a pid, a file appearing/growing/matching, or any command's exit status — via the ONE host-armed plugin monitor every nexus session carries (monitor/longjob-watch.sh, `ng longjob`). Use when a job will outlive the 30-minute Monitor cap, when you are about to end a turn with work in flight, when `add` said NOT ARMED, or when you need to know what the watch does when it does NOT fire."
+description: "Being woken when a long computation ends or fails (Slurm job, local command, pid, file, exit status) via `ng longjob`. Use when a wait exceeds the 30-minute Monitor cap, before ending a turn with work in flight, or when `add` said NOT ARMED."
 ---
 
 # nexus.longjob — be woken by a long job
@@ -48,6 +48,16 @@ you deliberately fire-and-forget: `monitor/declare-no-wait.sh slurm <id>`
 first, and no watch is added. Manual form, for a job id you got some other
 way: `monitor/ng longjob add slurm:<jobid> --desc "…"`.
 
+**An ARRAY is watched as a SET, and its verdict is per row** (<your-org>/nexus-code#1629).
+`sacct -X` prints one row per task for an array id (plus one collapsed row for
+tasks still pending). The probe classifies EVERY row: while any row is pending
+or running the set is not terminal; once all are terminal it is FAILED if any
+row failed (or carries a state the probe does not know), and DONE only if every
+row is COMPLETED. So the first task finishing does not wake you, and a set with
+one failed task never reads DONE. To watch ONE task, add `slurm:<jobid>_<task>`.
+The same holds for a het job (`<jobid>+<n>`). Implemented in
+`monitor/longjob-probes.d/slurm.sh`.
+
 **Slurm state is not the whole truth** (<your-org>/nexus-code#1841). Two gaps,
 both measured here:
 
@@ -81,11 +91,18 @@ both measured here:
   a number: `unknown` while Slurm says the job is live, so the bounded retry
   rides out a torn write and then emits UNKNOWN naming the content.
 
+**No readable id, no wait** (<your-org>/nexus-code#2094). For `jid=$(sbatch --parsable …)`
+or a redirected submission the hook cannot read the id, so it records nothing
+and prints NOT ARMED: run `monitor/ng longjob add slurm:<jobid>` with the real
+id. `longjob-watch.sh rm syn-<hex>` clears a placeholder an older hook left.
+
+Slurm watches on the default interval poll every max(60 s, age/10), capped at 300 s, with a few seconds of jitter (an explicit `--interval` is never raised): the end of a job over ~50 min may be noticed up to ~5 min late.
+
 **Anything else — `add <kind>:<target>`:**
 
 | kind | target | terminal when |
 |---|---|---|
-| `slurm:` | job id `[--payload-rc FILE]` | sacct reports any terminal state, or FILE holds the payload's rc; UNKNOWN if never in accounting |
+| `slurm:` | job id `[--payload-rc FILE]` | EVERY sacct row is terminal (an array or het id is a SET: one row per task); FAILED if any row failed, DONE only if all COMPLETED; or FILE holds the payload's rc; UNKNOWN if never in accounting |
 | `asyncrun:` | async-run token | the runner wrote its status (`done` rc 0, `failed` otherwise, `failed\|died` if the pid vanished with no status) |
 | `pid:` | pid (start-time pinned at add) | the process is gone — **exit status NOT retained**; use `asyncrun:` when the rc matters |
 | `file:` | path, `--when exists\|grew\|match --pattern ERE [--fail-pattern ERE\|none]` | the predicate holds; for `match`, FAILED on a failure-arm line written after the add and before any success line (a default arm applies; `add` prints it) |
@@ -134,6 +151,25 @@ The one-shot `ng longjob probe` still reads the whole file unless you pass
 `--lines0 "$(wc -l < FILE)"`. A benign match costs one wake: re-add with a narrower
 `--fail-pattern`, or `--fail-pattern none` when you have a reason. Specs written
 before this arm existed keep no failure arm.
+
+**Wake discipline.**
+- **Arm the wake in the SAME call as the launch**, and name what will
+  re-invoke you before ending the turn. A consumption rule ("clear the wait
+  when you read the result") cannot reach a handle nothing watches.
+- **Never hand-roll a waiter on an async-run status file.** It holds
+  `rc=<n>` / `ended=<epoch>`; the word `terminal` belongs to `--status`
+  output, so `until grep -q '^terminal' status` never fires (nine such
+  waiters wedged for hours). Use `monitor/async-run.sh --await --token <t>
+  --timeout <s>` or this watch, and stop a backgrounded waiter with TaskStop.
+- **Never re-arm an await on a channel that can hold nothing** (a request
+  already replied): the heartbeat then proves only that you are alive.
+- **A "when X happens" plan step needs a watch armed when you write it.** A
+  deferred "joins when its store is served" went unnoticed for 38 h after
+  the link flipped. Add a file/readlink watch or a recurring check, and list
+  open triggers in the report's What Remains.
+- Orchestrator side: a worker idle "waiting on sub-agents" for more than
+  ~20 min gets a liveness check (last write per sub-agent); re-dispatch
+  from written state.
 
 ## What happens when the watch does NOT fire
 

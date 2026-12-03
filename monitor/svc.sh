@@ -52,6 +52,15 @@
 #                            reads STOPPED, not DOWN, until start/restart
 #   svc.sh restart <name>    stop + start, clears a stop request
 #                            (`restart watcher` uses launcher.sh --replace)
+#   svc.sh hold <name> --reason "<why>"
+#                            HOLD a service as it is: stops nothing, but no
+#                            automatic path (recovery, the watcher's restart,
+#                            version-restart) starts or restarts it, and
+#                            start/restart refuse (exit 77) without --force.
+#                            For a data-safety window; the row reads HELD.
+#   svc.sh release <name>    end a hold (starts nothing by itself)
+#   svc.sh lint              READ-ONLY: list registry rows whose workdir,
+#                            logfile or launch path is relative (exit 1)
 #   svc.sh --force <verb> <name>
 #                            override the cold-build guard. stop/restart of a
 #                            labsh service REFUSE while a uvx cold build is in
@@ -161,6 +170,8 @@ source "$_script_dir/bootstrap-recover.sh"
 # ONE definition of "a build is running" — see _labsh_build_evidence.sh.
 # shellcheck source=_labsh_build_evidence.sh
 source "$_script_dir/_labsh_build_evidence.sh" 2>/dev/null || true
+# Detached-cwd predicate for the status cell (your-org/nexus-code#1904).
+source "$_script_dir/_cwd_heal.sh" 2>/dev/null || true
 
 # The logged-out predicate (`_auth_hold_expiry_standing`, functions only) so
 # the orchestrator row can say LOGGED-OUT (your-org/nexus-code#1548 row E).
@@ -438,6 +449,7 @@ SVC_FQDN=''         # cached once per process: hostname -f can hit DNS
 SVC_LISTEN=''       # ss snapshot, refreshed at most once per frame
 SVC_LISTEN_FRESH=0  # render_status resets this each frame
 ORPHAN_N=0          # healthy-but-unsupervised rows in the current frame
+DETACHED_N=0        # supervisors on a detached cwd in the current frame (#1904)
 
 svc_fqdn() {
     [[ -n "$SVC_FQDN" ]] || SVC_FQDN=$(hostname -f 2>/dev/null || hostname)
@@ -870,9 +882,11 @@ term_geometry() {
     [[ "$c" =~ ^[0-9]+$ ]] || c=$(tput cols 2>/dev/null)
     [[ "$r" =~ ^[0-9]+$ ]] || r="${LINES:-}"
     [[ "$c" =~ ^[0-9]+$ ]] || c="${COLUMNS:-}"
-    if [[ -n "${TMUX:-}" ]]; then
-        [[ "$r" =~ ^[0-9]+$ ]] || r=$(tmux display-message -p '#{pane_height}' 2>/dev/null)
-        [[ "$c" =~ ^[0-9]+$ ]] || c=$(tmux display-message -p '#{pane_width}' 2>/dev/null)
+    # Pinned to the cockpit's own pane: an untargeted display-message reads the
+    # pane the attached client is viewing (#2016). No valid pane, no tmux tier.
+    if [[ -n "${TMUX:-}" && "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]]; then
+        [[ "$r" =~ ^[0-9]+$ ]] || r=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_height}' 2>/dev/null)
+        [[ "$c" =~ ^[0-9]+$ ]] || c=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_width}' 2>/dev/null)
     fi
     [[ "$r" =~ ^[0-9]+$ ]] && (( r >= 5 ))  || r=24
     [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 20 )) || c=80
@@ -1086,7 +1100,10 @@ build_footer() {
     fi
     if (( SVC_N == 0 )); then
         FOOT+=('')
-        if (( SVC_REGISTRY_UNREADABLE )); then
+        if (( SVC_REGISTRY_PENDING )); then
+            printf -v l '%sregistry: first read in flight%s (%s) — rows appear when it answers; this is NOT "no services"' \
+                "$C_Y" "$C_0" "$SERVICES_REGISTRY"
+        elif (( SVC_REGISTRY_UNREADABLE )); then
             printf -v l '%sREGISTRY NOT READABLE%s at %s — this is NOT "no services"; the list below is EMPTY because it could not be read' \
                 "$C_R" "$C_0" "$SERVICES_REGISTRY"
         else
@@ -1097,7 +1114,8 @@ build_footer() {
     fi
     if (( advertise && ! compact )); then
         FOOT+=('')
-        if _labsh_available; then
+        # The cockpit takes the prober's answer: a PATH walk can touch the filer.
+        if [[ "$SVC_LABSH" == 1 ]] || { [[ -z "$SVC_LABSH" ]] && _labsh_available; }; then
             printf -v l '%s%s: work-root JupyterLab, available but not activated — activate: monitor/jupyter-up.sh --root%s' \
                 "$C_DIM" "$ADVERTISED_JUPYTER" "$C_0"
         else
@@ -1182,22 +1200,524 @@ render_paged_rows() {
     fi
 }
 
+# --- probes and records (your-org/nexus-code#1938) ---------------------------
+#
+# MEASURED 2026-10-23 19:29 PDT on node03, load ~91, 22 services: ONE serial
+# `svc.sh status` render took 82.7 s. Summed over the rows: healthchecks 31 s
+# (tmpfs-guard 8.7 s on its own), the detached-cwd tree walk 33 s (demo-serve
+# alone 12.1 s: 38 nginx workers, each on a detached cwd), supervisor probes
+# 4.5 s, URL cells 5.0 s; the core rows 3.9 s and the registry read 1.3 s. After
+# the 18:16 mount repair one render passed 120 s. The cockpit read ONE key
+# between renders, so a keypress waited for a whole render and the operator saw
+# dead keys. Two changes follow from that:
+#   * every probe runs in its own JOB, several at once, and writes one RECORD
+#     to a cache directory on node-local tmp (never the project tree, which is
+#     the thing that is slow or being replaced). One slow or hung probe delays
+#     only its own row;
+#   * the renderer only READS records. `svc.sh status` waits for all jobs under
+#     ONE total deadline and renders what finished; an unfinished row says it
+#     did not finish, never DOWN. The cockpit's prober refreshes records in the
+#     background while the foreground repaints every second and answers a key
+#     at once.
+# A record is never shown as current past its bound: the row turns STALE and
+# names the verdict it last had and how old it is. The bound is printed in the
+# cockpit header, so "current" is a stated contract, not an impression.
+#
+#   SVC_STATUS_DEADLINE       total seconds `status` waits for every probe
+#                             (default: the per-row healthcheck bound + 25)
+#   SVC_PROBE_JOBS            probe jobs in flight at once (default 6)
+#   SVC_PROBE_INTERVAL        cockpit: seconds between two probes of one
+#                             service (default 30; the fs/core rows use
+#                             SVC_REFRESH)
+#   SVC_RESULT_STALE_SECONDS  cockpit: a service record older than this is
+#                             STALE (default 2 x interval + healthcheck bound)
+#   SVC_CORE_STALE_SECONDS    cockpit: the same for the fs and core rows (30)
+#   SVC_PROBE_HUNG_SECONDS    cockpit: a probe older than this stops holding a
+#                             slot (default 2 x healthcheck bound + 20)
+# _svc_int <var> <default>: keep <var> when it is a positive integer. No fork:
+# this runs on every svc.sh start, and startup is seconds at load ~90.
+_svc_int() { [[ "${!1:-}" =~ ^[1-9][0-9]*$ ]] || printf -v "$1" '%s' "$2"; }
+_svc_int SVC_STATUS_DEADLINE $(( SVC_STATUS_HEALTH_TIMEOUT + 25 ))
+_svc_int SVC_PROBE_JOBS 6
+_svc_int SVC_PROBE_INTERVAL 30
+_svc_int SVC_RESULT_STALE_SECONDS $(( 2 * SVC_PROBE_INTERVAL + SVC_STATUS_HEALTH_TIMEOUT ))
+_svc_int SVC_CORE_STALE_SECONDS 30
+# A probe job older than this is presumed HUNG (a check stuck in D state on
+# the filer): it keeps its key from being probed twice but stops holding one
+# of the SVC_PROBE_JOBS slots, so hung rows cannot starve the rest
+# (your-org/nexus-code#1947 item 3). Default: twice the healthcheck bound + 20.
+_svc_int SVC_PROBE_HUNG_SECONDS $(( 2 * SVC_STATUS_HEALTH_TIMEOUT + 20 ))
+_svc_int REFRESH 5
+
+SVC_US=$'\x1f'      # field separator inside a record: never in a name or a URL
+SVC_CACHE=''        # record directory; empty = collect synchronously (status)
+SVC_CACHE_MODE=''   # final (status: missing = did not finish) | live (cockpit)
+SVC_PROBER_PID=''
+SVC_REGISTRY_PENDING=0   # cockpit: the prober has not delivered the registry yet
+SVC_LABSH=''             # cockpit: labsh availability, measured by the prober
+
+# A directory for records that is NOT on the project tree. A detached or
+# read-only project mount is exactly when records must still be writable.
+_svc_cache_parent() {
+    local d
+    for d in "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-}" /tmp; do
+        [[ -n "$d" && -d "$d" && -w "$d" ]] || continue
+        [[ "$d" == "$NEXUS_ROOT" || "$d" == "$NEXUS_ROOT"/* ]] && continue
+        printf '%s' "$d"; return 0
+    done
+    return 1
+}
+
+_svc_key() { printf 'row-%s' "${1//[^A-Za-z0-9._-]/_}"; }
+
+# CLEAN <- $1 with every newline, TAB and separator turned into a space. A
+# variable, not stdout: this runs per field and must not fork.
+_svc_clean() { CLEAN="${1//$'\n'/ }"; CLEAN="${CLEAN//$'\t'/ }"; CLEAN="${CLEAN//$SVC_US/ }"; }
+
+# One serialized frame call: R (emit_row args), E (emit line) or V (a global).
+_svc_ser() {
+    local out="$1" a; shift
+    for a in "$@"; do _svc_clean "$a"; out+="$SVC_US$CLEAN"; done
+    printf '%s\n' "$out"
+}
+
+# The fs and core rows keep their renderers; the probe runs them with emit and
+# emit_row swapped for serializers, so the record replays exactly what the
+# renderer decided, colours included.
+_svc_probe_fs() {
+    ( emit_row() { _svc_ser R "$@"; }; emit() { _svc_ser E "$1"; }
+      render_fs_row
+      _svc_ser V SVC_FS_OK "$SVC_FS_OK" )
+}
+_svc_probe_core() {
+    ( emit_row() { _svc_ser R "$@"; }; emit() { _svc_ser E "$1"; }
+      render_core_rows
+      _svc_ser V WATCHER_DUP_N "$WATCHER_DUP_N" )
+}
+
+# One registry row: everything slow, nothing that paints. Prints
+# up<US>sup<US>flags<US>detail, flags from o (orphan), d (detached cwd), h (held).
+_svc_probe_row() {
+    local i="$1" name workdir launch health up sup detail='' flags=''
+    name="${SVC_NAME[$i]}"; workdir="${SVC_WORKDIR[$i]}"
+    launch="${SVC_LAUNCH[$i]}"; health="${SVC_HEALTH[$i]}"
+    SVC_LISTEN_FRESH=0
+    up=$(_svc_row_health "$workdir" "$health")
+    [[ "$up" == UNKNOWN ]] \
+        && detail="healthcheck did not finish within ${SVC_STATUS_HEALTH_TIMEOUT}s — health UNKNOWN, not DOWN (your-org/nexus-code#1601)"
+    # Health verdict feeds the supervisor cell so a dead pid record next
+    # to a passing healthcheck renders as `orphan`, never a bare `stale`.
+    sup="$(svc_supervisor "$name" "$launch" "$up")"
+    # A live supervisor launched moments ago whose service is not answering
+    # YET is STARTING, not DOWN — see SVC_STARTUP_GRACE_SECONDS above.
+    local _age=''
+    if [[ "$up" == DOWN && "$sup" == pid:* ]] \
+       && _age=$(_svc_supervisor_age "$name" "${sup#pid:}") \
+       && (( _age < SVC_STARTUP_GRACE_SECONDS )); then
+        up='STARTING'
+        detail="supervisor launched ${_age}s ago; healthcheck not passing yet — still STARTING, not DOWN; do not restart (reads DOWN after ${SVC_STARTUP_GRACE_SECONDS}s)"
+    fi
+    # The supervisor's liveness is part of service health, not a footnote to
+    # it. A daemon that outlived its wrapper is one crash away from a terminal
+    # outage: nothing will restart it. Reporting that as a plain green `UP` is
+    # what let nexus-remote-ssh sit unsupervised for ~19h and then die
+    # (your-org/your-nexus#265). Degrade the STATUS cell itself.
+    if [[ "$sup" == orphan ]]; then up='DEGRADED'; flags+=o; fi
+    local _nosup=''
+    # SERVING WITH NO SUPERVISOR RECORD AT ALL, though it HAD one
+    # (your-org/nexus-code#1926): a stop or restart removed the record while
+    # an escaped daemon kept answering, and this row read a plain UP with `-`.
+    # `<name>.pid.superseded` (written by every recovery launch) is the proof
+    # it was supervised, so a never-managed row is not flagged.
+    if [[ "$sup" == '-' && "$up" == UP && -e "$(_recover_pidfile "$name").superseded" ]]; then
+        up='DEGRADED'; sup='none'; flags+=o
+        _nosup="serving, but NO supervisor record although it had one — nothing will restart it when it dies. Re-supervise: monitor/svc.sh restart ${name}"
+    fi
+    # A SUPERVISOR ON A DETACHED CWD (your-org/nexus-code#1904). After a
+    # mount-guard repair its cwd is on the old, detached mount: getcwd()
+    # and git fail inside the service for the rest of its life, while its
+    # healthcheck (run in a fresh cwd) still passes. Not a green UP.
+    local _cwd_why=''
+    if [[ "$sup" == pid:* && ( "$up" == UP || "$up" == DEGRADED ) ]] \
+       && declare -F nexus_cwd_tree_reachable >/dev/null 2>&1 \
+       && ! _cwd_why=$(nexus_cwd_tree_reachable "${sup#pid:}") && [[ -n "$_cwd_why" ]]; then
+        up='DEGRADED'; flags+=d
+    fi
+    # DOWN because someone ran `svc.sh stop` is not an outage
+    # (your-org/nexus-code#1827): say so, in a colour that is not an alarm.
+    local _sdesc
+    if [[ "$up" == DOWN ]] && _sdesc=$(_svc_stop_request_desc "$name"); then
+        up='STOPPED'
+        detail="stopped by request ${_sdesc} — not an outage; auto-restart suspended until 'svc.sh start $name'"
+    fi
+    # A labsh JupyterLab service that is SERVING shows its reachable,
+    # tokened URL; everything else falls back to the healthcheck-
+    # derived endpoint. Keyed on the raw healthcheck, not the possibly
+    # degraded STATUS word — a DEGRADED service is still serving, and
+    # withholding its URL would help nobody.
+    # A non-serving row keeps a detail already set above (a hung check's
+    # "did not finish within" note); a serving one always shows its URL.
+    if [[ "$up" == UP || "$up" == DEGRADED || -z "$detail" ]]; then
+        detail=$(svc_detail_url "$workdir" "$health" "$up" "$name")
+    fi
+    # The missing-supervisor reason leads the cell (#1926); the URL follows.
+    [[ -n "$_nosup" ]] && detail="${_nosup}${detail:+ | $detail}"
+    # The detached-cwd reason LEADS the cell; the URL (still serving) follows.
+    if [[ -n "$_cwd_why" ]]; then
+        # Same mode normalisation as the watcher's tick (_service_health.sh).
+        local _cwm="${MONITOR_SERVICE_HEALTH_DETACHED_CWD:-stale}"
+        case "$_cwm" in all|off) ;; 0) _cwm=off ;; *) _cwm=stale ;; esac
+        if [[ "$_cwm" == off || ( "$_cwm" == stale && "${_cwd_why%%:*}" == 'cwd detached' ) ]]; then
+            detail="${_cwd_why}; NOT auto-restarted (remedy: a cd-by-path in its own loop, or svc.sh restart ${name})${detail:+ | $detail}"
+        else
+            detail="${_cwd_why}; an auto-restart row is restarted by the watcher (by hand: svc.sh restart ${name})${detail:+ | $detail}"
+        fi
+    fi
+    # An operator HOLD (#1938) leads the cell whatever the state: it is the
+    # one thing that explains why nothing automatic will act on this row.
+    local _hdesc
+    if _hdesc=$(_recover_hold_desc "$name"); then
+        flags+=h
+        if [[ "$up" == DOWN ]]; then
+            up='HELD'
+            detail="held ${_hdesc} — nothing automatic starts it; 'svc.sh release $name' ends the hold"
+        else
+            detail="HELD ${_hdesc} — no automatic start or restart; 'svc.sh release $name' ends the hold${detail:+ | $detail}"
+        fi
+    fi
+    _svc_ser "$up" "$sup" "${flags:--}" "$detail"
+}
+
+# Run one probe as a background job that publishes its record atomically.
+# Line 1 of every record is the time its probe STARTED (epoch seconds), not
+# when it finished: a job whose healthcheck answered at once and whose cwd
+# walk then blocked for minutes carries a verdict as old as its start, and
+# must age, and turn STALE, from there. A record appears whole or not at all
+# (temp file + rename in the same directory).
+_svc_spawn_job() {   # <dir> <key> [row-index]
+    local dir="$1" key="$2" idx="${3:-}"
+    (
+        trap - EXIT INT TERM WINCH
+        exec </dev/null 2>/dev/null
+        printf -v t0 '%(%s)T' -1
+        tmp="$dir/.tmp.$key.$BASHPID"
+        {
+            case "$key" in
+                fs)    _svc_probe_fs ;;
+                core)  _svc_probe_core ;;
+                row-*) _svc_probe_row "$idx" ;;
+            esac
+        } > "$tmp.body"
+        { printf '%s\n' "$t0"; cat "$tmp.body"; } > "$tmp" && mv -f "$tmp" "$dir/res.$key"
+        rm -f "$tmp.body" "$dir/run.$key"
+    ) &
+}
+
+# kill(2) only a job this shell started and that is still ours: the parent
+# pid is checked, so a recycled pid is never signalled.
+_svc_kill_own_job() {
+    local pid="$1" st=()
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    { read -r -a st < "/proc/$pid/stat"; } 2>/dev/null || return 0
+    [[ "${st[3]:-}" == "$BASHPID" ]] || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+}
+
+# `status`: every probe in parallel (at most SVC_PROBE_JOBS at once), under
+# ONE total deadline. Completion is read from the record itself, never from
+# kill -0 on a pid that may already be reaped and recycled. Jobs still
+# running at the deadline are stopped and their rows render as unfinished.
+_svc_collect_all() {   # <dir>
+    local dir="$1" i k t0 now next=0
+    local -a keys=(fs core) idxs=('' '')
+    local -A pid_of=()
+    for (( i=1; i<=SVC_N; i++ )); do keys+=("$(_svc_key "${SVC_NAME[$i]}")"); idxs+=("$i"); done
+    printf -v t0 '%(%s)T' -1
+    while :; do
+        for k in "${!pid_of[@]}"; do
+            [[ -e "$dir/res.$k" ]] && unset "pid_of[$k]"
+        done
+        while (( next < ${#keys[@]} && ${#pid_of[@]} < SVC_PROBE_JOBS )); do
+            _svc_spawn_job "$dir" "${keys[$next]}" "${idxs[$next]}"
+            pid_of[${keys[$next]}]=$!
+            next=$(( next + 1 ))
+        done
+        (( next >= ${#keys[@]} && ${#pid_of[@]} == 0 )) && break
+        printf -v now '%(%s)T' -1
+        (( now - t0 >= SVC_STATUS_DEADLINE )) && break
+        sleep 0.1
+    done
+    for k in "${!pid_of[@]}"; do _svc_kill_own_job "${pid_of[$k]}"; done
+}
+
+# Remove a cockpit record directory, retried. A probe job CAN publish between
+# rm's scan and its rmdir, and rmdir then fails ENOTEMPTY and the directory
+# leaks (your-org/nexus-code#1959: 1 run in 40 of test-svc on the quit path,
+# which had no retry). Once the directory is gone every later publish fails
+# with ENOENT, so a second pass after the in-flight publish lands is enough;
+# five bound it. Refuses any path that is not a cockpit record directory.
+_svc_rm_records() {   # <dir> <seconds between passes>
+    local dir="$1" i
+    [[ "$dir" == */svc-cockpit.* ]] || return 0
+    for i in 1 2 3 4 5; do
+        rm -rf -- "$dir" 2>/dev/null
+        [[ -e "$dir" ]] || return 0
+        sleep "$2"
+    done
+}
+
+# The cockpit's background prober. Re-reads the registry every REFRESH and
+# hands it to the foreground as a record; keeps at most SVC_PROBE_JOBS probes
+# in flight; re-probes a service once its record is SVC_PROBE_INTERVAL old (the
+# fs/core rows every REFRESH); never starts a second probe for a key whose
+# first is still running, so a hung probe cannot stack. Exits when the cockpit
+# is gone (it is re-parented the moment its owner dies, even by SIGKILL).
+_svc_prober() {   # <dir> <owner-pid>
+    trap - EXIT INT TERM WINCH
+    # The cockpit's pane closing HUPs its whole process group, this prober
+    # included, BEFORE the owner check below can see the cockpit gone. Ignore
+    # HUP: the check fires within a second and removes the record directory,
+    # which nobody else will once the cockpit died without its EXIT trap.
+    trap '' HUP
+    local dir="$1" owner="$2" now last_reg=0 force i k ts running iv rf rr=0
+    local -a st=() keys=() idxs=() run=()
+    while :; do
+        { read -r -a st < "/proc/$BASHPID/stat"; } 2>/dev/null || st=()
+        if [[ "${st[3]:-}" != "$owner" ]]; then
+            # The cockpit is gone without its EXIT trap (SIGKILL): nobody else
+            # will remove the record directory.
+            _svc_rm_records "$dir" 1
+            exit 0
+        fi
+        printf -v now '%(%s)T' -1
+        force=0
+        if [[ -e "$dir/refresh" ]]; then force=1; rm -f "$dir/refresh"; fi
+        if (( force || now - last_reg >= REFRESH )); then
+            load_services
+            {
+                printf '#unreadable=%s labsh=%s\n' "$SVC_REGISTRY_UNREADABLE" \
+                    "$(_labsh_available && echo 1 || echo 0)"
+                for (( i=1; i<=SVC_N; i++ )); do
+                    printf '%s\t%s\t%s\t%s\t%s\n' "${SVC_NAME[$i]}" "${SVC_WORKDIR[$i]}" \
+                        "${SVC_LAUNCH[$i]}" "${SVC_HEALTH[$i]}" "${SVC_LOG[$i]}"
+                done
+            } > "$dir/.reg.tmp" && mv -f "$dir/.reg.tmp" "$dir/reg.tsv"
+            last_reg=$now
+        fi
+        keys=(fs core) idxs=('' '')
+        for (( i=1; i<=SVC_N; i++ )); do keys+=("$(_svc_key "${SVC_NAME[$i]}")"); idxs+=("$i"); done
+        # A run marker names a live job only while its pid still has the
+        # start time recorded at launch; anything else is a finished job. A
+        # live job past SVC_PROBE_HUNG_SECONDS keeps its marker (its key is not
+        # probed twice) but no longer holds a slot.
+        running=0
+        for rf in "$dir"/run.*; do
+            [[ -e "$rf" ]] || continue
+            run=(); read -r -a run < "$rf" 2>/dev/null
+            st=(); { read -r -a st < "/proc/${run[0]:-0}/stat"; } 2>/dev/null
+            if [[ -n "${run[1]:-}" && "${st[21]:-}" == "${run[1]}" ]]; then
+                [[ "${run[2]:-}" =~ ^[0-9]+$ ]] && (( now - run[2] > SVC_PROBE_HUNG_SECONDS )) && continue
+                running=$(( running + 1 ))
+            else
+                rm -f "$rf"
+            fi
+        done
+        # ROUND-ROBIN, starting after the last key launched (#1947 item 3): a
+        # fixed scan order let whatever came first (fs and core, due every
+        # REFRESH) take every free slot, so the rows behind them were never
+        # probed and went STALE once slots were scarce.
+        local nk=${#keys[@]} j last=-1
+        for (( j = 0; j < nk; j++ )); do
+            i=$(( (rr + j) % nk ))
+            k=${keys[$i]}
+            [[ -e "$dir/run.$k" ]] && continue
+            (( running < SVC_PROBE_JOBS )) || break
+            ts=0; [[ -r "$dir/res.$k" ]] && read -r ts < "$dir/res.$k"
+            [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+            iv=$SVC_PROBE_INTERVAL; [[ "$k" == fs || "$k" == core ]] && iv=$REFRESH
+            (( force || now - ts >= iv )) || continue
+            _svc_spawn_job "$dir" "$k" "${idxs[$i]}"
+            st=(); { read -r -a st < "/proc/$!/stat"; } 2>/dev/null
+            printf '%s %s %s\n' "$!" "${st[21]:-x}" "$now" > "$dir/run.$k"
+            running=$(( running + 1 ))
+            last=$i
+        done
+        (( last >= 0 )) && rr=$(( (last + 1) % nk ))
+        sleep 1
+    done
+}
+
+# Cockpit foreground: the registry as the prober last read it. Reads node-local
+# tmp only, so a hung filer cannot stall the render or the key loop.
+_svc_load_cached_registry() {
+    local f="$SVC_CACHE/reg.tsv" head name workdir launch health log
+    [[ -r "$f" ]] || { SVC_REGISTRY_PENDING=1; return 0; }
+    SVC_REGISTRY_PENDING=0
+    SVC_NAME=() SVC_WORKDIR=() SVC_LAUNCH=() SVC_HEALTH=() SVC_LOG=()
+    SVC_N=0
+    {
+        read -r head
+        [[ "$head" == *unreadable=1* ]] && SVC_REGISTRY_UNREADABLE=1 || SVC_REGISTRY_UNREADABLE=0
+        [[ "$head" == *labsh=1* ]] && SVC_LABSH=1 || SVC_LABSH=0
+        while IFS=$'\t' read -r name workdir launch health log; do
+            [[ -n "$name" ]] || continue
+            SVC_N=$(( SVC_N + 1 ))
+            SVC_NAME[$SVC_N]="$name"; SVC_WORKDIR[$SVC_N]="$workdir"
+            SVC_LAUNCH[$SVC_N]="$launch"; SVC_HEALTH[$SVC_N]="$health"; SVC_LOG[$SVC_N]="$log"
+        done
+    } < "$f"
+}
+
+# REC_TS / REC_AGE / REC_RUN for <key>: the record's probe start time and age
+# (both empty when there is no record) and, in the cockpit, how long its
+# current probe has been running (empty when none is).
+_svc_rec_info() {
+    local key="$1" now="$2" run=()
+    REC_TS='' REC_AGE='' REC_RUN=''
+    if [[ -r "$SVC_CACHE/res.$key" ]]; then
+        read -r REC_TS < "$SVC_CACHE/res.$key"
+        [[ "$REC_TS" =~ ^[0-9]+$ ]] && REC_AGE=$(( now - REC_TS )) || REC_TS=''
+    fi
+    if [[ -r "$SVC_CACHE/run.$key" ]]; then
+        read -r -a run < "$SVC_CACHE/run.$key"
+        [[ "${run[2]:-}" =~ ^[0-9]+$ ]] && REC_RUN=$(( now - run[2] ))
+    fi
+}
+
+# The words a probe that has not answered gets, by mode. NEVER `DOWN`: a probe
+# that did not finish says nothing about the service.
+_svc_no_record() {   # <what> -> NOREC_UP / NOREC_DETAIL
+    if [[ "$SVC_CACHE_MODE" == final ]]; then
+        NOREC_UP='UNKNOWN'
+        NOREC_DETAIL="$1 did not finish within the ${SVC_STATUS_DEADLINE}s status deadline — UNKNOWN, not DOWN"
+    else
+        NOREC_UP='PENDING'
+        NOREC_DETAIL="first $1 in flight${REC_RUN:+ for ${REC_RUN}s} — no result yet"
+    fi
+}
+_svc_stale_note() {   # <age> -> STALE_NOTE
+    STALE_NOTE="result is $(fmt_age "$1") old (bound ${2}s)"
+    if [[ -n "$REC_RUN" ]]; then
+        STALE_NOTE+=", its probe has been running $(fmt_age "$REC_RUN")"
+    else
+        STALE_NOTE+=", no probe running"
+    fi
+}
+
+# Replay a serialized fs/core record. Stale: every row turns STALE and keeps
+# its last verdict in DETAIL.
+_svc_replay() {   # <file> <stale-note or empty>
+    local f="$1" stale="$2" line tag first=1
+    local -a a=()
+    while IFS= read -r line; do
+        (( first )) && { first=0; continue; }    # line 1: probe start time
+        tag="${line%%"$SVC_US"*}"
+        case "$tag" in
+            R)  IFS="$SVC_US" read -r -a a <<<"${line#R"$SVC_US"}"
+                # The gutter is the foreground's state, not the probe's.
+                a[0]=' '; [[ "${a[2]:-}" == watcher && "$SVC_FOLLOW" == watcher ]] && a[0]='>'
+                [[ "${a[2]:-}" == fs ]] && a[0]=''
+                if [[ -n "$stale" ]]; then
+                    a[7]="${stale} — last: ${a[4]:-?}${a[7]:+ | ${a[7]}}"
+                    a[3]="$C_Y"; a[4]='STALE'
+                fi
+                emit_row "${a[0]}" "${a[1]:-}" "${a[2]:-}" "${a[3]:-}" "${a[4]:-}" \
+                    "${a[5]:-}" "${a[6]:-}" "${a[7]:-}" ;;
+            E)  emit "${line#E"$SVC_US"}" ;;
+            V)  IFS="$SVC_US" read -r -a a <<<"${line#V"$SVC_US"}"
+                case "${a[0]:-}" in
+                    SVC_FS_OK)     [[ "${a[1]:-}" =~ ^[01]$ ]] && SVC_FS_OK="${a[1]}" ;;
+                    WATCHER_DUP_N) [[ "${a[1]:-}" =~ ^[0-9]+$ ]] && WATCHER_DUP_N="${a[1]}" ;;
+                esac ;;
+        esac
+    done < "$f"
+}
+
+# fs or core: replay its record, or say why there is none.
+_svc_emit_fragment() {   # <key> <now>
+    local key="$1" now="$2"
+    _svc_rec_info "$key" "$now"
+    if [[ -n "$REC_TS" ]]; then
+        local note=''
+        if [[ "$SVC_CACHE_MODE" == live ]] && (( REC_AGE > SVC_CORE_STALE_SECONDS )); then
+            _svc_stale_note "$REC_AGE" "$SVC_CORE_STALE_SECONDS"; note=$STALE_NOTE
+        fi
+        _svc_replay "$SVC_CACHE/res.$key" "$note"
+        return
+    fi
+    if [[ "$key" == fs ]]; then
+        _svc_no_record 'filesystem probe'
+        # Not established is not OK: `status` exits non-zero on it.
+        SVC_FS_OK=0
+        emit_row '' '' 'fs' "$C_Y" "$NOREC_UP" "$C_0" '' "$NOREC_DETAIL — every row below is unverified"
+    else
+        _svc_no_record 'watcher/orchestrator probe'
+        emit_row ' ' '0' 'watcher' "$C_Y" "$NOREC_UP" "$C_DIM" '-' "$NOREC_DETAIL"
+    fi
+}
+
+_svc_word_colors() {   # <up> <sup> -> UPC / SUPC
+    case "$1" in
+        UP)      UPC="$C_G" ;;
+        DOWN)    UPC="$C_R" ;;
+        STOPPED) UPC="$C_DIM" ;;
+        *)       UPC="$C_Y" ;;   # UNKNOWN STARTING DEGRADED HELD STALE PENDING
+    esac
+    case "$2" in
+        pid:*)  SUPC="$C_G" ;;
+        stale)  SUPC="$C_R" ;;
+        orphan) SUPC="$C_Y" ;;
+        *)      SUPC="$C_DIM" ;;
+    esac
+}
+
+# render_status — one frame. Without a record directory (`status`, and every
+# sourced caller) it collects all records first, in parallel, under
+# SVC_STATUS_DEADLINE; the cockpit points SVC_CACHE at its prober's records
+# and renders whatever is there.
 render_status() {
+    if [[ -n "$SVC_CACHE" ]]; then
+        _svc_render_frame
+        return
+    fi
+    local parent dir
+    if ! parent=$(_svc_cache_parent) || ! dir=$(mktemp -d "$parent/svc-status.XXXXXX" 2>/dev/null); then
+        echo "svc.sh: no writable node-local directory for probe records (XDG_RUNTIME_DIR, TMPDIR, /tmp)" >&2
+        return 1
+    fi
+    SVC_CACHE="$dir" SVC_CACHE_MODE=final
+    _svc_collect_all "$dir"
+    _svc_render_frame
+    SVC_CACHE='' SVC_CACHE_MODE=''
+    rm -rf -- "${dir:?}"
+}
+
+_svc_render_frame() {
     FRAME=''
     FRAME_COST=0
-    SVC_LISTEN_FRESH=0   # re-snapshot listening sockets once per frame
     (( INPLACE )) && term_geometry
-    local l i
-    printf -v l '%snexus service cockpit%s  %s%s%s' \
-        "$C_B" "$C_0" "$C_DIM" "$(date '+%Y-%m-%d %H:%M:%S')" "$C_0"
+    local l i now
+    printf -v now '%(%s)T' -1
+    printf -v l '%snexus service cockpit%s  %s%(%Y-%m-%d %H:%M:%S)T%s' \
+        "$C_B" "$C_0" "$C_DIM" -1 "$C_0"
     emit "$l"
     printf -v l '%sregistry: %s%s' "$C_DIM" "$SERVICES_REGISTRY" "$C_0"
     emit "$l"
+    if [[ "$SVC_CACHE_MODE" == live ]]; then
+        if [[ -n "$SVC_PROBER_PID" ]] && kill -0 "$SVC_PROBER_PID" 2>/dev/null; then
+            printf -v l '%sprobed in the background: services every %ss, core every %ss; a result older than %ss (core %ss) reads STALE%s' \
+                "$C_DIM" "$SVC_PROBE_INTERVAL" "$REFRESH" "$SVC_RESULT_STALE_SECONDS" "$SVC_CORE_STALE_SECONDS" "$C_0"
+        else
+            printf -v l '%sthe background prober is NOT running — every row will go STALE; quit and relaunch the cockpit%s' "$C_R" "$C_0"
+        fi
+        emit "$l"
+    fi
     emit ''
 
     # Live row wins: advertise only while no real registry row exists.
     local advertise_jupyter=0
     _jupyter_root_registered || advertise_jupyter=1
+    (( SVC_REGISTRY_PENDING )) && advertise_jupyter=0
 
     # Name column width across core + registry + advertised rows.
     ROW_W=12   # fits 'orchestrator'
@@ -1214,77 +1734,45 @@ render_status() {
     emit "$l"
 
     # Truth first. A read-only filesystem invalidates every row below.
-    render_fs_row
-    render_core_rows
+    SVC_FS_OK=1 WATCHER_DUP_N=0
+    _svc_emit_fragment fs "$now"
+    _svc_emit_fragment core "$now"
 
     # Registry rows pre-render into R_* (text / physical-line cost /
     # needs-attention) so the height budget can decide what to show.
-    # Attention = failing healthcheck OR a dead supervisor record (`stale`
-    # or `orphan`) — all mean an operator should look, so none may ever hide.
-    ORPHAN_N=0
+    # Attention = anything but a current UP under a live supervisor: a failing
+    # healthcheck, a dead supervisor record (`stale` or `orphan`), a hold, or
+    # a record that is missing or STALE — all mean an operator should look,
+    # so none may ever hide.
+    ORPHAN_N=0; DETACHED_N=0
     local -a R_TXT=() R_COST=() R_ATT=()
-    local name workdir launch health up upc sup supc detail gut
+    local name key up sup flags detail gut ts
     for (( i=1; i<=SVC_N; i++ )); do
-        name="${SVC_NAME[$i]}"; workdir="${SVC_WORKDIR[$i]}"
-        launch="${SVC_LAUNCH[$i]}"; health="${SVC_HEALTH[$i]}"
-        detail=''
-        case "$(_svc_row_health "$workdir" "$health")" in
-            UP)      up='UP';      upc="$C_G" ;;
-            UNKNOWN) up='UNKNOWN'; upc="$C_Y"
-                     detail="healthcheck did not finish within ${SVC_STATUS_HEALTH_TIMEOUT}s — health UNKNOWN, not DOWN (your-org/nexus-code#1601)" ;;
-            *)       up='DOWN';    upc="$C_R" ;;
-        esac
-        # Health verdict feeds the supervisor cell so a dead pid record next
-        # to a passing healthcheck renders as `orphan`, never a bare `stale`.
-        sup="$(svc_supervisor "$name" "$launch" "$up")"
-        # A live supervisor launched moments ago whose service is not answering
-        # YET is STARTING, not DOWN — see SVC_STARTUP_GRACE_SECONDS above.
-        local _age=''
-        if [[ "$up" == DOWN && "$sup" == pid:* ]] \
-           && _age=$(_svc_supervisor_age "$name" "${sup#pid:}") \
-           && (( _age < SVC_STARTUP_GRACE_SECONDS )); then
-            up='STARTING'; upc="$C_Y"
-            detail="supervisor launched ${_age}s ago; healthcheck not passing yet — still STARTING, not DOWN; do not restart (reads DOWN after ${SVC_STARTUP_GRACE_SECONDS}s)"
+        name="${SVC_NAME[$i]}"; key=$(_svc_key "$name")
+        _svc_rec_info "$key" "$now"
+        up='' sup='-' flags='-' detail=''
+        if [[ -n "$REC_TS" ]]; then
+            { read -r ts; IFS="$SVC_US" read -r up sup flags detail; } < "$SVC_CACHE/res.$key"
         fi
-        case "$sup" in
-            pid:*)  supc="$C_G" ;;
-            stale)  supc="$C_R" ;;
-            orphan)
-                # The supervisor's liveness is part of service health, not a
-                # footnote to it. A daemon that outlived its wrapper is one
-                # crash away from a terminal outage: nothing will restart it.
-                # Reporting that as a plain green `UP` is what let
-                # nexus-remote-ssh sit unsupervised for ~19h and then die
-                # (your-org/your-nexus#265). Degrade the STATUS cell itself.
-                supc="$C_Y"; up='DEGRADED'; upc="$C_Y"
-                ORPHAN_N=$(( ORPHAN_N + 1 ))
-                ;;
-            *)      supc="$C_DIM" ;;
-        esac
-        # DOWN because someone ran `svc.sh stop` is not an outage
-        # (your-org/nexus-code#1827): say so, in a colour that is not an alarm.
-        local _sdesc
-        if [[ "$up" == DOWN ]] && _sdesc=$(_svc_stop_request_desc "$name"); then
-            up='STOPPED'; upc="$C_DIM"
-            detail="stopped by request ${_sdesc} — not an outage; auto-restart suspended until 'svc.sh start $name'"
+        if [[ -z "$up" ]]; then
+            _svc_no_record 'probe'
+            up="$NOREC_UP" sup='-' flags='-' detail="$NOREC_DETAIL"
+        elif [[ "$SVC_CACHE_MODE" == live ]] && (( REC_AGE > SVC_RESULT_STALE_SECONDS )); then
+            _svc_stale_note "$REC_AGE" "$SVC_RESULT_STALE_SECONDS"
+            detail="${STALE_NOTE} — last: ${up}${detail:+ | $detail}"
+            up='STALE'
+        else
+            [[ "$flags" == *o* ]] && ORPHAN_N=$(( ORPHAN_N + 1 ))
+            [[ "$flags" == *d* ]] && DETACHED_N=$(( DETACHED_N + 1 ))
         fi
-        # A labsh JupyterLab service that is SERVING shows its reachable,
-        # tokened URL; everything else falls back to the healthcheck-
-        # derived endpoint. Keyed on the raw healthcheck, not the possibly
-        # degraded STATUS word — a DEGRADED service is still serving, and
-        # withholding its URL would help nobody.
-        # A non-serving row keeps a detail already set above (a hung check's
-        # "did not finish within" note); a serving one always shows its URL.
-        if [[ "$up" == UP || "$up" == DEGRADED || -z "$detail" ]]; then
-            detail=$(svc_detail_url "$workdir" "$health" "$up" "$name")
-        fi
+        _svc_word_colors "$up" "$sup"
         gut=' '; [[ "$SVC_FOLLOW" == "$name" ]] && gut='>'
-        format_row "$gut" "$i" "$name" "$upc" "$up" "$supc" "$sup" "$detail"
+        format_row "$gut" "$i" "$name" "$UPC" "$up" "$SUPC" "$sup" "$detail"
         R_TXT[$i]="$ROW"
         line_cost "$ROW"; R_COST[$i]=$COST
-        # STOPPED stays pinned too: a service held down on purpose is
+        # STOPPED and HELD stay pinned too: a service held down on purpose is
         # something to keep in view, and the pager labels hidden rows "UP".
-        if [[ "$up" != UP || "$sup" == stale || "$sup" == orphan ]]; then
+        if [[ "$up" != UP || "$sup" == stale || "$sup" == orphan || "$flags" == *h* ]]; then
             R_ATT[$i]=1
         else
             R_ATT[$i]=0
@@ -1323,6 +1811,10 @@ render_status() {
         emit "$(printf '%s ! %d service(s) DEGRADED/orphan: still serving, but the supervisor is DEAD — nothing will restart them. Reconcile: monitor/svc.sh restart <name>%s' \
             "$C_Y" "$ORPHAN_N" "$C_0")"
     fi
+    if (( DETACHED_N > 0 )); then
+        emit "$(printf '%s ! %d service(s) DEGRADED/cwd: their working directory is on a mount the sandbox replaced or a read-only one (git/getcwd or relative writes fail). The watcher restarts a READ-ONLY or deleted one; a merely detached one is reported only. By hand: monitor/svc.sh restart <name>%s' \
+            "$C_Y" "$DETACHED_N" "$C_0")"
+    fi
 
     for l in "${FOOT[@]}"; do emit "$l"; done
     MSG=''
@@ -1339,6 +1831,26 @@ _cockpit_sigint() { exit 130; }
 
 _cockpit_cleanup() {
     [[ -n "${SVC_LOG_PANE:-}" ]] && tmux kill-pane -t "$SVC_LOG_PANE" 2>/dev/null
+    # The prober is this shell's own child (its pid was recorded at spawn);
+    # its probe jobs finish inside their own bounds. The record directory is
+    # node-local tmp that only this cockpit uses.
+    #
+    # WAIT for the prober before removing, bounded at 2 s (your-org/nexus-code#1959):
+    # a prober still running after the kill can spawn a job or write a record
+    # behind the rm. Alive = still our child and not yet a zombie; `kill -0`
+    # cannot tell, because it succeeds on a zombie. Then remove with the same
+    # retry as the SIGKILL path, for a job already in flight when we quit.
+    local _st=() _i
+    if [[ -n "${SVC_PROBER_PID:-}" ]]; then
+        kill "$SVC_PROBER_PID" 2>/dev/null
+        for (( _i = 0; _i < 40; _i++ )); do
+            _st=(); { read -r -a _st < "/proc/$SVC_PROBER_PID/stat"; } 2>/dev/null
+            [[ "${_st[3]:-}" == "$$" && "${_st[2]:-}" != Z ]] || break
+            sleep 0.05
+        done
+    fi
+    [[ -d "${SVC_CACHE:-}" ]] && _svc_rm_records "$SVC_CACHE" 0.2
+    printf '\033[?2004l'   # bracketed paste off (see init_term)
     tput rmcup 2>/dev/null || true
     tput cnorm 2>/dev/null || true
     printf '\n'
@@ -1355,6 +1867,12 @@ init_term() {
     # keeps the primary screen clean on terminals without it.
     tput smcup 2>/dev/null || true
     tput civis 2>/dev/null || true
+    # Ask the terminal to BRACKET pastes (ESC[200~ ... ESC[201~). tmux honours
+    # the request per pane, and `paste-buffer -p` (what paste-followup.sh uses)
+    # then marks the paste, so even a one-character paste is recognisable.
+    # The key reader below does not depend on it: an unbracketed paste is
+    # still caught as a burst (your-org/nexus-code#2016).
+    printf '\033[?2004h'
     clear 2>/dev/null || true
     trap '_cockpit_cleanup' EXIT
     trap '_cockpit_sigint' INT TERM
@@ -1386,7 +1904,7 @@ follow_log() {
         return
     fi
     if [[ -n "${TMUX:-}" ]] && command -v tmux >/dev/null 2>&1; then
-        _follow_split "$name" "${files[@]}"
+        _follow_split "$name" "${files[@]}" || return
     else
         _follow_inline "$name" "${files[@]}"
     fi
@@ -1397,25 +1915,67 @@ follow_log() {
 # cockpit. Titling via select-pane would STEAL focus (select-pane -T
 # also activates the target), so the restore to the previously active
 # pane is part of the title helper.
+#
+# EVERY tmux call here names the COCKPIT'S OWN pane (your-org/nexus-code#2016).
+# Without `-t`, tmux resolves "the current window" from the CLIENT, i.e. the
+# window the operator happens to be VIEWING, not the window this cockpit runs
+# in. On 2026-11-11 a 772-char paste typed into the cockpit drained as
+# keystrokes; each digit split whatever window the operator had open
+# (orchestrator, aws-backup, a skeptic) and the reuse check, which listed the
+# CURRENT window's panes, never found its earlier split again, so it split
+# once more on every follow key: more than 7 stray log panes. $TMUX_PANE is set
+# by tmux for the pane's own process tree and does not move with the client.
+_cockpit_own_pane() {
+    [[ "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] || return 1
+    printf '%s' "$TMUX_PANE"
+}
+
 _set_pane_title() {
-    local pane="$1" title="$2" cur
-    cur=$(tmux display-message -p '#{pane_id}' 2>/dev/null)
+    local pane="$1" title="$2" own cur
+    own=$(_cockpit_own_pane) || return 0
+    # The pane that was active IN THE COCKPIT'S WINDOW, so the restore below
+    # cannot select a pane in some other window.
+    cur=$(tmux list-panes -t "$own" -F '#{pane_active} #{pane_id}' 2>/dev/null \
+          | awk '$1 == 1 { print $2 }')
     tmux select-pane -t "$pane" -T "$title" 2>/dev/null
     [[ -n "$cur" ]] && tmux select-pane -t "$cur" 2>/dev/null
 }
 
 _follow_split() {
     local name="$1"; shift
-    local cmd='exec tail -n 200 -F' f
+    local cmd='exec tail -n 200 -F' f own
     for f in "$@"; do printf -v cmd '%s %q' "$cmd" "$f"; done
+    if ! own=$(_cockpit_own_pane); then
+        MSG="log split NOT opened: \$TMUX_PANE is unset or malformed ('${TMUX_PANE:-}'), so this cockpit cannot name its own window, and an untargeted split opens in whatever window the tmux client is viewing (your-org/nexus-code#2016)"
+        return 1
+    fi
+    # Reuse only a split that is still in THIS window. One moved elsewhere
+    # (break-pane, or a stray from before this fix) is left alone: it is no
+    # longer ours to respawn.
     if [[ -n "$SVC_LOG_PANE" ]] \
-       && grep -qxF "$SVC_LOG_PANE" <<<"$(tmux list-panes -F '#{pane_id}' 2>/dev/null)"; then
+       && grep -qxF "$SVC_LOG_PANE" <<<"$(tmux list-panes -t "$own" -F '#{pane_id}' 2>/dev/null)"; then
         tmux respawn-pane -k -t "$SVC_LOG_PANE" "$cmd" 2>/dev/null
     else
-        SVC_LOG_PANE=$(tmux split-window -d -v -p 40 -P -F '#{pane_id}' "$cmd" 2>/dev/null)
-        NEED_CLEAR=1   # our pane shrank; repaint clean
+        # The split takes 40% of the cockpit pane, given as an absolute line
+        # count: `-p 40` is refused by tmux >= 3.x ("size missing"), and
+        # `-l N%` by tmux < 3.1, while `-l <lines>` works on both.
+        local h lines out
+        h=$(tmux display-message -p -t "$own" '#{pane_height}' 2>/dev/null)
+        [[ "$h" =~ ^[0-9]+$ ]] || h=24
+        lines=$(( h * 40 / 100 )); (( lines >= 3 )) || lines=3
+        if out=$(tmux split-window -d -v -l "$lines" -t "$own" -P -F '#{pane_id}' "$cmd" 2>&1) \
+           && [[ "$out" =~ ^%[0-9]+$ ]]; then
+            SVC_LOG_PANE="$out"
+            NEED_CLEAR=1   # our pane shrank; repaint clean
+        else
+            # A failed split must not read as a follow: no pane, say why.
+            SVC_LOG_PANE=""
+            MSG="log split NOT opened: tmux split-window failed (${out:-no output}); nothing is being followed"
+            return 1
+        fi
     fi
     [[ -n "$SVC_LOG_PANE" ]] && _set_pane_title "$SVC_LOG_PANE" "log:$name"
+    return 0
 }
 
 # non-tmux fallback: inline tail in place. INT kills the tail and
@@ -1501,31 +2061,167 @@ MSG
 }
 
 # --- dashboard loop ---------------------------------------------------------
+#
+# The foreground never probes (your-org/nexus-code#1938). It renders the
+# prober's records from node-local tmp, once a second, and waits on the
+# keyboard in between, so a key is answered within ~1 s however slow the
+# probes are. Its own cwd is `/`, and everything it touches is an absolute
+# path or node-local tmp, so a repair of the project mount cannot strand it.
+_svc_cockpit_start_prober() {
+    local parent
+    parent=$(_svc_cache_parent) || return 1
+    SVC_CACHE=$(mktemp -d "$parent/svc-cockpit.XXXXXX" 2>/dev/null) || { SVC_CACHE=''; return 1; }
+    SVC_CACHE_MODE=live
+    ( cd / 2>/dev/null; exec </dev/null >/dev/null 2>&1; _svc_prober "$SVC_CACHE" "$$" ) &
+    SVC_PROBER_PID=$!
+    printf '%s\n' "$SVC_PROBER_PID" > "$SVC_CACHE/prober.pid" 2>/dev/null
+}
+
+# --- paste-safe key reader (your-org/nexus-code#2016) -------------------------
+# The cockpit acts on SINGLE keys. A paste is not keystrokes: on 2026-11-11 a
+# 772-character message pasted into this pane drained as ~770 commands, and
+# every digit opened a log split. So a key is acted on only when it arrived
+# ALONE. After the first byte the reader keeps reading for SVC_KEY_GAP
+# seconds; anything that arrives in that gap makes the whole input a BURST,
+# and a burst is drained and discarded, every byte of it, the first included.
+#
+#   burst      more than one byte inside the gap: a paste (bracketed or not),
+#              an auto-repeat, a stuck key. Drained until SVC_PASTE_QUIET
+#              seconds of silence, at most SVC_PASTE_SLICE seconds per call
+#              (the loop repaints, then the next call continues the drain:
+#              SVC_PASTE_HOLD). Nothing in it fires.
+#   escape     ESC followed by one cursor/function-key sequence (CSI or SS3).
+#              Not a command; ignored silently.
+#   key        one byte, then silence. The only kind that acts.
+#
+# A human typing two keys 50 ms apart is the cost: both are dropped, and the
+# MSG line says so. The two-digit service pick reads its second digit through
+# this same reader, so it cannot be completed by a burst either.
+#
+# Gap and quiet values are CHOSEN, not measured tool defaults: 50 ms is under
+# any typing cadence and well above the inter-byte time of a tmux paste (one
+# write into the pty); 300 ms of silence ends a drain.
+SVC_KEY_GAP="${SVC_KEY_GAP:-0.05}"
+SVC_PASTE_QUIET="${SVC_PASTE_QUIET:-0.3}"
+SVC_PASTE_SLICE="${SVC_PASTE_SLICE:-2}"
+SVC_PASTE_HOLD=0          # a drain was cut at its slice and continues next call
+SVC_PASTE_DROPPED=0       # bytes discarded by the drain in progress
+KEY=''                    # the key to act on ('' with KEY_KIND=key is Enter)
+KEY_KIND=''               # key | burst | escape | timeout | eof
+
+# _cockpit_drain: discard input until SVC_PASTE_QUIET of silence or the slice
+# ends. An open bracketed paste (ESC[200~ without its ESC[201~) is drained
+# through quiet gaps too, still bounded by the slice.
+_cockpit_drain() {
+    local seen="$1" c rc open=0 end=$(( SECONDS + ${SVC_PASTE_SLICE%%.*} ))
+    [[ "$seen" == *$'\e[200~'* && "$seen" != *$'\e[201~'* ]] && open=1
+    SVC_PASTE_HOLD=0
+    while :; do
+        c=''
+        IFS= read -rsn1 -t "$SVC_PASTE_QUIET" c; rc=$?
+        if (( rc > 128 )); then
+            (( open )) && (( SECONDS < end )) && continue
+            return 0
+        fi
+        (( rc > 0 )) && return 0                      # EOF
+        SVC_PASTE_DROPPED=$(( SVC_PASTE_DROPPED + 1 ))
+        # Keep the last 6 characters: enough to see either marker complete.
+        # (`${seen: -6}` would be EMPTY while seen is shorter than 6.)
+        seen+="${c:-$'\n'}"
+        (( ${#seen} > 6 )) && seen="${seen:${#seen}-6}"
+        if (( open )); then
+            [[ "$seen" == *$'\e[201~' ]] && open=0
+        else
+            [[ "$seen" == *$'\e[200~' ]] && open=1
+        fi
+        if (( SECONDS >= end )); then SVC_PASTE_HOLD=1; return 0; fi
+    done
+}
+
+# _cockpit_read_key [timeout] -> sets KEY and KEY_KIND (see above).
+_cockpit_read_key() {
+    local t="${1:-1}" c='' more='' buf='' rc
+    KEY=''; KEY_KIND=''
+    if (( SVC_PASTE_HOLD )); then
+        _cockpit_drain ''
+        KEY_KIND=burst; return 0
+    fi
+    IFS= read -rsn1 -t "$t" c; rc=$?
+    if (( rc > 128 )); then KEY_KIND=timeout; return 0; fi
+    if (( rc > 0 )); then KEY_KIND=eof; return 0; fi
+    # `read -n1` returns '' for the delimiter: that byte was a newline (Enter).
+    [[ -z "$c" ]] && c=$'\n'
+    while more=''; IFS= read -rsn1 -t "$SVC_KEY_GAP" more; do
+        buf+="${more:-$'\n'}"
+        (( ${#buf} >= 16 )) && break                  # a burst for certain
+    done
+    if [[ -z "$buf" ]]; then
+        if [[ "$c" == $'\e' ]]; then KEY_KIND=escape; return 0; fi
+        [[ "$c" == $'\n' || "$c" == $'\r' ]] && c=''
+        KEY="$c"; KEY_KIND=key; return 0
+    fi
+    # One cursor or function key: ESC [ params final, or ESC O x. ESC[200~
+    # (a bracketed paste whose body is still in flight) is NOT one.
+    local esc_re='^(\[[0-9;]*[A-Za-z~]|O[A-Za-z])$'
+    if [[ "$c" == $'\e' && "$buf" =~ $esc_re && "$buf" != '[200~' ]]; then
+        KEY_KIND=escape; return 0
+    fi
+    SVC_PASTE_DROPPED=$(( ${#buf} + 1 ))
+    _cockpit_drain "$c$buf"
+    KEY_KIND=burst
+    return 0
+}
+
 cockpit() {
     _cockpit_wrong_launch_guard
+    cd / 2>/dev/null || true
+    # Piped (no keyboard): one synchronous frame, then leave.
+    if [[ ! -t 0 ]]; then
+        load_services
+        render_status
+        printf '\n'
+        return 0
+    fi
     init_term
+    if ! _svc_cockpit_start_prober; then
+        MSG="no writable node-local directory (XDG_RUNTIME_DIR, TMPDIR, /tmp) for probe records — rendering synchronously; keys answer between renders"
+    fi
     local choice rc d2 prompt
     while true; do
-        load_services
+        if [[ -n "$SVC_CACHE" ]]; then _svc_load_cached_registry; else load_services; fi
         render_status
         prompt="${C_B}[0-$SVC_N]${C_0} log"
         [[ -n "${TMUX:-}" ]] && prompt+=" -> split"
         (( SVC_PAGES > 1 )) && prompt+="   ${C_B}n/p${C_0} page $SVC_PAGE/$SVC_PAGES"
         [[ -n "$SVC_FOLLOW" ]] && prompt+="   ${C_B}x${C_0} close log:$SVC_FOLLOW"
-        prompt+="   ${C_B}r${C_0} refresh   ${C_B}q${C_0} quit > "
+        prompt+="   ${C_B}r${C_0} re-probe   ${C_B}q${C_0} quit > "
         printf '%s%s' "$prompt" "$ED"
 
-        # Single-key dispatch; the timeout doubles as the refresh tick.
-        choice=''
-        read -rt "$REFRESH" -n1 choice; rc=$?
-        if (( rc > 128 )); then continue; fi          # timeout / WINCH -> refresh
-        if (( rc > 0 )); then                          # EOF
-            [[ -t 0 ]] && continue
-            printf '\n'; return 0                      # piped: render once, leave
-        fi
+        # Single-key dispatch. The 1 s timeout is the REPAINT tick, not the
+        # probe tick: probes run on their own clock in the prober. Keys come
+        # through the paste-safe reader above: a burst never reaches the case
+        # (your-org/nexus-code#2016).
+        _cockpit_read_key 1
+        case "$KEY_KIND" in
+            timeout|escape) continue ;;               # timeout / WINCH -> repaint
+            eof)
+                [[ -t 0 ]] && continue
+                printf '\n'; return 0 ;;
+            burst)
+                (( SVC_PASTE_HOLD )) \
+                    || MSG="ignored ${SVC_PASTE_DROPPED} characters of pasted/burst input: a key acts only when it arrives alone (your-org/nexus-code#2016)"
+                NEED_CLEAR=1
+                continue ;;
+        esac
+        choice="$KEY"
         case "$choice" in
             q|Q)   return 0 ;;
-            r|R|'') continue ;;
+            r|R|'')
+                if [[ -n "$SVC_CACHE" ]]; then
+                    : > "$SVC_CACHE/refresh" 2>/dev/null
+                    MSG='re-probing every service now (rows update as each probe answers)'
+                fi
+                continue ;;
             x|X)   _close_log_pane ;;
             # Page through the healthy rows (cyclic). Problems never
             # need paging: unhealthy + core rows render on every page.
@@ -1535,9 +2231,14 @@ cockpit() {
             [1-9])
                 if (( SVC_N > 9 )); then
                     # Allow a second digit for two-digit registries.
-                    d2=''
-                    read -rt 1 -n1 d2 2>/dev/null
-                    [[ "$d2" == [0-9] ]] && choice="$choice$d2"
+                    _cockpit_read_key 1
+                    if [[ "$KEY_KIND" == burst ]]; then
+                        MSG="ignored ${SVC_PASTE_DROPPED} characters of pasted/burst input after '$choice': no service picked (your-org/nexus-code#2016)"
+                        NEED_CLEAR=1
+                        continue
+                    fi
+                    d2="$KEY"
+                    [[ "$KEY_KIND" == key && "$d2" == [0-9] ]] && choice="$choice$d2"
                 fi
                 if (( choice >= 1 && choice <= SVC_N )); then
                     follow_log "${SVC_NAME[$choice]}" "${SVC_LOG[$choice]}" \
@@ -1563,6 +2264,9 @@ _orchestrator_redirect() {
 # as a health probe that reports healthy during an outage: scripts gate on
 # the exit code, and today they all sailed straight through the outage.
 cmd_status() {
+    # Nothing here is relative, and a cwd on a replaced mount must not leak
+    # into the probes (#1938); every healthcheck enters its workdir by path.
+    cd / 2>/dev/null || true
     load_services
     render_status
     svc_url_warnings >&2
@@ -1601,6 +2305,7 @@ cmd_start() {
         orchestrator|"$TARGET_WINDOW") _orchestrator_redirect ;;
     esac
     svc_require "$name"
+    _svc_hold_gate "${SVC_NAME[$REG_I]}" start || return
     # An explicit start withdraws a stop request (your-org/nexus-code#1827);
     # an automated caller never does.
     local _sdesc
@@ -1669,6 +2374,17 @@ _svc_locate_orphan_daemon() {
     uid=$(id -u 2>/dev/null) || return 1
     wd_real=$(readlink -f "$workdir" 2>/dev/null)
     [[ -n "$wd_real" ]] || return 1
+    # AN ABSOLUTE LAUNCH PATH IS ITS OWN IDENTITY (your-org/nexus-code#1947
+    # item 1). Predicate (b), cwd == workdir, is what separates two rows that
+    # share a RELATIVE wrapper name; but every registered service now runs at
+    # cwd `/` with absolute paths (your-org/your-nexus#451), so (b) could
+    # never match and every orphan reconcile failed closed (CANNOT RECONCILE).
+    # For an absolute launch, the exact path as one argv word separates rows
+    # just as well (two rows cannot share a path and differ in workdir unless
+    # they share the script, which ambiguity below refuses), so (b) is dropped
+    # for it. A relative launch keeps (b) unchanged.
+    local abs=0 w
+    [[ "$tok" == /* ]] && abs=1
     while read -r pid; do
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
         (( pid == $$ || pid == PPID )) && continue
@@ -1676,8 +2392,15 @@ _svc_locate_orphan_daemon() {
         # `{ …; } 2>/dev/null` — redirection ORDER (your-org/nexus-code#1305).
         cl=$( { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null ) || continue
         [[ "$cl" == *"$base"* ]] || continue
-        cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null) || continue
-        [[ "$cwd" == "$wd_real" ]] || continue
+        if (( abs )); then
+            local _hit=0
+            while IFS= read -r -d '' w; do [[ "$w" == "$tok" ]] && { _hit=1; break; }; done \
+                < <( { cat "/proc/$pid/cmdline"; } 2>/dev/null )
+            (( _hit )) || continue
+        else
+            cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null) || continue
+            [[ "$cwd" == "$wd_real" ]] || continue
+        fi
         hits+=( "$pid" )
     done < <(pgrep -u "$uid" -f -- "$base" 2>/dev/null)
     if (( ${#hits[@]} == 1 )); then _SVC_LOCATE_PID="${hits[0]}"; return 0; fi
@@ -1708,7 +2431,11 @@ _svc_reconcile_orphan() {
             echo "[svc] $name:   not identified it — and killing every match is how a targeted bounce becomes an" >&2
             echo "[svc] $name:   outage. Nothing was signalled. Resolve by hand, by recorded pid." >&2
         else
-            echo "[svc] $name: CANNOT RECONCILE — no process we can see runs '${launch%% *}' with cwd $workdir." >&2
+            if [[ "${launch%% *}" == /* ]]; then
+                echo "[svc] $name: CANNOT RECONCILE — no process we can see runs '${launch%% *}' (matched as an argv word)." >&2
+            else
+                echo "[svc] $name: CANNOT RECONCILE — no process we can see runs '${launch%% *}' with cwd $workdir." >&2
+            fi
             echo "[svc] $name:   Something IS answering the healthcheck, so the listener belongs to a process outside" >&2
             echo "[svc] $name:   this view: another container/pid-namespace (a record whose reason is 'foreign-namespace'" >&2
             echo "[svc] $name:   is the signature), or another UID entirely. Identify the owner before acting:" >&2
@@ -1719,7 +2446,8 @@ _svc_reconcile_orphan() {
         return 1
     fi
 
-    echo "[svc] $name: located daemon pid $pid (cwd $workdir) — TERM to its process group" >&2
+    _labsh_clear_replace_mark_for "$workdir" "$pid"
+    echo "[svc] $name: located daemon pid $pid — TERM to its process group" >&2
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     for i in 1 2 3 4 5 6 7 8 9 10; do
         kill -0 "$pid" 2>/dev/null || break
@@ -1822,6 +2550,128 @@ _labsh_write_replace_mark() {
 }
 _SVC_HANDED_OFF=0
 
+# _labsh_clear_replace_mark_for <dir> <pid> — before a TERM reaches <pid>,
+# remove a leftover replace mark in <dir> that NAMES <pid> (your-org/nexus-code#1889
+# F4, the #1693 family). The plain-stop path clears the mark unconditionally,
+# because there the registry's own supervisor is the only reader. These callers
+# signal a process found some other way (a located orphan daemon, a retired
+# unregistered supervisor), so the mark is removed only when it names that pid:
+# a mark naming any other pid is already ignored by `on_term` ("not ours"), and
+# removing it could break a replace that is genuinely in flight elsewhere. A
+# mark naming <pid> is the one hazard: an svc.sh that died between writing it
+# and sending the TERM leaves it behind, and `on_term` would then HAND OFF the
+# server instead of stopping it.
+_labsh_clear_replace_mark_for() {
+    local dir="$1" pid="$2" f mpid
+    f="$dir/.jupyter/labsh-supervisor.replace"
+    [[ -n "$dir" && -f "$f" ]] || return 0
+    mpid=$(sed -n 's/^pid=//p' "$f" 2>/dev/null)
+    [[ "$mpid" == "$pid" ]] || return 0
+    rm -f "$f" "$dir/.jupyter/labsh-supervisor.handoff"
+    echo "[svc] removed a leftover replace mark naming pid $pid before signalling it, so it stops rather than hands off (#1889)" >&2
+}
+
+# _svc_starttime <pid> — the kernel start time of <pid> (field 22 of
+# $SVC_PROCFS/<pid>/stat, clock ticks since boot), rc 1 when it cannot be read.
+# Split after the LAST ") ": comm may itself hold spaces and parentheses.
+_svc_starttime() {
+    local st
+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
+    { read -r st < "${SVC_PROCFS:-/proc}/$1/stat"; } 2>/dev/null || return 1
+    st=${st##*") "}
+    # shellcheck disable=SC2086  # deliberate word-splitting of stat fields
+    set -- $st
+    [[ "${20:-}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${20}"
+}
+# _svc_stat_session_start <pid> — `<session> <starttime>` of <pid> from ONE
+# read of $SVC_PROCFS/<pid>/stat (fields 6 and 22), rc 1 when it cannot be read.
+_svc_stat_session_start() {
+    local st
+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
+    { read -r st < "${SVC_PROCFS:-/proc}/$1/stat"; } 2>/dev/null || return 1
+    st=${st##*") "}
+    # shellcheck disable=SC2086  # deliberate word-splitting of stat fields
+    set -- $st
+    [[ "${4:-}" =~ ^[0-9]+$ && "${20:-}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s %s\n' "$4" "${20}"
+}
+# _svc_identity_snapshot [<sid>] — pids on stdin, `<pid> <starttime>` on stdout
+# for each one whose start time can be read NOW. A pid whose start time cannot
+# be read is dropped: its identity can never be confirmed later, so it is never
+# signalled.
+#
+# With <sid>, the session is read in the SAME stat read as the start time and
+# must equal <sid> (#1953 F3). A member listed by `ps -s` that exited, and whose
+# pid was reused before this read, would otherwise be recorded under the
+# STRANGER's start time, and the later confirm would then match the stranger.
+_svc_identity_snapshot() {
+    local want="${1:-}" p row s t
+    while IFS= read -r p; do
+        row=$(_svc_stat_session_start "$p") || continue
+        s="${row%% *}"; t="${row#* }"
+        [[ -z "$want" || "$s" == "$want" ]] || continue
+        printf '%s %s\n' "$p" "$t"
+    done
+}
+# _svc_identity_confirmed — `<pid> <starttime>` pairs on stdin, on stdout the
+# pids whose start time still equals the recorded one. A mismatch (the pid was
+# reused by another process) and an unreadable stat (exited, or /proc cannot be
+# read) are both dropped. The same identity rule as _recover_supervisor_probe:
+# a recycled pid necessarily carries a later start time.
+_svc_identity_confirmed() {
+    local p t cur
+    while read -r p t _; do
+        [[ "$p" =~ ^[0-9]+$ && "$t" =~ ^[0-9]+$ ]] || continue
+        cur=$(_svc_starttime "$p") && [[ "$cur" == "$t" ]] && printf '%s\n' "$p"
+    done
+}
+
+# _svc_stop_session_survivors <name> <sid> — TERM, then KILL after 5 s, every
+# process still in session <sid> (a stopped supervisor's daemonized children).
+# Our own shell is never in that session (svc.sh is not setsid'd into it), and
+# the session id cannot have been reused while any of them holds it.
+#
+# A MEMBER that exits between a listing and a signal frees its PID, though,
+# and that pid can be reused by an unrelated process (your-org/nexus-code#1952
+# F4). So every listing is snapshotted as (pid, start time) at once, and only
+# a pid whose start time still matches its snapshot is signalled. FAILURE
+# DIRECTION: when a start time cannot be read, at the snapshot or at the
+# signal, the pid is NOT signalled. That can leave a survivor running (said on
+# stderr, and the service then reads as unsupervised or DEGRADED rather than
+# stopped); it never kills a stranger.
+_svc_stop_session_survivors() {
+    local name="$1" sid="$2" i
+    local -a surv=() snap=() live=()
+    if ! declare -F _nexus_session_members >/dev/null 2>&1; then
+        echo "[svc] $name: cannot look for daemonized survivors in session $sid (monitor/_cwd_heal.sh not loaded)" >&2
+        return 0
+    fi
+    mapfile -t surv < <(_nexus_session_members "$sid" | grep -vx -e "$$" -e "$BASHPID")
+    (( ${#surv[@]} )) || return 0
+    mapfile -t snap < <(printf '%s\n' "${surv[@]}" | _svc_identity_snapshot "$sid")
+    if (( ${#snap[@]} < ${#surv[@]} )); then
+        echo "[svc] $name: $(( ${#surv[@]} - ${#snap[@]} )) of ${#surv[@]} session $sid member(s) have no readable start time, or are no longer in session $sid — NOT signalled (identity unconfirmable, #1952, #1953)" >&2
+    fi
+    (( ${#snap[@]} )) || return 0
+    echo "[svc] $name: ${#snap[@]} process(es) outlived the supervisor in its session $sid (daemonized children: ${snap[*]%% *}) — TERM" >&2
+    mapfile -t live < <(printf '%s\n' "${snap[@]}" | _svc_identity_confirmed)
+    (( ${#live[@]} )) && kill -TERM "${live[@]}" 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        mapfile -t surv < <(_nexus_session_members "$sid" | grep -vx -e "$$" -e "$BASHPID")
+        mapfile -t snap < <(printf '%s\n' ${surv[@]+"${surv[@]}"} | _svc_identity_snapshot "$sid")
+        if (( ! ${#snap[@]} )); then
+            (( ${#surv[@]} )) && echo "[svc] $name: session $sid still lists ${surv[*]} with no readable start time, or no longer in session $sid — NOT signalled (identity unconfirmable, #1952, #1953)" >&2
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "[svc] $name: session $sid survivors still alive after 5s (${snap[*]%% *}) — KILL" >&2
+    mapfile -t live < <(printf '%s\n' "${snap[@]}" | _svc_identity_confirmed)
+    (( ${#live[@]} )) && kill -KILL "${live[@]}" 2>/dev/null
+    sleep 0.2
+}
+
 _stop_service() {
     local name="$1" workdir="$2" launch="$3" health="$4"
     local pf pid i replace=0 ack
@@ -1853,6 +2703,22 @@ _stop_service() {
         return 0
     fi
     read -r pid < "$pf" 2>/dev/null
+    # THE SERVICE IS THE SUPERVISOR'S SESSION, not just its process group
+    # (your-org/nexus-code#1926, #1947). Recovery `setsid`s every supervisor,
+    # so it leads a session whose id is its pid, and a pid still in use as a
+    # session id cannot be given to another process. A child that daemonized
+    # (own process group, reparented to init) is still in that session; the
+    # group TERM below misses it, the healthcheck still passed, and `restart`
+    # then started nothing and reported "healthy": measured 2026-10-22 on
+    # jupyterlab, the server left UNSUPERVISED. Noted BEFORE any signal, and
+    # only when the supervisor really leads its session.
+    local sess='' _st
+    if [[ "$pid" =~ ^[0-9]+$ ]] && { read -r _st < "/proc/$pid/stat"; } 2>/dev/null; then
+        _st=${_st#*") "}
+        # shellcheck disable=SC2086  # deliberate split of the stat fields
+        set -- $_st
+        [[ "${4:-}" == "$pid" ]] && sess="$pid"
+    fi
     _seed_labsh_pin "$name" "$workdir" "$launch" "$health"
     if _labsh_replace_wanted "$workdir" "$launch" && [[ "$pid" =~ ^[0-9]+$ ]] \
         && _labsh_write_replace_mark "$workdir" "$pid"; then
@@ -1860,18 +2726,47 @@ _stop_service() {
         echo "[svc] $name: REPLACING supervisor pid $pid (TERM to the supervisor only; it hands a healthy server it owns to its successor, else stops it)" >&2
         kill -TERM "$pid" 2>/dev/null
     else
+        # A PLAIN STOP CLEARS ANY LEFTOVER REPLACE MARK FIRST (bundle 37 skeptic
+        # on #1693). The mark is one-shot and normally removed below, but an
+        # svc.sh that died between writing it and cleaning up leaves it behind,
+        # naming this supervisor and younger than LABSH_SVC_REPLACE_MAX_AGE. A
+        # plain stop inside that window would then HAND OFF instead of stop, and
+        # an ADOPTED server (outside this supervisor's process group, the steady
+        # state after any hand-off) would survive the stop. Removed before the
+        # signal, so `on_term` can never read it.
+        [[ -d "$workdir/.jupyter" ]] \
+            && rm -f "$workdir/.jupyter/labsh-supervisor.replace" "$workdir/.jupyter/labsh-supervisor.handoff"
         echo "[svc] $name: stopping supervisor pid $pid (TERM to its process group)" >&2
         kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
     fi
-    for i in 1 2 3 4 5 6 7 8 9 10; do
+    # THE REPLACE PATH WAITS LONGER, AND SAYS HOW LONG IT WAITED (#1693). On a
+    # replace, `on_term` runs the health probe and the ownership read before it
+    # exits; under load those can outlast a 5 s wait, and the KILL below is then
+    # today's bounce — safe, but the hand-off silently failed to fire exactly
+    # when the host was busy. So a replace waits up to SVC_LABSH_REPLACE_WAIT_S
+    # (default 30), and the elapsed time is logged either way.
+    local wait_ticks=10 t0 waited
+    if (( replace )); then
+        local rw="${SVC_LABSH_REPLACE_WAIT_S:-30}"
+        [[ "$rw" =~ ^[0-9]+$ ]] && (( rw >= 5 )) || rw=30
+        wait_ticks=$(( rw * 2 ))
+    fi
+    t0=$(date +%s)
+    for (( i = 0; i < wait_ticks; i++ )); do
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.5
     done
+    waited=$(( $(date +%s) - t0 ))
     if kill -0 "$pid" 2>/dev/null; then
-        echo "[svc] $name: still alive after 5s — KILL" >&2
+        if (( replace )); then
+            echo "[svc] $name: the supervisor did not finish its hand-off decision within ${waited}s (SVC_LABSH_REPLACE_WAIT_S) — KILL to its group; this replace became a bounce (#1693)" >&2
+        else
+            echo "[svc] $name: still alive after 5s — KILL" >&2
+        fi
         kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
         sleep 0.2
     elif (( replace )); then
+        echo "[svc] $name: the supervisor exited ${waited}s after the replace TERM" >&2
         ack=$(sed -n '/^pid=/{s///p;q;}' "$workdir/.jupyter/labsh-supervisor.handoff" 2>/dev/null)
         if [[ "$ack" == "$pid" ]]; then
             _SVC_HANDED_OFF=1
@@ -1888,7 +2783,17 @@ _stop_service() {
     if (( replace )); then
         rm -f "$workdir/.jupyter/labsh-supervisor.replace" "$workdir/.jupyter/labsh-supervisor.handoff"
     fi
-    rm -f "$pf"
+    # Session survivors (see `sess` above): the supervisor is gone, so anything
+    # still in its session is a child that left the process group. Not on a
+    # hand-off, where the server is deliberately left for the successor.
+    if [[ -n "$sess" ]] && (( ! _SVC_HANDED_OFF )); then
+        _svc_stop_session_survivors "$name" "$sess"
+    fi
+    # Kept as evidence, not deleted (the #918 practice): `<name>.pid.superseded`
+    # is what lets `status` tell "it HAD a supervisor" from "never managed" when
+    # something keeps serving after this stop (#1926). Not a `.pid`, so no
+    # `services/*.pid` sweep reads it as a live record.
+    mv -f "$pf" "$pf.superseded" 2>/dev/null || rm -f "$pf"
     if (( _SVC_HANDED_OFF )); then
         if _recover_service_healthy "$workdir" "$health"; then
             echo "[svc] $name: supervisor replaced — the healthy server was left running for its successor to adopt (#1693)" >&2
@@ -2192,6 +3097,105 @@ _svc_clear_stop_sentinel() {
 # explicit caller may override a stop request.
 _svc_actor_is_automated() { [[ "${SVC_RESTART_ACTOR:-operator}" != operator ]]; }
 
+# svc.sh lint — every registry row against `_recover_row_lint`
+# (bootstrap-recover.sh; your-org/nexus-code#1938): absolute workdir, logfile
+# and launch path. Read-only. 0 = clean, 1 = findings (one line each, on
+# stdout), 79 = the registry could not be read. The row writers in this repo
+# (jupyter-up.sh, remote-up.sh) refuse a row that fails it; a hand-added row
+# should pass `svc.sh lint` before it is relied on.
+cmd_lint() {
+    local n=0 bad=0 name workdir launch health logfile
+    if ! svc_registry_readable "$SERVICES_REGISTRY"; then
+        echo "svc.sh: registry NOT READABLE at $SERVICES_REGISTRY — nothing linted (rc 79)" >&2
+        return 79
+    fi
+    while IFS=$'\t' read -r name workdir launch health logfile; do
+        [[ -n "$name" ]] || continue
+        n=$(( n + 1 ))
+        _recover_row_lint "$name" "$workdir" "$launch" "$logfile" || bad=$(( bad + 1 ))
+    done < <(svc_parse_registry "$SERVICES_REGISTRY")
+    echo "svc.sh lint: $n row(s), $bad with relative paths ($SERVICES_REGISTRY)" >&2
+    (( bad == 0 ))
+}
+
+# --- operator HOLD (your-org/nexus-code#1938) --------------------------------
+# `hold` keeps every AUTOMATIC path from starting or restarting a service and
+# stops nothing; `release` ends it. The file and its contract are
+# bootstrap-recover.sh's `_recover_hold_file`. An automated caller is always
+# refused; an operator's start/restart is refused too unless `--force`, which
+# overrides once and leaves the hold in place. Distinct exit code, so a caller
+# can tell "held" from "stopped by request" (76) and the cold-build guard (75).
+SVC_HELD_RC=77
+
+# _svc_hold_gate <name> <verb> — 0 = proceed, SVC_HELD_RC = refused.
+_svc_hold_gate() {
+    local name="$1" verb="$2" desc
+    desc=$(_recover_hold_desc "$name") || return 0
+    if _svc_actor_is_automated; then
+        echo "[svc] $name: REFUSING an automated $verb (actor ${SVC_RESTART_ACTOR}) — HELD $desc; 'svc.sh release $name' ends the hold" >&2
+        return "$SVC_HELD_RC"
+    fi
+    if [[ "$SVC_FORCE" != 1 ]]; then
+        echo "[svc] $name: REFUSING to $verb — HELD $desc. 'svc.sh release $name' ends the hold; 'svc.sh --force $verb $name' overrides it once and keeps it" >&2
+        return "$SVC_HELD_RC"
+    fi
+    (( ${_SVC_HOLD_OVERRIDE_SAID:-0} )) \
+        || echo "[svc] $name: HELD $desc — ${verb}ing anyway (--force); the hold stays in place" >&2
+    _SVC_HOLD_OVERRIDE_SAID=1
+    return 0
+}
+
+cmd_hold() {
+    local name="${1:-}" reason='' f tmp
+    shift || true
+    while (( $# > 0 )); do
+        case "$1" in
+            --reason)   reason="${2:-}"; shift 2 || shift ;;
+            --reason=*) reason="${1#--reason=}"; shift ;;
+            *) die "hold: unknown argument: $1 (usage: svc.sh hold <name> --reason \"<why>\")" ;;
+        esac
+    done
+    case "$name" in
+        watcher|orchestrator|"$TARGET_WINDOW") die "hold: '$name' is part of the nexus core, not a registered service" ;;
+    esac
+    svc_require "$name"
+    name="${SVC_NAME[$REG_I]}"
+    reason="${reason//$'\n'/ }"
+    [[ "$reason" =~ [^[:space:]] ]] \
+        || die "hold: a --reason is required — a hold nobody can explain is a hold nobody dares release"
+    f=$(_recover_hold_file "$name")
+    mkdir -p "${f%/*}" 2>/dev/null
+    tmp="$f.tmp.$$"
+    if { printf 'at=%s\n'     "$(date +%s 2>/dev/null || echo 0)"
+         printf 'iso=%s\n'    "$(date -Is 2>/dev/null || date)"
+         printf 'by=%s\n'     "${NEXUS_WORKER_WINDOW:-${USER:-unknown}}"
+         printf 'reason=%s\n' "$reason"
+       } > "$tmp" 2>/dev/null && mv -f "$tmp" "$f" 2>/dev/null; then
+        echo "[svc] $name: HELD ($(_recover_hold_desc "$name")) — recovery, the watcher and every automated restart leave it as it is (running or not) until 'svc.sh release $name'" >&2
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null
+    echo "[svc] $name: could NOT record the hold at $f — nothing is held" >&2
+    return 1
+}
+
+cmd_release() {
+    local name="${1:-}" desc f
+    svc_require "$name"
+    name="${SVC_NAME[$REG_I]}"
+    f=$(_recover_hold_file "$name")
+    if ! desc=$(_recover_hold_desc "$name"); then
+        echo "[svc] $name: not held — nothing to release" >&2
+        return 0
+    fi
+    if rm -f "$f" 2>/dev/null && [[ ! -e "$f" ]]; then
+        echo "[svc] $name: released the hold ($desc). It is NOT started by this: recovery and the watcher will start or restart it as usual (or: svc.sh start $name)" >&2
+        return 0
+    fi
+    echo "[svc] $name: could NOT remove $f — the hold stands" >&2
+    return 1
+}
+
 cmd_stop() {
     local name="$1"
     case "$name" in
@@ -2257,6 +3261,9 @@ cmd_restart() {
         echo "[svc] $name: REFUSING an automated restart (actor ${SVC_RESTART_ACTOR}) — stopped by request $_sdesc; 'svc.sh start $name' resumes it" >&2
         return "$SVC_STOP_REQUESTED_RC"
     fi
+    # A hold outranks every restart but a forced operator one (#1938). Before
+    # the stop, so a refused restart leaves a running service running.
+    _svc_hold_gate "${SVC_NAME[$REG_I]}" restart || return
     _coldbuild_guard "${SVC_NAME[$REG_I]}" "${SVC_WORKDIR[$REG_I]}" \
         "${SVC_LAUNCH[$REG_I]}" || return
     # An explicit restart is the operator saying "run it": the stop request
@@ -2286,6 +3293,27 @@ cmd_restart() {
             return 0
         fi
         echo "[svc] $name: FAILED to launch the successor supervisor — the server is SERVING UNSUPERVISED; see $_g" >&2
+        return 1
+    fi
+    # STILL SERVING AFTER THE STOP (your-org/nexus-code#1926): something
+    # outside the supervisor's group AND session answers the healthcheck (a
+    # child that did its own setsid). `start` would see a green healthcheck,
+    # launch nothing, and print "healthy" for a service nothing supervises.
+    # A labsh supervisor ADOPTS a running server (its bring-up probe; the
+    # #1693 hand-off relies on it), so it is launched to re-attach. Any other
+    # supervisor would collide with the live listener, so: say UNSUPERVISED,
+    # exit non-zero, name the remedy.
+    if _recover_service_healthy "$_w" "$_h"; then
+        if [[ "$_l" == *labsh-supervised.sh* ]]; then
+            if _recover_launch_service "$_n" "$_w" "$_l" "$_g"; then
+                echo "[svc] $name: the server outlived the stop — launched a new supervisor, which adopts it" >&2
+                return 0
+            fi
+            echo "[svc] $name: the server outlived the stop and the adopting supervisor FAILED to launch — SERVING UNSUPERVISED; see $_g" >&2
+            return 1
+        fi
+        echo "[svc] $name: UNSUPERVISED — the stop left something serving this endpoint (outside the supervisor's process group and session), so no new supervisor was started over it." >&2
+        echo "[svc] $name:   Identify its owner (ss -ltnpe for a port; its pid's session), stop it, then: monitor/svc.sh start $name" >&2
         return 1
     fi
     cmd_start "$name"
@@ -2463,6 +3491,9 @@ cmd_retire_orphan() {
         >> "$logdir/svc-retire.log" 2>/dev/null \
         || echo "[svc] retire-orphan: WARNING — could not append to $logdir/svc-retire.log" >&2
 
+    # The mark a labsh supervisor reads is relative to ITS cwd (#1889 F4); an
+    # unreadable cwd leaves nothing to clear and nothing that could be read.
+    _labsh_clear_replace_mark_for "$(readlink "$SVC_PROCFS/$pid/cwd" 2>/dev/null)" "$pid"
     local p waited=0
     _svc_retire_signal TERM "-$pid" || for p in "${kill_set[@]}"; do _svc_retire_signal TERM "$p"; done
     while _svc_retire_alive && (( waited < grace )); do sleep 1; waited=$(( waited + 1 )); done
@@ -2898,13 +3929,18 @@ main() {
     case "${1:-}" in
         -h|--help)        usage ;;
         status|--status|-1) cmd_status ;;
+        lint)             cmd_lint ;;
         up)               shift; cmd_up "$@" ;;
         orphans)          shift; cmd_orphans "$@" ;;
         retire-orphan)    shift; cmd_retire_orphan "$@" ;;
-        start|stop|restart|logs)
+        start|stop|restart|logs|release)
             local verb="$1" name="${2:-}"
             [[ -n "$name" ]] || die "usage: svc.sh $verb <name>"
             "cmd_$verb" "$name"
+            ;;
+        hold)
+            [[ -n "${2:-}" ]] || die "usage: svc.sh hold <name> --reason \"<why>\""
+            shift; cmd_hold "$@"
             ;;
         '')               cockpit ;;
         *) die "unknown argument: $1 (try --help)" ;;

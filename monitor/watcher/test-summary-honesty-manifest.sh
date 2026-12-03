@@ -472,6 +472,26 @@ _CANDIDATE_DESC='tracked *test-*.sh'
 # ONE ENTRANT at your-org/nexus-code#1657: `test-cc-hold-policy.sh` enters
 # fully protected at birth (ledger=yes via `th_summary_and_exit`, count=exact
 # via EXPECTED) — raised to the form rather than recorded as unprotected.
+# ONE ENTRANT at your-org/nexus-code#1924: `test-longjob-cfg-batch.sh` enters
+# fully protected at birth (ledger=yes via `th_summary_and_exit`, count=exact
+# via EXPECTED_ASSERTIONS) and declares its population.
+# ONE ENTRANT for skeptic F2 on #1948: `test-perf-fastpaths.sh` enters fully
+# protected at birth (ledger=yes via `th_summary_and_exit`, count=exact via
+# EXPECTED_ASSERTIONS) and declares its population.
+# ENTRANTS at your-org/nexus-code#1904/#1905 (bundle 41): `test-cwd-heal.sh`
+# and `test-ro-retry.sh` (and, with part 2, `test-fs-blip.sh`) enter fully protected at birth: ledger=yes via
+# `th_summary_and_exit`, count=exact via EXPECTED, and each declares its
+# population.
+# ONE ENTRANT at your-org/nexus-code#1915 (PR #1916): `test-secrets-convention.sh`
+# enters fully protected: ledger=yes via `th_summary_and_exit`, count=exact via
+# EXPECTED (53), and it declares its population. It was submitted
+# `count=none`; the guard was raised rather than the suite recorded as
+# unprotected. Both axes mutation-tested (ncprs report, 2026-11-02).
+# THREE ENTRANTS at bundle 49: `test-slurm-env-assert.sh` (#1977, 47),
+# `test-slurm-mem-guard.sh` (30) and `test-job-scratch.sh` (41) enter fully protected:
+# ledger=yes via `th_summary_and_exit`, count=exact via EXPECTED_ASSERTIONS.
+# They were first written `count=none`; this suite reddened, and the count
+# check was added to each rather than recording them as unprotected.
 # Every corpus file is on exactly one of two lists: the manifest (what a
 # suite's green does NOT certify) or this one (nothing withheld — ledger=yes
 # AND count=exact). Together they are a PIN: |PROTECTED| + |manifest| is the
@@ -644,24 +664,9 @@ _CANDIDATE_DESC='tracked *test-*.sh'
 # That is not a mutant that fails to kill; it is a formatting choice that
 # removes the protection, which makes it the more dangerous of the two. The fix
 # is the documented one-line shape, not a widened classifier.
-# THREE ENTRANTS RECORDED at your-org/nexus-code#1158, #1150, #1157. Three new
-# CLAUDE.md block-executing suites, written `ledger=yes count=exact` from the
-# start, so they belong here rather than in the manifest:
-#
-#     monitor/watcher/test-claude-md-grep-bre-dialect.sh
-#     monitor/watcher/test-claude-md-worktree-blind-spot.sh
-#     monitor/watcher/test-claude-md-backtick-substitution.sh
-#
-# Mutation-tested per the rule above, and NOT only on the two protection axes:
-# each suite's DOCUMENTED CLAUDE.md command was mutated too (9 mutants: repair
-# the wrong form, delete a form, drop `command`, aim the positive control at a
-# ghost, drop `--ignored`, weaken `comm -3` to `comm -12`, unquote the safe
-# heredoc delimiter, make the `--file` remedy expand, remove the mode-2
-# substitution). All 9 killed, and all 6 axis mutants killed. Baselines green.
-#
 # ONE SURVIVOR IS RECORDED BECAUSE IT IS A HOLE IN THIS FILE'S CLASSIFIER, NOT
 # IN THE ENTRANT. Axis B initially SURVIVED against
-# test-claude-md-backtick-substitution.sh: `_count_axis` collects every line
+# a protected suite: `_count_axis` collects every line
 # carrying an expectation-ish and a count-ish token, and
 #
 #     [[ "$HAVE_ZSH" == "yes" ]] && EXPECTED_ASSERTIONS=$(( EXPECTED_ASSERTIONS + 10 ))
@@ -682,7 +687,7 @@ _CANDIDATE_DESC='tracked *test-*.sh'
 # THAT ISSUE WAS your-org/nexus-code#1167 AND IT IS NOW FIXED ABOVE, by keying
 # the operator arms on the comparison's OPERANDS rather than on co-occurrence.
 # Both nominal credits named in the paragraphs above are now real:
-# test-claude-md-zsh-path-tie.sh keeps `count=exact` off its actual
+# a protected suite keeps `count=exact` off its actual
 # `assert_eq … "$TOTAL_ASSERTIONS" "$EXPECTED_ASSERTIONS"`, and the axis-B
 # mutant against it now KILLS. The `=`/`==` workaround #1165 adopted is no
 # longer load-bearing — a §1 control now pins that the two spellings agree.
@@ -711,7 +716,7 @@ _CANDIDATE_DESC='tracked *test-*.sh'
 # the suite is fixed.
 #
 # THE SAME HOLE IS PRE-EXISTING AND LIVE IN THIS LIST. Measured on this branch:
-# applying the identical axis-B mutant to monitor/watcher/test-claude-md-zsh-path-tie.sh
+# applying the identical axis-B mutant to another protected suite
 # — already PROTECTED, and carrying the identical `==` line — leaves this suite
 # at rc 0. Its `count=exact` credit is therefore NOMINAL. Reported rather than
 # silently patched, because a one-character fix to another entry's suite inside
@@ -846,9 +851,6 @@ _CANDIDATE_DESC='tracked *test-*.sh'
 # your-org/nexus-code#1715 — ONE ENTRANT, BORN protected (ledger=yes,
 # count=exact): monitor/watcher/test-integration/test-realmodel-respawn-late-render.sh,
 # the same verify stage when the brief's paste renders late.
-# your-org/nexus-code#1496 — ONE ENTRANT, BORN protected (ledger=yes,
-# count=exact): monitor/watcher/test-claude-md-fallback-collapse.sh, the
-# executor of CLAUDE.md's FALLBACK-COLLAPSE block.
 # your-org/nexus-code#1557 — ONE ENTRANT, BORN protected (ledger=yes,
 # count=exact): monitor/watcher/test-public-mirror-overlay-files.sh, the
 # overlay `file` verb and the source-side lint of carried mirror-only workflows.
@@ -900,12 +902,43 @@ _CANDIDATE_DESC='tracked *test-*.sh'
 # (test-recover-service-gh-env, test-request-decline-ledger-timeout) were
 # written count=none and RAISED to the protected form rather than recorded as
 # unprotected.
+# your-org/nexus-code#1949 — ONE ENTRANT, BORN protected (ledger=yes via
+# `th_summary_and_exit`, count=exact via its EXPECTED census):
+# monitor/watcher/test-agent-shell.sh, the agent-shell selector and its launchers.
+# your-org/nexus-code#1986 (#1698) — ONE ENTRANT, written ledger-only and RAISED
+# to the protected form when this guard classified it count=none (ledger=yes,
+# count=exact via EXPECTED_ASSERTIONS): monitor/watcher/test-probe-prefetch.sh,
+# the prelude's asynchronous bounded-parallel probe prefetch and render-once.
+# your-org/nexus-code#1997 — ONE ENTRANT, BORN protected (ledger=yes via
+# `th_summary_and_exit`, count=exact via its EXPECTED census):
+# monitor/watcher/test-job-precheck.sh, `ng job-precheck` (DESK-TRIM r1).
+# TWO ENTRANTS for the standard Slurm job template (ng job-new), both BORN
+# protected (ledger=yes via `th_summary_and_exit`, count=exact via an
+# EXPECTED derived in-suite from its own assertion sites):
+# monitor/watcher/test-job-new.sh and monitor/watcher/test-slurm-rss-watchdog.sh.
+# your-org/nexus-code#2016 — ONE ENTRANT, written ledger-only and RAISED to the
+# protected form when this guard classified it count=none (ledger=yes,
+# count=exact via EXPECTED_ASSERTIONS): monitor/watcher/test-cockpit-paste-guard.sh,
+# the svc cockpit's paste guard and paste-followup's pre-paste agent check.
+# your-org/nexus-code#2075 — ONE ENTRANT, BORN protected (ledger=yes via
+# `th_summary_and_exit`, count=exact via its EXPECTED census):
+# monitor/watcher/test-job-precheck-scan.sh, job-precheck's repository-scan cost and equivalence.
+# ONE ENTRANT RECORDED with the root JupyterLab scratch layout (your-org/
+# your-nexus#560). A new suite for jupyter-root-dir.sh and jupyter-up.sh's
+# scratch layout, written `ledger=yes count=exact` (th_summary_and_exit plus an
+# EXPECTED_ASSERTIONS census), so it belongs here rather than in the manifest;
+# the guard reddened `CORPUS SURPLUS: 594 enumerated, 593 pinned` and named it
+# `::ledger=yes::count=none` before the census was added.
+#
+#     monitor/watcher/test-jupyter-root-dir.sh
+#
 PROTECTED='monitor/cc-harness/test-cc-harness-gate-coverage-trackedness.sh
 monitor/test-obligations.sh
 monitor/test-window-key.sh
 monitor/watcher/test-absent-evidence-precedence.sh
 monitor/watcher/test-agent-delivery-latency-envelope.sh
 monitor/watcher/test-agent-delivery.sh
+monitor/watcher/test-agent-shell.sh
 monitor/watcher/test-agents-md-guard.sh
 monitor/watcher/test-agent-tmpdir.sh
 monitor/watcher/test-api-hold.sh
@@ -933,34 +966,8 @@ monitor/watcher/test-cc-update-no-remote-code.sh
 monitor/watcher/test-changelog-merge-union.sh
 monitor/watcher/test-ci-band-coverage.sh
 monitor/watcher/test-ci-band-verdict.sh
-monitor/watcher/test-claude-md-ancestor-timeline.sh
-monitor/watcher/test-claude-md-arm-order-shadowing.sh
-monitor/watcher/test-claude-md-backtick-substitution.sh
-monitor/watcher/test-claude-md-count-provenance.sh
-monitor/watcher/test-claude-md-count-vs-list.sh
-monitor/watcher/test-claude-md-dash-pattern-option.sh
 monitor/watcher/test-claude-md-entry-budget.sh
-monitor/watcher/test-claude-md-fallback-collapse.sh
-monitor/watcher/test-claude-md-fromisoformat.sh
-monitor/watcher/test-claude-md-grep-bre-dialect.sh
-monitor/watcher/test-claude-md-grep-h-order.sh
-monitor/watcher/test-claude-md-guards-for-diff.sh
-monitor/watcher/test-claude-md-marker-ownership.sh
-monitor/watcher/test-claude-md-merge-enumeration.sh
-monitor/watcher/test-claude-md-nullcmd-redirect.sh
-monitor/watcher/test-claude-md-pane-state-vocabulary.sh
-monitor/watcher/test-claude-md-pathspec-glob-depth.sh
-monitor/watcher/test-claude-md-pipeline-status.sh
-monitor/watcher/test-claude-md-population-enrolment.sh
-monitor/watcher/test-claude-md-printf-status-clobber.sh
-monitor/watcher/test-claude-md-procmatch-argv.sh
-monitor/watcher/test-claude-md-python-backref-escape.sh
-monitor/watcher/test-claude-md-repo-walkup.sh
-monitor/watcher/test-claude-md-shell-wrapped-coreutil.sh
-monitor/watcher/test-claude-md-shopt-dynamic-scope.sh
-monitor/watcher/test-claude-md-tmux-socket-selection.sh
-monitor/watcher/test-claude-md-worktree-blind-spot.sh
-monitor/watcher/test-claude-md-zsh-path-tie.sh
+monitor/watcher/test-cockpit-paste-guard.sh
 monitor/watcher/test-codex-run-real.sh
 monitor/watcher/test-codex-run.sh
 monitor/watcher/test-codex-worker.sh
@@ -1000,9 +1007,12 @@ monitor/watcher/test-integration/test-realmodel-respawn-verify.sh
 monitor/watcher/test-integration/test-realmodel-trust-dialog.sh
 monitor/watcher/test-integration/test-realmodel-trust-sandboxed-env.sh
 monitor/watcher/test-issue-ref.sh
+monitor/watcher/test-jupyter-root-dir.sh
 monitor/watcher/test-knob-default-agrees.sh
 monitor/watcher/test-labsh-pin.sh
 monitor/watcher/test-longjob-slurm-overtime.sh
+monitor/watcher/test-longjob-cfg-batch.sh
+monitor/watcher/test-perf-fastpaths.sh
 monitor/watcher/test-argv-credential-lint.sh
 monitor/watcher/test-mail-path-lint.sh
 monitor/watcher/test-merge-ref-base.sh
@@ -1028,9 +1038,11 @@ monitor/watcher/test-over-limit-stale-stamp.sh
 monitor/watcher/test-pane-state-asyncrun-liveness.sh
 monitor/watcher/test-pane-state-claude-identity.sh
 monitor/watcher/test-pane-state-codex.sh
+monitor/watcher/test-pane-state-hook-shell.sh
 monitor/watcher/test-pane-state-mcp-helper.sh
 monitor/watcher/test-pane-state-resolver-precondition.sh
 monitor/watcher/test-pane-state-restart-quiescence.sh
+monitor/watcher/test-pane-state-shadow.sh
 monitor/watcher/test-pane-state-wrapped-idle.sh
 monitor/watcher/test-paste-dead-pane-guard-arms.sh
 monitor/watcher/test-paste-deliver.sh
@@ -1038,6 +1050,7 @@ monitor/watcher/test-paste-followup-receipt-and-usage.sh
 monitor/watcher/test-population-primary-shape.sh
 monitor/watcher/test-prelude-render-deadline.sh
 monitor/watcher/test-prelude-sweep-reuse.sh
+monitor/watcher/test-probe-prefetch.sh
 monitor/watcher/test-proc-exists-authorized.sh
 monitor/watcher/test-proc-kill-authorized.sh
 monitor/watcher/test-proc-redirect-order.sh
@@ -1045,11 +1058,13 @@ monitor/watcher/test-provenance-harness-field.sh
 monitor/watcher/test-public-mirror-build-entry-guard.sh
 monitor/watcher/test-public-mirror-dictionary-coverage.sh
 monitor/watcher/test-public-mirror-leak-gate-commit.sh
+monitor/watcher/test-public-mirror-leak-gate-messages.sh
 monitor/watcher/test-public-mirror-overlay-drift.sh
 monitor/watcher/test-public-mirror-overlay-files.sh
 monitor/watcher/test-public-mirror-symlink-target.sh
 monitor/watcher/test-public-mirror-sync-base.sh
 monitor/watcher/test-public-mirror-verify-build.sh
+monitor/watcher/test-read-allowlist-guard.sh
 monitor/watcher/test-realmodel-overlimit-unmeasured.sh
 monitor/watcher/test-recover-pidfile-sync.sh
 monitor/watcher/test-registry-unreadable-refusal.sh
@@ -1096,6 +1111,7 @@ monitor/watcher/test-spawn-guard-fail-closed.sh
 monitor/watcher/test-spawn-worker-state-dir.sh
 monitor/watcher/test-spawn-worker-trust-verify.sh
 monitor/watcher/test-stamp-clear-splitbrain.sh
+monitor/watcher/test-startup-target-guard.sh
 monitor/watcher/test-state-dir-propagation.sh
 monitor/watcher/test-strip-heredocs.sh
 monitor/watcher/test-stub-claude-classifier-sigpipe.sh
@@ -1116,7 +1132,9 @@ monitor/watcher/test-tmuxwrap-lint-conformance.sh
 monitor/watcher/test-trap-bare-return-lint.sh
 monitor/watcher/test-trust-config-clobber-mechanism.sh
 monitor/watcher/test-uncounted-abort-lint.sh
+monitor/watcher/test-upload-asset-layout.sh
 monitor/watcher/test-upload-asset-positional.sh
+monitor/watcher/test-upload-asset-readonly-source.sh
 monitor/watcher/test-upload-asset-root-pinning.sh
 monitor/watcher/test-uv-builds-gc.sh
 monitor/watcher/test-v2-task-rc-propagation.sh
@@ -1135,6 +1153,7 @@ monitor/watcher/test-public-mirror-leak-gate-fail-closed.sh
 monitor/watcher/test-urgent-decision-surface.sh
 monitor/watcher/test-worker-floor-synthetic-fixtures.sh
 monitor/watcher/test-recover-service-gh-env.sh
+monitor/watcher/test-recover-service-tz-env.sh
 monitor/watcher/test-request-decline-ledger-timeout.sh
 monitor/watcher/test-svc-boot-starting.sh
 monitor/watcher/test-svc-url-redact.sh
@@ -1145,7 +1164,25 @@ monitor/watcher/test-skeptic-parallel-rounds.sh
 monitor/watcher/test-host-pin-lint.sh
 monitor/watcher/test-degraded-enter-exit.sh
 monitor/watcher/test-pane-state-footer-eol.sh
-monitor/watcher/test-integration/test-realmodel-working-background.sh'
+monitor/watcher/test-integration/test-realmodel-working-background.sh
+monitor/watcher/test-cwd-heal.sh
+monitor/watcher/test-ro-retry.sh
+monitor/watcher/test-fs-blip.sh
+monitor/watcher/test-hb-rmw.sh
+monitor/watcher/test-respawn-spawn-lock.sh
+monitor/watcher/test-tmux-alias-cache.sh
+monitor/watcher/test-pane-state-combined-read.sh
+monitor/watcher/test-idle-section-timing.sh
+monitor/watcher/test-secrets-convention.sh
+monitor/watcher/test-slurm-env-assert.sh
+monitor/watcher/test-slurm-mem-guard.sh
+monitor/watcher/test-job-scratch.sh
+monitor/watcher/test-job-precheck.sh
+monitor/watcher/test-job-new.sh
+monitor/watcher/test-slurm-rss-watchdog.sh
+monitor/watcher/test-job-precheck-scan.sh
+monitor/watcher/test-uv-link-guard.sh
+monitor/watcher/test-scan-print.sh'
 
 _corpus_verdict() {   # <scanned> <indep> <pinned> -> rc 0 sound, rc 1 + reason
     local scanned="$1" indep="$2" pinned="$3"

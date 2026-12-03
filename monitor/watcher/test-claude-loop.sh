@@ -100,6 +100,7 @@ if [[ "\${1:-}" == "--help" ]]; then
     printf '.' >> "$CLAUDE_PROBE_COUNTER"
     echo "Usage: claude [options]"
     echo "  --model <model>     Model for the session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 # Append one byte per call so wc -c is the call count.
@@ -244,6 +245,7 @@ if [[ "\${1:-}" == "--help" ]]; then
     printf '.' >> "$CLAUDE_PROBE_COUNTER"
     echo "Usage: claude [options]"
     echo "  --model <model>     Model for the session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 printf '.' >> "$CLAUDE_COUNTER"
@@ -282,6 +284,7 @@ if [[ "\${1:-}" == "--help" ]]; then
     printf '.' >> "$CLAUDE_PROBE_COUNTER"
     echo "Usage: claude [options]"
     echo "  --model <model>     Model for the session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 printf '.' >> "$CLAUDE_COUNTER"
@@ -349,6 +352,7 @@ if [[ "\${1:-}" == "--help" ]]; then
     printf '.' >> "$CLAUDE_PROBE_COUNTER"
     echo "Usage: claude [options]"
     echo "  --model <model>     Model for the session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 printf '.' >> "$CLAUDE_COUNTER"
@@ -405,6 +409,7 @@ if [[ "\${1:-}" == "--help" ]]; then
     printf '.' >> "$CLAUDE_PROBE_COUNTER"
     echo "Usage: claude [options]"
     echo "  --model <model>     Model for the session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 printf '.' >> "$CLAUDE_COUNTER"

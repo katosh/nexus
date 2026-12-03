@@ -309,6 +309,9 @@ skeptic|{s}|monitor/skeptic-channel.sh|_safe
 decisions|{w}|monitor/watcher/_idle_probe.sh|decisions/
 footgun-seen|{s}|monitor/hooks/bash-footgun-guard.sh|wk_encode
 orphan-async-woken|{s}|monitor/watcher/_orphan_async.sh|_orphan_async_enc
+declared-exceptions|{s}|monitor/ng|declared-exceptions/$(wk_encode
+bg-members|{w}|monitor/watcher/_idle_probe.sh|bg-members
+background-progress|{w}|monitor/watcher/_idle_probe.sh|background-progress/%s
 '
 
 # COMPLETENESS: every non-tsv manifest surface must appear in the table.
@@ -385,12 +388,33 @@ assert_no_file  "…having actually pruned the KEY-formed cache" \
     "$STATE_DIR/spawn-prompts/$(wk_encode 'rw941.dot').txt"
 assert_no_file  "…and the RAW-formed stamp"             "$STATE_DIR/user-prompt/rw941.dot"
 
+# #2084: a wrapped worker's wrap-up-output/<key>/ is a DIRECTORY and the
+# `ng wrap-up --last` replay record: retire-window must not call it a failed prune.
+reset_state
+mkdir -p "$STATE_DIR/wrap-up-output/$(wk_encode 'rw2084')"
+: > "$STATE_DIR/wrap-up-output/$(wk_encode 'rw2084')/last"
+OUT=$(env NEXUS_STATE_DIR="$STATE_DIR" bash "$_test_dir/ng" retire-window 'rw2084' \
+        --assume-absent --keep-window --reason 'test' 2>&1); RC=$?
+assert_eq       "#2084 a window with a wrap-up-output/<key>/ dir retires with prune complete (rc 0)" "$RC" "0"
+assert_not_contains "#2084 …and no PRUNE INCOMPLETE is reported" "$OUT" "PRUNE INCOMPLETE"
+
+# #2084 (loud ends): an incomplete prune is also said on STDOUT, so a caller that
+# reads only stdout sees the half-finished teardown. A legacy-keyed provenance
+# file is a deliberate leftover (the prune never deletes it), so it forces one.
+reset_state
+printf '{}' > "$STATE_DIR/windows/$(wk_legacy_key 'rw.left').json"
+OUT=$(env NEXUS_STATE_DIR="$STATE_DIR" bash "$_test_dir/ng" retire-window 'rw.left' \
+        --assume-absent --keep-window --reason 'test' 2>/dev/null); RC=$?
+assert_eq       "#2084 an incomplete prune exits 1" "$RC" "1"
+assert_contains "#2084 …and stdout gives the kill state (none under --keep-window) and the incomplete prune" "$OUT" "rw.left not killed; prune incomplete:"
+assert_contains "#2084 …and names the way to finish it" "$OUT" "re-run the verb once"
+
 # ---- summary -------------------------------------------------------------
 # Exact count guard: an assertion that never RUNS reports zero failures and
 # reads as a pass. Sized to the number of cases above, not to a floor — a
 # floor tolerates losing exactly the population it exists to check
 # (your-org/nexus-code#938).
-EXPECTED_ASSERTIONS=41
+EXPECTED_ASSERTIONS=46
 assert_eq "assertion-count guard: every assertion above actually ran" "$(( PASS + FAIL ))" "$EXPECTED_ASSERTIONS"
 
 th_summary_and_exit

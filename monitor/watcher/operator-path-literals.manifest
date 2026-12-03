@@ -62,7 +62,8 @@
 #   sentence whose whole point is that the real value comes from the agent's
 #   own `## Worker environment` header.
 #
-# skills/nexus.window-cleanup/SKILL.md       fh-user  1   (:825)
+# skills/nexus.window-cleanup/reference/detail.md  fh-user  1   (:288; moved verbatim
+#   from SKILL.md:825 by your-org/nexus-code#1949)
 #   MEASUREMENT PROVENANCE: it names where a quoted count (12,379 entries) was
 #   taken. A count is a property of a tree and naming that tree is required,
 #   not incidental — stripping the path would make the number uncheckable,
@@ -76,4 +77,4 @@ docs/agent-channel-rfc.md	fh-user	3
 docs/reference/dependency-surface.md	fh-user	1
 monitor/README.md	home-user	1
 skills/nexus.report/SKILL.md	fh-user	1
-skills/nexus.window-cleanup/SKILL.md	fh-user	1
+skills/nexus.window-cleanup/reference/detail.md	fh-user	1

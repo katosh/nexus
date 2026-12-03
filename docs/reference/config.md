@@ -227,10 +227,24 @@ unless you want assets in a separate repo.
 
 `monitor/upload-asset.sh` clones this to `<nexus.root>/assets/`
 (gitignored) and pushes new files to its `main` branch under
-`assets/<issue-N>/…` or `assets/general/…`. URLs returned by
+`assets/<issue-N>/…` (nothing else is accepted). URLs returned by
 `ng upload` are pinned to the post-push commit SHA, so subsequent
 overwrites do not change what an old URL resolves to. See
 [`ng upload`](ng-cli.md#ng-upload).
+
+### `github.upload_scan_patterns`
+
+**Type** path · **Default** unset (no scan)
+
+A pattern file (one extended regex per line). When set, `ng upload` and
+`ng wrap-up` classify the source by content, not extension, before any git
+work: text (no NUL byte, so `.svg`, `.py` and `.html` too) is scanned and a
+match refuses; a PNG, JPEG, GIF or WebP image is scanned as raw bytes (its
+tEXt/EXIF text), but rendered pixels cannot be grepped, so ship a figure with
+its scanned SVG or caption text; an archive or any other binary, PDF included,
+refuses. Matching is case-insensitive. A relative
+path is relative to the nexus root. An unreadable or empty pattern file
+refuses every gated upload (fail closed). See [`ng scan-print`](ng-cli.md#ng-scan-print).
 
 ### `github.bot_app_id`
 
@@ -626,8 +640,8 @@ through the standard env → `config/load.sh` → inline-default ladder.
 | Key | Type | Env override | Default | Governs |
 |---|---|---|---|---|
 | `enforce_auto_decision` | bool | `MONITOR_SKEPTIC_ENFORCE_AUTO_DECISION` | `true` | When truthy, `ng wrap-up` refuses to complete an `auto`-mode hand-off until the worker has recorded a skeptic decision — the wrap-up gate. |
-| `findings_threshold` | int | `MONITOR_SKEPTIC_FINDINGS_THRESHOLD` | `1` | Minimum substantive new findings in a skeptic pass to warrant a further recursive pass. Floored at `1` (a `0` would recommend a second pass on a clean run, defeating the diminishing-returns rule). |
-| `max_depth` | int | `MONITOR_SKEPTIC_MAX_DEPTH` | `3` | Recursion cap on the skeptic chain. Depth strictly increments and is capped, so the chain terminates after at most `max_depth + 1` passes. |
+| `findings_threshold` | int | `MONITOR_SKEPTIC_FINDINGS_THRESHOLD` | `1` | Minimum substantive new findings for a skeptic to owe its next pass on the reviewed party's answer. Floored at `1` (a `0` would ask for another pass on a clean run). |
+| `max_depth` | int | `MONITOR_SKEPTIC_MAX_DEPTH` | `3` | Depth cap for skeptics of skeptics, each spawned only on pushback; a skeptic's own passes never increment depth. At the cap the orchestrator decides (#2039). |
 | `await_timeout_seconds` | int (s) | `MONITOR_SKEPTIC_AWAIT_TIMEOUT_SECONDS` | `900` | Per-call ceiling for `skeptic-channel.sh await`; a single blocking call is bounded by this, then exits (the worker re-enters await, which re-heartbeats). |
 | `await_interval_seconds` | int (s) | `MONITOR_SKEPTIC_AWAIT_INTERVAL_SECONDS` | `5` | Poll cadence inside the `await` loop. |
 | `await_hang_seconds` | int (s) | `MONITOR_SKEPTIC_AWAIT_HANG_SECONDS` | `600` | Idle-probe exemption window: a worker parked in `await` is not treated as hung until its pane has been static past this threshold. |

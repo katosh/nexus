@@ -426,6 +426,50 @@ _cc_auto_evaluator_stale() {
     return 0
 }
 
+# ---- retire a FINISHED evaluator promptly (operator, PR #2098 Q2) ---------
+#
+# "keep but I should not need to drive it. This should be fully automaic."
+# An evaluator that has recorded its outcome and gone idle is done, but its
+# window used to sit at the prompt until the 30-min stale reclaim above, or
+# until someone closed it. Twelve daily rounds between 2026-10-20 and 11-19
+# deferred on exactly that window (`skipped-window-alive`, state=idle). This
+# closes it on the next tick instead, from two facts, both required:
+#   1. an outcome was recorded AFTER this evaluator was spawned (`last-eval`'s
+#      `date` >= `evaluator-spawned-at`), so the round is not mid-evaluation;
+#   2. the pane is POSITIVELY stalled (the same allowlist as the reclaim) for
+#      CC_AUTO_EVALUATOR_DONE_GRACE_SECONDS, so a report or a comment written
+#      after the outcome is not cut off. A working or indeterminate pane is
+#      never retired.
+# The detached restart hand-off runs under setsid and survives the window.
+# Chosen: 300 s grace (no tool default; long enough for a wrap-up turn to
+# start, short against the 1800 s reclaim).
+: "${CC_AUTO_EVALUATOR_DONE_GRACE_SECONDS:=300}"
+
+# _cc_auto_retire_finished_evaluator <auto_dir> <now> [nexus_root]
+# rc 0 iff it closed the evaluator window. Never fails the tick.
+_cc_auto_retire_finished_evaluator() {
+    local dir="${1:?dir required}" now="${2:?now required}" nexus_root="${3:-.}"
+    local spawned_f="$dir/evaluator-spawned-at" spawned="" rec_date rec_epoch
+    [[ -f "$spawned_f" ]] || return 1
+    spawned=$(tr -dc '0-9' < "$spawned_f" 2>/dev/null || true)
+    [[ -n "$spawned" ]] || return 1
+    _cc_auto_window_alive "$CC_AUTO_WINDOW" || { rm -f "$spawned_f" 2>/dev/null; return 1; }
+    [[ -f "$dir/last-eval" ]] || return 1
+    rec_date=$(_cc_update_field "$dir/last-eval" date 2>/dev/null || true)
+    rec_epoch=$(date -d "$rec_date" +%s 2>/dev/null) || return 1
+    (( rec_epoch >= spawned )) || return 1
+    CC_AUTO_EVALUATOR_STALE_SECONDS="$CC_AUTO_EVALUATOR_DONE_GRACE_SECONDS" \
+        _cc_auto_evaluator_stale "$dir" "$CC_AUTO_WINDOW" "$now" "$nexus_root" || return 1
+    tmux kill-window -t ":=$CC_AUTO_WINDOW" 2>/dev/null || true
+    rm -f "$spawned_f" "$dir/evaluator-stalled-since" 2>/dev/null || true
+    _cc_auto_log_decision "$dir" "$(_cc_update_field "$dir/last-eval" candidate 2>/dev/null || echo -)" \
+        "evaluator-window-retired" \
+        "window=$CC_AUTO_WINDOW outcome=$(_cc_update_field "$dir/last-eval" decision 2>/dev/null || echo ?) state=$CC_AUTO_EVAL_STATE idle_for=${CC_AUTO_EVAL_STALL_AGE}s"
+    declare -F log >/dev/null 2>&1 \
+        && log "cc-auto-update: evaluator finished (outcome recorded, idle ${CC_AUTO_EVAL_STALL_AGE}s) — closed window '$CC_AUTO_WINDOW'"
+    return 0
+}
+
 # _cc_auto_skip_streak_bump <auto_dir> — increment and print the count of
 # CONSECUTIVE days on which the round deferred. Called once per deferred
 # day (the caller's own once-per-day gate).
@@ -762,14 +806,8 @@ _cc_auto_reconcile_pending_restart() {
     fi
 
     # 5. Single-flight: never stack a second hand-off on an in-flight one.
-    #    The detached `restart-orchestrator` records its PID first thing; a
-    #    live pid, the armed marker, or a live watchdog window all mean a
-    #    reconcile is already mid-flight.
-    local rpid
-    rpid=$(tr -d '[:space:]' < "$state_dir/restart-orchestrator.pid" 2>/dev/null || true)
-    if [[ "$rpid" =~ ^[0-9]+$ ]] && kill -0 "$rpid" 2>/dev/null; then
-        return 0
-    fi
+    #    The armed marker or a live watchdog window means a reconcile is
+    #    mid-flight; a second claimant is refused by the verb's own flock.
     [[ -f "$state_dir/restart-watchdog-armed" ]] && return 0
     _cc_auto_window_alive "$CC_AUTO_WATCHDOG_WINDOW" && return 0
 
@@ -832,7 +870,7 @@ _cc_auto_reconcile_pending_restart() {
     rm -f "$auto_dir/reconcile-deferred.last" 2>/dev/null || true
 
     # 7. Fire. Stamp the cooldown BEFORE launching (a partially-failed
-    #    launch must not re-fire next tick), audit + log + notify, then hand
+    #    launch must not re-fire next tick), audit + log, then hand
     #    off to the SAME detached watchdog-mediated `restart-orchestrator`
     #    verb cmd_safe uses. The candidate is the EFFECTIVE installed
     #    version — the orchestrator must come up on the binary already on
@@ -844,8 +882,8 @@ _cc_auto_reconcile_pending_restart() {
         "running=$running -> $effective; detached restart-orchestrator sid=$sid"
     declare -F log >/dev/null 2>&1 \
         && log "cc-auto-update: orchestrator version-split (running=$running installed=$effective) — reconciling via the detached watchdog-mediated restart (sid=$sid)"
-    command -v sandbox-notify >/dev/null 2>&1 \
-        && sandbox-notify "cc-auto-update: orchestrator on old binary ($running < $effective) — reconciling restart under watchdog" || true
+    # No bell: finishing a routine adoption notifies nobody (operator, PR
+    # #2098 Q2). An abort streak still escalates (_cc_auto_write_restart_outcome).
 
     local apply_cmd="${CC_AUTO_APPLY_CMD:-$nexus_root/monitor/cc-auto-update-apply.sh}"
     local detached_log="$auto_dir/detached-restart.log"
@@ -909,6 +947,11 @@ _cc_auto_update_tick() {
             *"proposed: "*|*"already proposed"*) declare -F log >/dev/null 2>&1 && log "cc-auto-update: ${_fl_out##*$'\n'}" ;;
         esac
     fi
+
+    # A finished evaluator closes itself (operator, PR #2098 Q2): every tick,
+    # before the due gates, so its window never waits on a person or on the
+    # next round's 30-min stale reclaim.
+    _cc_auto_retire_finished_evaluator "$auto_dir" "$now" "$nexus_root" || true
 
     # THE RETRY PATH (your-org/nexus-code#1657). The daily fire is no longer
     # the only fire: an outcome that did not apply and is not a COMPAT hold
@@ -1195,6 +1238,10 @@ _cc_auto_update_tick() {
     # custom CC_AUTO_WINDOW that was exported to the watcher but not to the
     # evaluator. Best-effort: a write that fails leaves the env default.
     printf '%s\n' "$CC_AUTO_WINDOW" > "$auto_dir/evaluator-window" 2>/dev/null || true
+    # When this evaluator started: an outcome recorded after it means the
+    # round is done (_cc_auto_retire_finished_evaluator).
+    printf '%s\n' "$now" > "$auto_dir/evaluator-spawned-at" 2>/dev/null || true
+    rm -f "$auto_dir/evaluator-stalled-since" 2>/dev/null || true
     declare -F log >/dev/null 2>&1 \
         && log "cc-auto-update FIRED: candidate=$candidate installed=${pinned:-?} spawning evaluator window=$CC_AUTO_WINDOW prompt=$prompt_file"
     if "$spawn_cmd" -n "$CC_AUTO_WINDOW" -c "$nexus_root" -p "$prompt_file" >/dev/null 2>&1; then

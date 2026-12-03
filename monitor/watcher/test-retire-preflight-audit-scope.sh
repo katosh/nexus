@@ -103,9 +103,9 @@ assert_rc "the preflight itself ran to a verdict (GO path reaches all three gate
 assert_eq "AMBIENT action-log delta is ZERO (your-org/nexus-code#1369)" "$(( a - b ))" "0"
 # POSITIVE CONTROL: the audit DID fire — into the scoped dir. Without this the
 # zero above is satisfied by a preflight that logged nothing at all.
-assert_eq "POSITIVE CONTROL: all three gate events landed in the SCOPED dir" \
+assert_eq "POSITIVE CONTROL: the start row and all three gate events landed in the SCOPED dir" \
     "$(scoped_events "$SCOPED1")" \
-    "skeptic-disposition-gate,skeptic-marker-gate,skeptic-obligation-gate"
+    "preflight-start,skeptic-disposition-gate,skeptic-marker-gate,skeptic-obligation-gate"
 assert_not_contains "…and the ambient log carries no row for the fixture window" \
     "$(cat "$AMBIENT_LOG")" '"window":"rpas-a2"'
 
@@ -124,9 +124,9 @@ NEXUS_STATE_DIR="$AMBIENT2" bash "$PREFLIGHT" rpas-a1 --state-dir "$SCOPED2" --n
 a=$(wc -l < "$AMBIENT2/action-log.jsonl")
 assert_rc "the preflight ran to a verdict under an ambient pin" "$rc" "0"
 assert_eq "ambient NEXUS_STATE_DIR log delta is ZERO when --state-dir names another dir" "$(( a - b ))" "0"
-assert_eq "POSITIVE CONTROL: the three gate events landed in the --state-dir" \
+assert_eq "POSITIVE CONTROL: the start row and the three gate events landed in the --state-dir" \
     "$(scoped_events "$SCOPED2")" \
-    "skeptic-disposition-gate,skeptic-marker-gate,skeptic-obligation-gate"
+    "preflight-start,skeptic-disposition-gate,skeptic-marker-gate,skeptic-obligation-gate"
 
 # ---------------------------------------------------------------------------
 echo "=== the export is the mechanism: the preflight hands NEXUS_STATE_DIR to EVERY child ==="
@@ -157,14 +157,85 @@ SD_ENV_LOG="$ENV_LOG" env -u NEXUS_STATE_DIR NEXUS_ROOT="$AMBIENT" \
     --reports-dir "$REPORTS_DIR" --pane-state idle >/dev/null 2>&1
 n_calls=$(grep -c . "$ENV_LOG" || true)
 n_scoped=$(awk -F'\t' -v s="$SCOPED3" '$2 == s' "$ENV_LOG" | grep -c . || true)
-assert_eq "POSITIVE CONTROL: the stand-in ng was invoked at least three times (the log-action sites)" \
-    "$(( n_calls >= 3 ))" "1"
+assert_eq "POSITIVE CONTROL: the stand-in ng was invoked at least four times (the log-action sites)" \
+    "$(( n_calls >= 4 ))" "1"
 assert_eq "EVERY ng child saw NEXUS_STATE_DIR == the --state-dir (export, not just the three prefixes)" \
     "$n_scoped" "$n_calls"
 assert_not_contains "…and none saw it unset" "$(cat "$ENV_LOG")" '<unset>'
 
+# ---------------------------------------------------------------------------
+echo "=== #1953 item 6: the START row opens the run and pairs with its gate rows by run= ==="
+# The gate rows are all written at or after the marker gate, so before this the
+# wall a run spent ahead of it (name resolution, the pane-state probe) was not
+# in the record. Assert the row is THERE, carries the run id every gate row of
+# the same run carries, and an entry epoch — a start that cannot be paired is
+# no better than no start.
+_log1="$SCOPED1/action-log.jsonl"
+_start_run=$(jq -r 'select(.agent == "retire-preflight" and .event == "preflight-start") | .run' "$_log1" 2>/dev/null)
+_gate_runs=$(jq -r 'select(.agent == "retire-preflight" and .event != "preflight-start") | .run' "$_log1" 2>/dev/null | sort -u | paste -sd, -)
+assert_eq "the start row carries a run id of the form <pid>-<epoch>" \
+    "$( [[ "$_start_run" =~ ^[0-9]+-[0-9]+$ ]] && echo shaped || echo "unshaped:$_start_run" )" "shaped"
+assert_eq "every gate row of the run carries the SAME run id (the pairing key)" "$_gate_runs" "$_start_run"
+assert_eq "the start row names the key it was given (target=, logged before name resolution)" \
+    "$(jq -r 'select(.event == "preflight-start") | .target' "$_log1" 2>/dev/null)" "rpas-a2"
+_started=$(jq -r 'select(.event == "preflight-start") | .started' "$_log1" 2>/dev/null)
+assert_eq "started= is a whole-second epoch no earlier than this suite's own start" \
+    "$( [[ "$_started" =~ ^[0-9]+$ ]] && (( _started >= NOW )) && echo ok || echo "bad:$_started" )" "ok"
+
+# ---------------------------------------------------------------------------
+echo "=== #1953 item 6: a FAILING or HUNG start write changes neither verdict nor exit code ==="
+# Best-effort is asserted, not asserted-about. A stand-in ng whose log-action
+# for the start row FAILS (rc 1), or HANGS past the bound, beside a reference
+# run whose start write succeeds. The stand-in answers the two probes as the
+# GO path, so the reference verdict is safe=1 rc 0 and any difference is the
+# start write's doing. The positive control (the stand-in WAS asked for the
+# start row) keeps a run that never attempted the write from passing.
+_sd2="$WORK/selfdir2"; mkdir -p "$_sd2"
+for _f in _bookkeeping.sh _obligations.sh watcher retire-preflight.sh; do
+    ln -s "$_repo_root/monitor/$_f" "$_sd2/$_f" 2>/dev/null || true
+done
+cat > "$_sd2/ng" <<'SDNG2'
+#!/usr/bin/env bash
+case "${1:-}" in
+  skeptic-obligations) printf 'window=%s key=%s outstanding=0 ledger=absent\n' "${2:-}" "${2:-}" ;;
+  skeptic-disposition) printf 'state=no-report source=none report= report_mtime=0 blocking=0 reports=0 detail=\n' ;;
+  log-action)
+    if [[ "${4:-}" == "preflight-start" ]]; then
+        printf 'start-attempted\n' >> "${SD2_LOG:?}"
+        case "${SD2_START_MODE:-ok}" in
+          fail) exit 1 ;;
+          hang) exec sleep 30 ;;
+        esac
+    fi ;;
+esac
+exit 0
+SDNG2
+chmod +x "$_sd2/ng"
+_run_sd2() {   # _run_sd2 <mode> — prints "<rc>|<stdout>"
+    local scoped="$WORK/scoped-sd2-$1" out rc
+    mkdir -p "$scoped"
+    out=$(SD2_LOG="$WORK/sd2-$1.log" SD2_START_MODE="$1" RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT=3 \
+        env -u NEXUS_STATE_DIR NEXUS_ROOT="$AMBIENT" \
+        bash "$_sd2/retire-preflight.sh" rpas-fo --state-dir "$scoped" --now "$NOW" \
+        --reports-dir "$REPORTS_DIR" --pane-state idle 2>/dev/null); rc=$?
+    printf '%s|%s' "$rc" "$out"
+}
+_ref=$(_run_sd2 ok)
+assert_eq "REFERENCE: with a working start write the run is the GO verdict" "${_ref%%|*}" "0"
+_t0=$SECONDS
+_fail=$(_run_sd2 fail)
+assert_eq "POSITIVE CONTROL: the failing stand-in WAS asked for the start row" \
+    "$(cat "$WORK/sd2-fail.log" 2>/dev/null)" "start-attempted"
+assert_eq "a FAILED start write leaves the exit code AND the verdict line byte-identical" "$_fail" "$_ref"
+_hang=$(_run_sd2 hang); _hang_s=$(( SECONDS - _t0 ))
+assert_eq "POSITIVE CONTROL: the hanging stand-in WAS asked for the start row" \
+    "$(cat "$WORK/sd2-hang.log" 2>/dev/null)" "start-attempted"
+assert_eq "a HUNG start write (killed at the bound) leaves the exit code AND the verdict line byte-identical" "$_hang" "$_ref"
+assert_eq "…and the hang is bounded (RETIRE_PREFLIGHT_DISPOSITION_TIMEOUT=3, stand-in sleeps 30): both runs < 25 s" \
+    "$(( _hang_s < 25 ))" "1"
+
 # ---- assertion-count guard ------------------------------------------------
-EXPECTED_ASSERTIONS=12
+EXPECTED_ASSERTIONS=22
 _ran=$(( ${PASS:-0} + ${FAIL:-0} ))
 if (( _ran == EXPECTED_ASSERTIONS )); then
     printf '  PASS: every declared assertion executed (%d)\n' "$EXPECTED_ASSERTIONS"; _th_pass

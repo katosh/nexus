@@ -308,6 +308,13 @@ chmod +x "$WORK/pane-state-stub"
 mkdir -p "$WORK/bin"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/sandbox-notify"; chmod +x "$WORK/bin/sandbox-notify"
 
+# The fake REPL runs under a copy of bash NAMED `claude`: paste-followup.sh
+# refuses a pane whose process tree holds no claude/codex binary, judged by
+# /proc/<pid>/exe (your-org/nexus-code#2016), and `bash fakecc.sh` is exactly
+# such a pane. A symlink would not do: exe resolves through it.
+mkdir -p "$WORK/agentbin"
+cp "$(command -v bash)" "$WORK/agentbin/claude"
+
 # ---- one row = one private server + one fake REPL -------------------------
 ROW_RC=""; ROW_OUT=""; D=""; SOCK=""
 row_open() {   # row_open <mode> [transcript=1|0]
@@ -328,7 +335,7 @@ row_open() {   # row_open <mode> [transcript=1|0]
     local p
     p=$(env -u TMUX NEXUS_STATE_DIR="$D/state" PATH="$WORK/bin:$PATH" \
         "$TMUX_BIN" -L "$SOCK" -f "$TCONF" new-session -d -s 0 -n orchestrator -P -F '#{pane_id}' -x 200 -y 50 \
-        "bash $WORK/fakecc.sh $D $TRANSCRIPT") || { ROW_RC="rig"; return 1; }
+        "$WORK/agentbin/claude $WORK/fakecc.sh $D $TRANSCRIPT") || { ROW_RC="rig"; return 1; }
     th_tmux_wait_pane env -u TMUX "$TMUX_BIN" -L "$SOCK" -- "$p" RDY 30 || { ROW_RC="rig"; return 1; }
     PANE="$p"
 }

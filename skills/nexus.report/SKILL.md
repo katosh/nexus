@@ -1,5 +1,5 @@
 ---
-description: "Write reports/{project}_{ts}_{slug}.md before finishing, going idle, or on context pressure. Required sections + the Infrastructure Issues feedback loop."
+description: "Write reports/{project}_{ts}_{slug}.md before finishing, going idle or on context pressure: required sections, `ng report-init` / `report-check` / `wrap-up`, and the triage for Infrastructure Issues."
 ---
 
 # nexus.report — agent report convention
@@ -149,18 +149,20 @@ fanout: <N> spawned / <M> returned   # optional; validated only when present, M 
 - Exact commands or instructions to pick up where this left off.
 - Branch name if applicable.
 - Any context that would be lost without this report.
+- Only paths that survive a sandbox restart (`reports/`, `work/…`):
+  a restart wipes `/tmp`, `$TMPDIR` and the session scratchpad.
 
 ## Infrastructure Issues
-- Anything that made the work harder than it needed to be, even if
-  you worked around it. Be specific: what you tried, what happened,
-  what you expected.
-- Omit the section entirely if nothing came up. No placeholders.
+- Only a tool defect you reproduced and expect to recur (see the
+  triage below). What you ran, what happened, what you expected,
+  and the cheapest fix you would propose.
+- Omit the section entirely if nothing qualifies. No placeholders.
 ```
 
 The five content sections (`Summary`, `What Was Done`, `Current
 State`, `What Remains`, `How to Resume`) are mandatory.
-`Infrastructure Issues` is conditional — present and substantive
-when something hurt, omitted when nothing did.
+`Infrastructure Issues` is conditional — present when a tool defect
+passed the triage below, omitted otherwise.
 
 `monitor/ng report-check <path>` validates a report against this
 schema (frontmatter fields, the five sections, body length ≥
@@ -241,40 +243,33 @@ and it is what makes an idempotent re-run detectable — compose from
 the whole report and every re-wrap would edit the comment. The
 coupling was never the defect. The **unannounced loss** was.
 
-## Why `Infrastructure Issues` matters (read this even if nothing came up)
+## Infrastructure Issues: triage before you write one
 
-This section is the **source material for periodic tooling
-meta-reviews**. The 2026-04-28 review
-(`reports/nexus_2026-04-28_202950_infrastructure-meta-review.md`)
-triaged 173 reports — 93 of them carrying `## Infrastructure Issues`
-content — and clustered the cross-cutting themes into a 15-item
-ranked backlog of fixes the workspace shipped or queued. Themes
-surfaced (each cited 6+ times) included:
+Operator instruction, 2026-11-19: many issues were filed as
+infrastructure problems that an instruction or a change of behaviour
+would have settled, and each one grew the tooling. Infrastructure
+should carry the common path; the rare case takes judgement. So when
+something was hard, pick the FIRST line that fits:
 
-- `monitor/ng react` exits silently on success — 11 reports.
-- The bot's GitHub App was installed on a subset of `<your-org>/*`,
-  blocking cross-repo writes — 16 reports.
-- `ng pr create` and `ng issue create` were repo-locked to the nexus
-  with no `--repo` flag — 8 reports.
-- `mint-token.sh` returned empty silently from a non-nexus-root cwd —
-  1 report, but the highest-severity finding (security boundary
-  bypassed by falling through to user `gh` auth).
+1. **You skipped a rule or misused a tool.** Change your approach and
+   carry on. Nothing to record.
+2. **A rule or doc was missing, wrong or hard to find.** Say so in one
+   line under `## What Remains`, naming the file and the sentence you
+   would add or change. That is an instruction fix, not infrastructure.
+3. **A rare or complicated case** (an unusual state, a conflict between
+   two rules, a one-off environment problem). Ask the orchestrator to
+   take care of it and continue with what does not depend on it. Note
+   the ask in one line under `## What Remains`, so a second occurrence
+   can be recognised as one. Do not build a workaround tool, and do
+   not propose a guard for it.
+4. **A tool defect you reproduced that will recur** (wrong answer at
+   rc 0, a refusal with no way forward, data at risk). Record it under
+   `## Infrastructure Issues`: one paragraph, the command, the observed
+   and expected result, and the cheapest fix.
 
-None of those would have been spotted without agents writing them
-down. If your run hit any of:
-
-- A command that was hard to discover or had surprising behaviour.
-- Confusing or missing documentation.
-- Broken / flaky tooling, or sandbox / Slurm / environment
-  surprises.
-- A GitHub-interface rough edge (auth confusion, missing `ng` verbs,
-  misleading errors).
-- Agent-to-agent communication friction (paste-buffer weirdness,
-  lost follow-ups, unclear routing).
-
-— record it. One paragraph per issue, with concrete reproduction
-detail. Don't write placeholders ("nothing to report") — just omit
-the section.
+A new guard, lint, hook or test suite is the most expensive fix there
+is: it is read, run and maintained forever. Propose one only when the
+same rule has demonstrably failed more than once.
 
 ## When to write a report
 
@@ -338,11 +333,11 @@ When you need an asset URL without a comment (e.g. embedding in
 a PR body), upload it directly:
 
 ```bash
-url=$(./monitor/ng upload reports/<your-report>.md)
+url=$(./monitor/ng upload reports/<your-report>.md --issue <N>)
 # in the comment body:  [full report]($url)
 ```
 
-`ng upload` routes `reports/*.md` to `assets/reports/<basename>`
+`ng upload ... --issue N` places a file at `assets/N/<basename>`
 on the asset repo's `main` branch and prints a SHA-pinned
 `blob/<sha>/...` URL that renders as a page on github.com.
 See the `nexus.bot` skill for the full upload-rule cheatsheet.
@@ -354,6 +349,41 @@ the asset in the report and its `## Summary`; ship an `.md` or images beside
 any HTML, because raw HTML does not render on GitHub. `ng wrap-up` warns when
 its link comment names an Artifact with no asset beside it (the report's own
 asset link does not count, since it is not a copy of that deliverable).
+
+### `ng wrap-up` traps
+
+- `--no-comment` still UPLOADS the report; only `--no-upload` (implies
+  `--no-comment`) suppresses it. Read the dry run every time, and treat any
+  `ng` verb that takes a report path as an upload until shown otherwise.
+- A REPEAT wrap-up on the same issue+report re-points or EDITs the first
+  comment in place and can replace a custom body with the template,
+  printing `UPDATED`/`EDITED` at rc 0. Save a custom body first; restore
+  with `ng comment-edit <id> --body-file <f> --expect-updated-at <ts>`, and
+  read it back grepping for a string unique to the new body.
+- Never wrap `ng wrap-up` in an outer `timeout`: rc 124 landed after the
+  post but before the action-log and retain steps, and a re-run would
+  re-arm and displace the live skeptic round. Use `run_in_background`.
+  After an interruption check `ng skeptic-evidence <w>`, the issue's last
+  comment and the `logged action` / `retained window` lines; report the
+  missing steps, do not re-run.
+- `cat >> reports/<guessed name>` silently creates a new file (an
+  unmatched glob becomes a literal name). Resolve the exact path and test
+  `-s` before appending.
+
+### Declaring an exception
+
+Three wrap-up refusals can be declared instead of fixed: `fanout` (no or
+short `fanout:`), `async` (unsettled waits) and `disposition` (a
+`no-further-pass` that contradicts the skeptic gate). Pass
+`--declare-exception "<kind>: <why>"` (repeatable). The wrap-up proceeds,
+prints a WARNING, quotes the declaration in the link comment under
+"Declared exceptions" and records one row per kind in
+`monitor/.state/declared-exceptions/<window>.tsv`. `retire-preflight`
+refuses to close the window until the orchestrator clears each row with
+`ng exception clear <window> <kind> --reason "<what settled it>"` (refused
+from a worker session: you may declare, not clear). Without
+a declaration the refusals are unchanged. Declare only what you cannot
+finish; the window then stays open until someone clears it.
 
 ## The skeptic decision at wrap-up
 
@@ -374,7 +404,7 @@ or acting as one.
   `--skeptic-waive "<reason>"`.
 - **`auto`** — wrap-up prints the responsible-default heuristic and
   requires the worker to record a decision:
-  `ng wrap-up ... --skeptic-decision require|deny --skeptic-rationale
+  `ng wrap-up ... --skeptic-decision require|deny|satisfied --skeptic-rationale
   "<why>"`. A rationale is mandatory for an `auto` decision. Without
   one the result is advisory (recorded as `auto-undecided`), unless
   `monitor.skeptic.enforce_auto_decision` is on, in which case wrap-up
@@ -409,10 +439,10 @@ ng wrap-up <issue> <report> --repo ... \
 ```
 
 This logs a `skeptic-verdict` event, clears the reviewed worker's
-pending marker, and applies the bounded-recursion decision (a
-second-pass skeptic only on substantive new issues, capped at
-`monitor.skeptic.max_depth`, **default 3** — so a chain runs at most
-`max_depth + 1` passes — escalating to the operator at the cap). The
+pending marker, and applies the chain decision (`skills/nexus.skeptic`,
+"The chain": substantive issues mean the same skeptic's next pass; only
+pushback brings a skeptic of the skeptic, capped at
+`monitor.skeptic.max_depth`, where the orchestrator decides). The
 skeptic's report uses the standard five sections plus its verdict and
 the evidence backing it.
 

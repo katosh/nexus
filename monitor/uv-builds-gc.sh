@@ -35,12 +35,12 @@
 # killed — the labsh cold-build kill loop of your-org/nexus-code#1676 killed
 # them every 30 min — leaves the half-built dir behind forever.
 #
-# `uv cache prune` does NOT reclaim them (uv 0.9.25, measured 2026-09-30 on a
-# throwaway cache: a planted 3-day-old `builds-v0/.tmpOLD1` survived `prune`,
-# which removed only an unreferenced `archive-v0` entry). Prune also takes an
-# EXCLUSIVE lock on the cache, which every running uv — including the
-# long-lived `uvx jupyter-lab` serving labsh — holds SHARED for its whole life,
-# so it cannot even start while the service is up. Hence this tool.
+# NO-PRUNE: never run `uv cache prune` (or a package-less `uv cache clean`) on
+# the shared cache. On uv 0.13.7 prune DOES delete these dirs, and in the same
+# call the whole `wheels-v5` index, the archives only it references, and any
+# quarantined `archive-v0/*.incident-*` evidence (measured on a throwaway
+# cache, #2053). It also takes an EXCLUSIVE cache lock that every running uv
+# holds SHARED. This tool removes `builds-v0/.tmp*` only.
 #
 # ── When a dir qualifies (ALL must hold; anything unestablished ⇒ keep) ────
 #   1. it is a real directory (not a symlink) named `.tmp*`, owned by us;

@@ -1,5 +1,5 @@
 ---
-description: "Orchestrator response protocol for a watcher service-health emit (`--- service health ---`): restore first (minimal downtime), dispatch a root-cause worker, open an operator incident issue via `ng service-incident`, apply a reversible documented fix, then verify and close the loop. The availability-and-trust contract for registered infra services."
+description: "Orchestrator response protocol for a watcher service-health emit: restore first, dispatch a root-cause worker, open an incident issue (`ng service-incident`), apply a reversible fix, verify."
 ---
 
 # nexus.service-recovery — responding to a service-health emit
@@ -243,6 +243,11 @@ operator can retune (`config/nexus.yml`, `monitor:` block):
   — policy for registry rows without an explicit 6th column. Pin a
   specific service to `emit-only` (its registry 6th column) when a
   blind restart is unsafe or you want to make the call yourself.
+  `emit-only` does NOT keep a full-stack restart (`svc.sh up`, boot
+  recovery) from starting the service. For a data-safety window — "this
+  service must not start or restart until X" — run
+  `monitor/svc.sh hold <name> --reason "<window>"`, and
+  `svc.sh release <name>` when the window closes (<your-org>/nexus-code#1938).
 - `monitor.service_health.restart_cooldown_seconds` (default 300)
   — min seconds between auto-restarts of the same service.
 - `monitor.service_health.flap_ceiling` (default 3) — attempts

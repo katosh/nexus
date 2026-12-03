@@ -56,6 +56,20 @@
 : "${FS_BC_N:=0}"
 : "${FS_BC_OK:=0}"
 : "${FS_BC_STOPPED:=0}"
+# Blips and remounts (your-org/nexus-code#1905). FS_BLIP_TIMES: epochs of the
+# probe-seen blips inside the flap window. FS_FLAP_NOTED: when the flap note
+# last went out. FS_SENTINEL_*: the held directory fd on NEXUS_ROOT and the
+# path it read when opened. FS_RETRY_CURSOR: bytes of the writers' retry
+# ledger already reported. FS_BC_RESTORED / FS_BC_INHERITED_STOP: the
+# broadcast state a previous watcher left (#1906).
+: "${FS_BLIP_TIMES:=}"
+: "${FS_FLAP_NOTED:=0}"
+: "${FS_SENTINEL_FD:=}"
+: "${FS_SENTINEL_BASE:=}"
+: "${FS_RETRY_CURSOR:=}"
+: "${FS_BC_RESTORED:=0}"
+: "${FS_BC_INHERITED_STOP:=0}"
+: "${FS_BC_RESUME_OWED:=0}"   # panes still STOPPED by an earlier outage whose RESUME was dropped
 _FS_GUARD_MONITOR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)
 
 # ---------------------------------------------------------------------------
@@ -154,7 +168,9 @@ _fs_note_deliver() {   # <text> [target, default $TARGET]
     body="$rd/note.$$.${RANDOM}.md"
     { printf '%s\n' "$text"; printf -- '--- nexus-emit-sig %s %s ---\n' "$(date -Is)" "fsnote$$${RANDOM}"; } > "$body" 2>/dev/null \
         || { printf 'not-delivered (cannot stage the body)'; return 0; }
-    STATE_DIR="$rd/paste-state" "$fn" "$target" "$body" no-liveness-stamp; rc=$?
+    # Writes go to the private dir; the session-id lookup reads the REAL one
+    # (heartbeats are readable on a read-only tree). your-org/nexus-code#1906.
+    PASTE_SID_STATE_DIR="$STATE_DIR" STATE_DIR="$rd/paste-state" "$fn" "$target" "$body" no-liveness-stamp; rc=$?
     rm -f "$body" 2>/dev/null
     case "$rc" in
         0) printf 'delivered' ;;
@@ -253,7 +269,9 @@ _fs_broadcast_workers() {
     if [[ "$kind" == stop ]]; then
         text="[nexus watcher] The project tree is READ-ONLY (cannot write ${STATE_DIR}). Writes, commits, pushes, ng send, ng longjob and test runs in the tree will fail until the sandbox is restarted from outside. STOP starting new work that writes there: record your resume point in your context, do not retry failing writes in a loop, and WAIT. Continue when EITHER a RESUME note arrives OR your session is resumed after a sandbox restart (the usual end of an outage: a restarted watcher cannot send RESUME). Reach the orchestrator with SendMessage. Details: monitor/ng degraded status"
     else
-        text="[nexus watcher] RESUME: the project tree is writable again after ${secs}s read-only. Re-run any write that failed during the outage (reports, commits, ledger rows), check that files you staged elsewhere are copied back, then continue your task."
+        local _for="after ${secs}s read-only"
+        [[ "$secs" =~ ^[0-9]+$ ]] || _for="after a read-only outage that outlived a watcher restart"
+        text="[nexus watcher] RESUME: the project tree is writable again ${_for}. Re-run any write that failed during the outage (reports, commits, ledger rows), check that files you staged elsewhere are copied back, then continue your task."
         [[ -n "$FS_RELOC_PTR" ]] && text="$text A degraded relocation (ng degraded enter) is still in force, so the ledger and inbox are still written outside the tree; the orchestrator owes monitor/ng degraded exit."
     fi
     # A transition supersedes whatever the previous one left queued: a STOP
@@ -268,6 +286,7 @@ _fs_broadcast_workers() {
         FS_BC_QUEUE+="$name"$'\n'
     done < <("${FS_WORKER_LIST_FN:-_idle_list_worker_windows}" 2>/dev/null)
     FS_BC_KIND="$kind"; FS_BC_TEXT="$text"; FS_BC_N=0; FS_BC_OK=0
+    _fs_bc_save
     _fs_broadcast_drain
     return 0
 }
@@ -289,6 +308,15 @@ _fs_broadcast_drain() {
     [[ -n "$FS_BC_QUEUE" ]] || return 0
     local budget="${MONITOR_FS_BROADCAST_BUDGET_SECONDS:-30}" t0=$SECONDS name d left
     [[ "$budget" =~ ^[0-9]+$ ]] || budget=30
+    # A RESUME gets its own, larger budget (your-org/nexus-code#1906): it runs
+    # on a writable tree, nothing else is waiting on it, and every pane left
+    # queued waits a whole scheduler tick (minutes) for the next drain.
+    # CHOSEN default 120: about 20 panes at the measured ~3-5 s per pane once
+    # the session id is found (it was not, which made each pane 26-60 s).
+    if [[ "$FS_BC_KIND" == resume ]]; then
+        budget="${MONITOR_FS_RESUME_BUDGET_SECONDS:-120}"
+        [[ "$budget" =~ ^[0-9]+$ ]] || budget=120
+    fi
     while [[ -n "$FS_BC_QUEUE" ]]; do
         name="${FS_BC_QUEUE%%$'\n'*}"; FS_BC_QUEUE="${FS_BC_QUEUE#*$'\n'}"
         [[ -n "$name" ]] || continue
@@ -296,6 +324,7 @@ _fs_broadcast_drain() {
         d=$(_fs_note_deliver "$FS_BC_TEXT" "$name")
         [[ "$d" == delivered ]] && FS_BC_OK=$(( FS_BC_OK + 1 ))
         log "fs-guard: worker broadcast (${FS_BC_KIND}) to ${name} — ${d}"
+        _fs_bc_save
         if [[ -n "$FS_BC_QUEUE" ]] && (( SECONDS - t0 >= budget )); then
             left=$(printf '%s' "$FS_BC_QUEUE" | grep -c .)
             log "fs-guard: worker broadcast (${FS_BC_KIND}): ${budget}s tick budget spent after ${FS_BC_N} pane(s); ${left} carried to the next tick"
@@ -304,6 +333,7 @@ _fs_broadcast_drain() {
     done
     log "fs-guard: worker broadcast (${FS_BC_KIND}): ${FS_BC_OK} of ${FS_BC_N} worker pane(s) delivered"
     FS_BC_KIND=""; FS_BC_TEXT=""
+    _fs_bc_save
     return 0
 }
 
@@ -438,6 +468,286 @@ _fs_escalate_once() {
     return 0
 }
 
+
+# ---------------------------------------------------------------------------
+# THE BROADCAST SURVIVES A WATCHER RESTART (your-org/nexus-code#1906). On
+# 2026-10-21 the supervisor restarted the watcher two panes into a 20-pane
+# RESUME; the queue lived only in memory, and 18 workers never heard RESUME.
+# The owed state (a STOP was sent, and what is still queued) is written to the
+# degraded run dir after every change, and read back ONCE by a fresh watcher.
+# The run dir is the session $TMPDIR: it survives a watcher restart and is
+# wiped by a sandbox restart, which is right, because a sandbox restart
+# resumes every session and the STOP text already says to read that as RESUME.
+_fs_bc_state_path() {
+    local d; d=$(_fs_rundir_path) || return 1
+    printf '%s/%s.broadcast' "$d" "$(printf '%s' "${STATE_DIR:-.}" | tr -c 'A-Za-z0-9._-' '_')"
+}
+_fs_bc_save() {
+    local f; f=$(_fs_bc_state_path) || return 0
+    if (( ! FS_BC_STOPPED && ! FS_BC_INHERITED_STOP && ! FS_BC_RESUME_OWED )) && [[ -z "$FS_BC_QUEUE" ]]; then
+        rm -f "$f" 2>/dev/null; return 0
+    fi
+    _fs_rundir >/dev/null 2>&1 || return 0
+    { printf 'saved=%s\nstopped=%s\nresume_owed=%s\nkind=%s\n' "$(date +%s 2>/dev/null)" "$(( FS_BC_STOPPED || FS_BC_INHERITED_STOP ))" "$(( FS_BC_RESUME_OWED ))" "$FS_BC_KIND"
+      printf 'text=%s\n' "${FS_BC_TEXT//$'\n'/ }"
+      printf 'queue=%s\n' "$(printf '%s' "$FS_BC_QUEUE" | tr '\n' ' ')"
+    } > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null
+    return 0
+}
+# _fs_bc_restore — once per process. A queued RESUME is taken over as-is; a
+# STOP with no RESUME is remembered (FS_BC_INHERITED_STOP), so the RESUME is
+# owed on the first writable tick, or at the heal of an outage still running.
+# A record older than MONITOR_FS_BC_RESTORE_MAX_AGE_SECONDS (default 172800,
+# chosen: two days, longer than any outage recorded here) is dropped.
+_fs_bc_restore() {
+    (( FS_BC_RESTORED )) && return 0
+    FS_BC_RESTORED=1
+    local f line k v saved="" stopped=0 owed=0 kind="" text="" queue="" now max n
+    f=$(_fs_bc_state_path) || return 0
+    [[ -f "$f" ]] || return 0
+    while IFS= read -r line; do
+        k=${line%%=*}; v=${line#*=}
+        case "$k" in saved) saved=$v ;; stopped) stopped=$v ;; resume_owed) owed=$v ;; kind) kind=$v ;; text) text=$v ;; queue) queue=$v ;; esac
+    done < "$f"
+    now=$(date +%s 2>/dev/null || echo 0)
+    max="${MONITOR_FS_BC_RESTORE_MAX_AGE_SECONDS:-172800}"; [[ "$max" =~ ^[0-9]+$ ]] || max=172800
+    if [[ ! "$saved" =~ ^[0-9]+$ ]] || (( now - saved > max )); then
+        log "fs-guard: dropped a stale broadcast record ($f, saved ${saved:-?})"
+        rm -f "$f" 2>/dev/null; return 0
+    fi
+    [[ "$stopped" == 1 ]] && FS_BC_INHERITED_STOP=1
+    [[ "$owed" == 1 ]] && FS_BC_RESUME_OWED=1
+    if [[ "$kind" == resume && -n "${queue// /}" ]]; then
+        # The RESUME that answers the STOP is already under way: finish IT,
+        # never start a second one to every pane.
+        FS_BC_INHERITED_STOP=0; FS_BC_RESUME_OWED=0
+        FS_BC_KIND=resume; FS_BC_TEXT="$text"; FS_BC_N=0; FS_BC_OK=0
+        FS_BC_QUEUE=$(printf '%s' "$queue" | tr -s ' ' '\n' | grep -v '^$')$'\n'
+        n=$(printf '%s' "$FS_BC_QUEUE" | grep -c .)
+        log "fs-guard: taking over a RESUME broadcast a previous watcher left unfinished — ${n} pane(s) still owed"
+    elif [[ "$kind" == stop && -n "${queue// /}" ]]; then
+        # A STOP the previous watcher had not finished sending (skeptic S1 on
+        # #1913): take its queue over the way a RESUME is taken over, so every
+        # pane still owed STOP gets it. FS_BC_INHERITED_STOP stays 1, so the new
+        # watcher does not start a second STOP to the panes already told.
+        FS_BC_KIND=stop; FS_BC_TEXT="$text"; FS_BC_N=0; FS_BC_OK=0
+        FS_BC_QUEUE=$(printf '%s' "$queue" | tr -s ' ' '\n' | grep -v '^$')$'\n'
+        n=$(printf '%s' "$FS_BC_QUEUE" | grep -c .)
+        log "fs-guard: taking over a STOP broadcast a previous watcher left unfinished — ${n} pane(s) still owed"
+    elif (( FS_BC_INHERITED_STOP || FS_BC_RESUME_OWED )); then
+        log "fs-guard: a previous watcher broadcast STOP and no RESUME — RESUME is owed once the tree is writable"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# DURABLE INCIDENT ROWS, EVEN WHILE THE TREE IS READ-ONLY (#1905). A row goes
+# to $STATE_DIR/fs-incidents.jsonl when it can; otherwise it is buffered in a
+# PENDING state dir OUTSIDE the tree that survives a sandbox restart
+# (${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nexus-degraded/<key>.pending.d), and
+# flushed on the next writable tick. Before this, an outage the watcher did not
+# live through (or never probed) left no trace at all.
+# NEXUS_FS_INCIDENT_PENDING_DIR overrides (tests).
+_fs_incident_pending_dir() {
+    if [[ -n "${NEXUS_FS_INCIDENT_PENDING_DIR:-}" ]]; then printf '%s' "$NEXUS_FS_INCIDENT_PENDING_DIR"; return 0; fi
+    local base="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+    [[ -n "$base" && "$base" != /.claude ]] || return 1
+    printf '%s/nexus-degraded/%s.pending.d' "$base" "$(printf '%s' "${STATE_DIR:-.}" | tr -c 'A-Za-z0-9._-' '_')"
+}
+_fs_incident_append() {   # <json-line>
+    local line="$1" pd
+    if { printf '%s\n' "$line" >> "$STATE_DIR/fs-incidents.jsonl"; } 2>/dev/null; then return 0; fi
+    pd=$(_fs_incident_pending_dir) || return 1
+    { mkdir -p "$pd" && printf '%s\n' "$line" >> "$pd/fs-incidents.jsonl"; } 2>/dev/null
+}
+_fs_incident_flush() {
+    local pd p n
+    pd=$(_fs_incident_pending_dir) || return 0
+    p="$pd/fs-incidents.jsonl"
+    [[ -s "$p" ]] || return 0
+    mv -f "$p" "$p.flushing" 2>/dev/null || return 0
+    n=$(wc -l 2>/dev/null < "$p.flushing"); n=$(( ${n:-0} + 0 ))
+    if { cat "$p.flushing" >> "$STATE_DIR/fs-incidents.jsonl"; } 2>/dev/null; then
+        rm -f "$p.flushing" 2>/dev/null
+        log "fs-guard: flushed ${n} incident row(s) buffered outside the tree while it was read-only"
+    else
+        { cat "$p.flushing" >> "$p"; } 2>/dev/null && rm -f "$p.flushing" 2>/dev/null
+    fi
+    return 0
+}
+# THE OUTAGE MARKER (skeptic F3 on your-org/nexus-code#1911): while an outage
+# is DECLARED, monitor/_ro_retry.sh tries a write under this root once instead
+# of waiting out its budget. Off-tree, one root per line; set at outage entry,
+# cleared at the heal and on any writable tick (a watcher that died mid-outage
+# leaves it behind; that only disables the retry).
+_fs_outage_marker_path() {
+    printf '%s' "${NEXUS_FS_OUTAGE_MARKER:-${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/nexus-degraded/outage.roots}"
+}
+_fs_outage_mark() {   # set|clear
+    local f r="${NEXUS_ROOT:-}" tmp
+    [[ -n "$r" ]] || return 0
+    f=$(_fs_outage_marker_path)
+    case "$1" in
+        set)
+            grep -qxF -- "$r" "$f" 2>/dev/null && return 0
+            { mkdir -p "${f%/*}" && printf '%s\n' "$r" >> "$f"; } 2>/dev/null || true ;;
+        clear)
+            [[ -s "$f" ]] && grep -qxF -- "$r" "$f" 2>/dev/null || return 0
+            tmp="$f.$$.tmp"
+            { grep -vxF -- "$r" "$f" > "$tmp"; mv -f "$tmp" "$f"; } 2>/dev/null || rm -f "$tmp" 2>/dev/null ;;
+    esac
+    return 0
+}
+
+# THE DEGRADED-ALIVE STAMP (skeptic S2 on #1913). The heartbeat ticker beats
+# independently of the main loop, so when the mount returns it can write a fresh
+# heartbeat BEFORE the heal tick re-anchors the cycle marker, and the supervisor
+# then sees a live pid beside an outage-old cycle of the SAME pid: WEDGED. The
+# degraded loop therefore stamps this off-tree file every degraded tick and the
+# heal removes it; `_watcher_wedged` (_lib.sh) skips its cycle branch while the
+# stamp is FRESH (MONITOR_WATCHER_DEGRADED_FRESH_SECONDS, default 120), so a dead
+# watcher's leftover stamp cannot mask a real wedge for long. Same directory as
+# the outage marker, which every process of this uid can see.
+_fs_degraded_alive_path() {
+    local d="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/nexus-degraded"
+    printf '%s/%s.degraded-alive' "${NEXUS_FS_DEGRADED_ALIVE_DIR:-$d}" "$(printf '%s' "${STATE_DIR:-.}" | tr -c 'A-Za-z0-9._-' '_')"
+}
+_fs_degraded_alive() {   # set|clear
+    local f; f=$(_fs_degraded_alive_path)
+    case "$1" in
+        set)   { mkdir -p "${f%/*}" && printf '%s\n' "$(date +%s)" > "$f"; } 2>/dev/null || true ;;
+        clear) rm -f "$f" 2>/dev/null || true ;;
+    esac
+    return 0
+}
+
+_fs_json_row() {   # <event> [key=value ...]  (numeric values bare, others quoted)
+    local ev="$1" kv k v out; shift
+    out=$(printf '{"event":"%s","context":"watcher main.sh"' "$ev")
+    for kv in "$@"; do
+        k=${kv%%=*}; v=${kv#*=}
+        if [[ "$v" =~ ^[0-9]+$ ]]; then out+=$(printf ',"%s":%s' "$k" "$v")
+        else v=${v//\\/\\\\}; v=${v//\"/\\\"}; out+=$(printf ',"%s":"%s"' "$k" "$v"); fi
+    done
+    printf '%s,"host":"%s"}' "$out" "$(hostname 2>/dev/null || echo unknown)"
+}
+
+# ---------------------------------------------------------------------------
+# BLIP VS OUTAGE (your-org/nexus-code#1905; operator, 2026-10-21: blips "will
+# become common … things should not break if it gets fixed immediately").
+# The sandbox mount guard repairs a lost project bind within about one guard
+# interval (5 s). A failed probe is therefore re-probed for up to
+# MONITOR_FS_BLIP_SECONDS (default 10, chosen: two guard intervals) before it
+# is an outage. Cleared inside the window = a BLIP: one quiet log line and one
+# incident row; no page, no GitHub issue, no STOP. Still failing = an OUTAGE:
+# exactly the path below, declared at most ~10 s later than before.
+# THE DANGEROUS DIRECTION is an outage read as a blip. That needs a SUCCESSFUL
+# fresh create+unlink inside the window, i.e. a tree that was writable again;
+# writers ride such a blip on their own retry (monitor/_ro_retry.sh).
+# A tree that blips MONITOR_FS_BLIP_FLAP_COUNT times (default 3) inside
+# MONITOR_FS_BLIP_FLAP_WINDOW_SECONDS (default 600) is REPORTED as unstable:
+# one note to the orchestrator per window. Not a STOP: the tree is writable.
+_fs_blip_wait() {   # -> 0 when the probe succeeds within the blip window
+    local w="${MONITOR_FS_BLIP_SECONDS:-10}" step="${MONITOR_FS_BLIP_POLL_SECONDS:-1}" t0=$SECONDS
+    [[ "$w" =~ ^[0-9]+$ ]] || w=10
+    [[ "$step" =~ ^[0-9]+(\.[0-9]+)?$ ]] || step=1
+    (( w > 0 )) || return 1
+    while (( SECONDS - t0 < w )); do
+        sleep "$step"
+        _nexus_dir_writable "$STATE_DIR" && return 0
+    done
+    return 1
+}
+_fs_record_blip() {   # <seen_by> <onset> <recovered>
+    local by="$1" on="$2" rec="$3" dur win cnt t keep="" n
+    dur=$(( rec - on )); (( dur < 0 )) && dur=0
+    log "fs-guard: read-only BLIP (${by}) cleared after ${dur}s — no STOP; writes retry through these"
+    _fs_incident_append "$(_fs_json_row fs-readonly-blip "seen_by=$by" "onset=$on" "recovered=$rec" "duration_seconds=$dur")" \
+        || log "fs-guard: WARN could not record the blip anywhere"
+    [[ "$by" == probe ]] || return 0
+    win="${MONITOR_FS_BLIP_FLAP_WINDOW_SECONDS:-600}"; [[ "$win" =~ ^[0-9]+$ ]] || win=600
+    cnt="${MONITOR_FS_BLIP_FLAP_COUNT:-3}";        [[ "$cnt" =~ ^[0-9]+$ ]] && (( cnt > 0 )) || cnt=3
+    for t in $FS_BLIP_TIMES $rec; do (( rec - t < win )) && keep+="$t "; done
+    FS_BLIP_TIMES=$keep
+    n=$(wc -w <<<"$keep")
+    if (( n >= cnt )) && (( rec - FS_FLAP_NOTED >= win )); then
+        FS_FLAP_NOTED=$rec
+        log "fs-guard: WARNING the project tree has blipped read-only ${n} times in ${win}s — the mount is unstable"
+        _fs_incident_append "$(_fs_json_row fs-readonly-flapping "blips=$n" "window_seconds=$win")" || true
+        _fs_note_deliver "[nexus watcher] The project tree went read-only ${n} times in the last ${win}s, each time for a few seconds. Writes retry through these, so nothing needs doing now; it means the mount is unstable, and a longer outage would get a STOP. Incidents: monitor/.state/fs-incidents.jsonl" >/dev/null \
+            || true
+    fi
+    return 0
+}
+
+# THE REMOUNT SENTINEL — blips no probe saw (#1905). The probe runs once per
+# loop iteration, minutes apart under load, so a 1 s blip almost never meets
+# it. But a mount-guard repair leaves a trace: it re-creates the project bind
+# as a NEW mount, and a directory fd held on the OLD one no longer reads as
+# NEXUS_ROOT through /proc (measured 2026-10-21: a detached directory reads as
+# a path relative to the detached mount, e.g. `/` or `/work/x`). So the watcher
+# holds an fd on NEXUS_ROOT; when its path changes, a repair happened since
+# the last tick. It is recorded (kind=remount), the fd is re-opened, and the
+# service-health task is fired at once: every service on that tree now has a
+# detached cwd (#1904). MONITOR_FS_REMOUNT_SENTINEL=0 disables it.
+_fs_sentinel_link() {   # <fd> -> the fd's path (seam: FS_SENTINEL_LINK_FN)
+    if [[ -n "${FS_SENTINEL_LINK_FN:-}" ]]; then "$FS_SENTINEL_LINK_FN" "$1"; return; fi
+    readlink "/proc/$BASHPID/fd/$1" 2>/dev/null
+}
+_fs_sentinel_open() {
+    local root="${NEXUS_ROOT:-}"
+    [[ -n "$root" && -d "$root" ]] || return 1
+    { exec {FS_SENTINEL_FD}<"$root"; } 2>/dev/null || { FS_SENTINEL_FD=""; return 1; }
+    FS_SENTINEL_BASE=$(_fs_sentinel_link "$FS_SENTINEL_FD") || FS_SENTINEL_BASE=""
+    [[ -n "$FS_SENTINEL_BASE" ]] || { { exec {FS_SENTINEL_FD}<&-; } 2>/dev/null; FS_SENTINEL_FD=""; return 1; }
+    return 0
+}
+_fs_remount_check() {   # <now> -> 0 when a remount was detected (and recorded)
+    [[ "${MONITOR_FS_REMOUNT_SENTINEL:-1}" == 0 ]] && return 1
+    if [[ -z "$FS_SENTINEL_FD" ]]; then _fs_sentinel_open; return 1; fi
+    local cur; cur=$(_fs_sentinel_link "$FS_SENTINEL_FD") || cur=""
+    [[ -n "$cur" && "$cur" == "$FS_SENTINEL_BASE" ]] && return 1
+    log "fs-guard: the project mount was REPLACED since the last tick (sentinel fd now reads '${cur:-<unreadable>}', was '${FS_SENTINEL_BASE}') — a read-only blip the probe did not see; processes started before it have a detached cwd"
+    # `last_ok` brackets WHEN the blip fell: between the last tick that found the
+    # tree writable and this one (your-org/nexus-code#1923).
+    _fs_incident_append "$(_fs_json_row fs-remount "detected=$1" "last_ok=${FS_LAST_OK:-0}" "sentinel_was=$FS_SENTINEL_BASE" "sentinel_now=${cur:-unreadable}")" || true
+    { exec {FS_SENTINEL_FD}<&-; } 2>/dev/null; FS_SENTINEL_FD=""
+    _fs_sentinel_open || true
+    if declare -F _schedule_fire_now >/dev/null 2>&1; then
+        _schedule_fire_now service_health >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+# THE WRITERS' RETRY LEDGER (#1905). monitor/_ro_retry.sh appends one row per
+# state write that had to wait out a read-only blip. Each writable tick
+# reports the new rows for THIS nexus in one line and one incident row: these
+# are blips the writers saw, whether or not the probe did. The cursor starts
+# at the ledger's size when the watcher starts (history is not re-reported).
+_fs_retry_ledger_tick() {
+    local f="${NEXUS_RO_RETRY_LOG:-${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/nexus-degraded/ro-retries.tsv}" sz new healed exhausted labels
+    local LC_ALL=C   # ${#new} counts BYTES, so the cursor advances by what was read
+    [[ -f "$f" ]] || { FS_RETRY_CURSOR=${FS_RETRY_CURSOR:-0}; return 0; }
+    sz=$(stat -c %s "$f" 2>/dev/null) || return 0
+    if [[ -z "$FS_RETRY_CURSOR" ]]; then FS_RETRY_CURSOR=$sz; return 0; fi
+    (( sz < FS_RETRY_CURSOR )) && FS_RETRY_CURSOR=0      # rotated or truncated
+    (( sz > FS_RETRY_CURSOR )) || return 0
+    # No early-exit reader (early-exit-readers.manifest): read everything past
+    # the cursor, and advance the cursor by exactly the bytes read, so a row
+    # appended between the stat and the read is counted once, now.
+    new=$(tail -c +"$(( FS_RETRY_CURSOR + 1 ))" "$f" 2>/dev/null; printf x)
+    new=${new%x}
+    FS_RETRY_CURSOR=$(( FS_RETRY_CURSOR + ${#new} ))
+    new=$(awk -F'\t' -v r="${NEXUS_ROOT:-/nonexistent}" 'index($6, r) == 1' <<<"$new")
+    [[ -n "$new" ]] || return 0
+    healed=$(awk -F'\t' '$2 == "healed"' <<<"$new" | grep -c .)
+    exhausted=$(awk -F'\t' '$2 == "exhausted"' <<<"$new" | grep -c .)
+    labels=$(awk -F'\t' '{print $5}' <<<"$new" | sort | uniq -c | awk '{printf "%s%s×%s", (NR>1?", ":""), $2, $1}')
+    log "fs-guard: ${healed} state write(s) rode out a read-only blip, ${exhausted} gave up after the retry budget (${labels})"
+    _fs_incident_append "$(_fs_json_row fs-write-retries "healed=$healed" "exhausted=$exhausted" "labels=$labels")" || true
+    return 0
+}
+
 # One probe per cycle. Returns 0 when the project FS is writable, 1 when it
 # is not (the caller must then skip every project-tree write).
 #
@@ -450,10 +760,27 @@ _fs_guard_tick() {
     local now dur _bc_now=0 _bc_onset
     now=$(date +%s 2>/dev/null || echo 0)
 
+    _fs_bc_restore
     if _nexus_dir_writable "$STATE_DIR"; then
+        _fs_outage_mark clear
+        # During a HEAL the stamp is cleared only after the cycle re-anchor
+        # below (skeptic nit on #1914): cleared first, the supervisor could see
+        # a fresh heartbeat, no stamp and the outage-old cycle in between.
+        (( FS_DEGRADED )) || _fs_degraded_alive clear
+        _fs_incident_flush
+        _fs_remount_check "$now" || true
+        _fs_retry_ledger_tick
         if (( FS_DEGRADED )); then
             dur=$(( now - FS_ONSET )); (( dur < 0 )) && dur=0
             log "fs-guard: project FS is WRITABLE again after ${dur}s (${FS_DEGRADED_CYCLES} degraded cycles) — resuming normal operation"
+            # A DEGRADED PERIOD IS NOT A STALLED CYCLE (your-org/nexus-code#1907).
+            # No compose cycle can run while the tree is read-only, so the cycle
+            # marker is as old as the outage; the supervisor read that as WEDGED
+            # the moment the heartbeat was fresh again and restarted the watcher
+            # mid-RESUME. Re-anchor both markers now, before the RESUME drain.
+            declare -F _cycle_reset >/dev/null 2>&1 && _cycle_reset
+            declare -F _progress_bump >/dev/null 2>&1 && _progress_bump fs-heal
+            _fs_degraded_alive clear
             # Durable trace: the 2026-06-29 incident left no record and was
             # re-diagnosed from scratch ten days later.
             if _nexus_fs_incident_record "$STATE_DIR" "$FS_ONSET" "$FS_LAST_OK" \
@@ -477,7 +804,8 @@ _fs_guard_tick() {
             else
                 FS_RELOC_PTR=""
             fi
-            if (( FS_BC_STOPPED )); then
+            if (( FS_BC_STOPPED || FS_BC_INHERITED_STOP || FS_BC_RESUME_OWED )); then
+                FS_BC_STOPPED=0; FS_BC_INHERITED_STOP=0; FS_BC_RESUME_OWED=0
                 _fs_broadcast_workers resume "$dur"; _bc_now=1
             else
                 log "fs-guard: read-only for ${FS_DEGRADED_CYCLES} cycle(s) only — no STOP was broadcast, so no RESUME is owed"
@@ -486,6 +814,13 @@ _fs_guard_tick() {
             FS_DEGRADED=0; FS_ESCALATED=0; FS_CHANNELS=''
             FS_DEGRADED_CYCLES=0; FS_ONSET=0
             FS_NOTE_NEXT=0; FS_NOTE_GAP=0; FS_NOTE_COUNT=0
+            _fs_bc_save
+        elif (( FS_BC_INHERITED_STOP || FS_BC_RESUME_OWED )); then
+            # A previous watcher sent STOP, and the tree healed while no watcher
+            # was looking: RESUME is owed now (#1906).
+            FS_BC_INHERITED_STOP=0; FS_BC_RESUME_OWED=0
+            log "fs-guard: the tree is writable and a previous watcher's STOP was never followed by RESUME — sending it now"
+            _fs_broadcast_workers resume "?"; _bc_now=1
         fi
         (( _bc_now )) || _fs_broadcast_drain
         _fs_relocation_lost_check
@@ -494,6 +829,14 @@ _fs_guard_tick() {
     fi
 
     if (( ! FS_DEGRADED )); then
+        # A BLIP OR AN OUTAGE? Re-probe for the blip window first (#1905).
+        if _fs_blip_wait; then
+            local _bl_rec; _bl_rec=$(date +%s 2>/dev/null || echo "$now")
+            _fs_record_blip probe "$now" "$_bl_rec"
+            _fs_incident_flush
+            FS_LAST_OK=$_bl_rec
+            return 0
+        fi
         FS_DEGRADED=1
         FS_ONSET=$now
         FS_DEGRADED_CYCLES=0
@@ -501,10 +844,28 @@ _fs_guard_tick() {
         log "fs-guard: CRITICAL — the project FS is READ-ONLY (cannot write $STATE_DIR)."
         log "fs-guard: entering read-only DEGRADED mode. The loop stays alive; all project-tree writes are suspended."
         log "fs-guard: this cannot be repaired from inside the sandbox — it needs a restart from OUTSIDE. Never remount, bind, or unshare around it."
+        # The onset is recorded NOW, off-tree if need be, so an outage this
+        # watcher does not survive still leaves a durable trace (#1905).
+        _fs_incident_append "$(_fs_json_row fs-readonly-onset "onset=$FS_ONSET" "blip_window_seconds=${MONITOR_FS_BLIP_SECONDS:-10}")" || true
+        _fs_outage_mark set
         _fs_escalate_once
-        FS_BC_STOPPED=0
+        # A STOP a previous watcher already sent is not sent again (#1906).
+        FS_BC_STOPPED=$FS_BC_INHERITED_STOP; FS_BC_INHERITED_STOP=0
+        # A RESUME still queued (in this process, or taken over from a previous
+        # watcher) is not pasted onto a read-only tree (skeptic S3 on #1913),
+        # but its panes are still STOPPED, so the RESUME stays OWED: the heal
+        # reads FS_BC_INHERITED_STOP (the onset STOP does not), and _fs_bc_save
+        # persists it across a restart. Without this, an outage that heals
+        # before its own onset STOP logged "no RESUME is owed" and left the
+        # dropped panes stopped for good (skeptic B1 on #1914).
+        if [[ "$FS_BC_KIND" == resume && -n "$FS_BC_QUEUE" ]]; then
+            log "fs-guard: a new outage was declared with a RESUME still queued — $(printf '%s' "$FS_BC_QUEUE" | grep -c .) pane(s) held; RESUME stays owed for the heal"
+            FS_BC_QUEUE=""; FS_BC_KIND=""; FS_BC_TEXT=""
+            FS_BC_RESUME_OWED=1   # NOT inherited_stop: this outage still owes its own STOP
+        fi
     fi
     FS_DEGRADED_CYCLES=$(( FS_DEGRADED_CYCLES + 1 ))
+    _fs_degraded_alive set
     # ONSET HYSTERESIS for the board-wide STOP (skeptic note on #1799): the
     # escalation above fires on the FIRST failed probe, but a paste into every
     # worker pane waits for MONITOR_FS_BROADCAST_ONSET_CYCLES consecutive
@@ -518,6 +879,7 @@ _fs_guard_tick() {
         FS_BC_STOPPED=1
         _fs_broadcast_workers stop 0; _bc_now=1
     fi
+    _fs_bc_save
     (( _bc_now )) || _fs_broadcast_drain
     if (( FS_DEGRADED_CYCLES == 1 )); then
         _fs_status_write mode=degraded "state_dir=$STATE_DIR" "onset=$FS_ONSET" \

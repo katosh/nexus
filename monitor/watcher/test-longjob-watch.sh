@@ -377,7 +377,9 @@ out=$("$LJ" add file:"$WORK/w1" --id w1 --interval 5 --desc "the w1 file" 2>&1);
 # A pass already running when the STOP lands enumerated its files before w4
 # existed, so it cannot probe w4 or w5 when it resumes inside that pass.
 kill -STOP "$D1"
-[[ "$(awk '{print $3}' "/proc/$D1/stat" 2>/dev/null)" == T ]] && ok "#1834 rig: the dispatcher is frozen (state T) across the add → status window" || bad "#1834 rig: the dispatcher did not stop: $(cat "/proc/$D1/stat" 2>&1)"
+# SIGSTOP lands asynchronously: poll for state T (<= 2 s, 50 ms steps), #2018.
+_st=""; for _i in $(seq 40); do _st=$(awk '{print $3}' "/proc/$D1/stat" 2>/dev/null); [[ "$_st" == T ]] && break; sleep 0.05; done
+[[ "$_st" == T ]] && ok "#1834 rig: the dispatcher is frozen (state T) across the add → status window" || bad "#1834 rig: the dispatcher did not stop: $(cat "/proc/$D1/stat" 2>&1)"
 "$LJ" add slurm:777 --id w4 --interval 5 --unknown-max 2 >/dev/null
 # w5's TTL (4 s) now only has to expire, which it does on the first pass
 # after the CONT (the `_wait_for … w5 expired` below); that is what w5 tests.
@@ -454,8 +456,10 @@ o=$(cat "$WORK/out2.txt")
 (( $(grep -c '^longjob-watch: FAILED p1 ' <<<"$o") == 1 )) && ok "persistent: running→failed printed exactly once (dedup on the repeated failed poll)" || bad "p1 failed count: $o"
 grep -q '^longjob-watch: RUNNING p1 .*transition failed → running' <<<"$o" && ok "persistent: failed→running recovery printed" || bad "p1 recovery missing: $o"
 grep -q '^longjob-watch: MUTED — this session.s event cap (2) is reached' <<<"$o" && ok "session cap: the MUTED line is printed once the cap is reached" || bad "muted line missing: $o"
-(( $(grep -c '^longjob-watch: ' <<<"$o") == 3 )) && ok "exactly 3 lines: two events then the cap notice — the third event was NOT delivered" || bad "line count: $o"
-grep -q $'\tfailed\tmuted\t' "$SPOOL2/events.log" && ok "the suppressed event is in events.log as muted" || bad "events.log lacks muted row: $(cat "$SPOOL2/events.log")"
+(( $(grep -c '^longjob-watch: ' <<<"$o") == 3 )) && ok "exactly 3 lines: two events then the cap notice" || bad "line count: $o"
+# #2035: the transition that tripped the cap rides in the notice and is logged delivered.
+grep -q '^longjob-watch: MUTED .*tripped it (delivered here): longjob-watch: FAILED p1 ' <<<"$o" && ok "#2035 the cap notice carries the transition that tripped it" || bad "#2035 notice lacks the tripping transition: $o"
+grep -q $'\tp1\tfailed\twritten\t' "$SPOOL2/events.log" && ok "#2035 the tripping event is in events.log as written, not muted" || bad "events.log: $(cat "$SPOOL2/events.log")"
 [[ "$(jq -r .muted "$SPOOL2/dispatcher.json")" == 1 ]] && ok "ledger muted=1" || bad "ledger not muted"
 "$LJ" status >/dev/null 2>&1; rc=$?; (( rc == 3 )) && ok "status while muted → rc 3 (not armed-and-well)" || bad "status muted rc=$rc"
 # your-org/nexus-code#1790: this used to be `unmute; rm down` back to back,
@@ -697,6 +701,90 @@ echo "=== F3 wording: resolve on a retired watch names the watch as dead ==="
 export NEXUS_LONGJOB_KEY="t5"
 [[ "$("$LJ" resolve b3)" == running\|"watch retired (expired) — NOT being watched; subject: "* ]] && ok "F3: resolve on the expired b3 says 'watch retired (expired) — NOT being watched' before the live subject state" || bad "F3 wording: $("$LJ" resolve b3)"
 
+
+echo "=== #1922: add --supersedes syn-<hex> retires THAT placeholder on a TERMINAL end only ==="
+# `jid=$(sbatch …)` hides the id from the launch hook, which then registers a
+# placeholder `slurm:syn-<hex>` that the orphan-async resolver can never
+# resolve; _resolve_waits removed `slurm:<real id>` only, so the placeholder
+# outlived the real watch (26 of 27 orphan-async wakes in one watcher.log).
+# Four placeholders in one window: A is paired with a watch that ends DONE
+# (removed), B with one that EXPIRES and D with one that PARKS unknown (both
+# kept: the subject may still run), and C is paired with nothing (kept: it may
+# be another submission still running). B, D and C are the negatives; A's
+# removal on the same dispatcher is what shows the removal path is live.
+export NEXUS_LONGJOB_KEY="t1922" NEXUS_WORKER_WINDOW="w1922"; SPOOL1922="$NEXUS_STATE_DIR/longjob/t1922"
+HB1922="$NEXUS_STATE_DIR/heartbeat/w1922.json"
+jq -n '{window:"w1922", state:"idle", external_waits:[
+        {kind:"slurm", id:"syn-aaaaaaaaaaaa", desc:"sbatch --parsable"},
+        {kind:"slurm", id:"syn-bbbbbbbbbbbb", desc:"sbatch --parsable"},
+        {kind:"slurm", id:"syn-cccccccccccc", desc:"sbatch --parsable"},
+        {kind:"slurm", id:"syn-dddddddddddd", desc:"sbatch --parsable"}]}' > "$HB1922"
+_has_wait() { jq -e --arg i "$1" '[.external_waits[] | select(.id == $i)] | length == 1' "$HB1922" >/dev/null 2>&1; }
+: > "$LJ_SACCT_FILE"; : > "$LJ_SQUEUE_FILE"
+# Refusals: nothing is recorded, and the rc is non-zero.
+_o=$("$LJ" add slurm:1234560 --id s1922x --supersedes syn-eeeeeeeeeeee --no-first-probe 2>&1); _rc=$?
+(( _rc != 0 )) && [[ "$_o" == *"no such placeholder wait"* && ! -e "$SPOOL1922/watches/s1922x.json" ]] \
+    && ok "#1922 add --supersedes a syn- id NOT in the heartbeat → refused (rc $_rc), no watch written" || bad "#1922 absent placeholder accepted: rc=$_rc $_o"
+_o=$(NEXUS_WORKER_WINDOW=w1922-nohb "$LJ" add slurm:1234560 --id s1922y --supersedes syn-aaaaaaaaaaaa --no-first-probe 2>&1); _rc=$?
+(( _rc != 0 )) && [[ "$_o" == *"cannot read this window's heartbeat"* && ! -e "$SPOOL1922/watches/s1922y.json" ]] \
+    && ok "#1922 a window with NO heartbeat → refused (could not look is not 'present')" || bad "#1922 unreadable heartbeat accepted: rc=$_rc $_o"
+_o=$("$LJ" add cmd:'exit 1' --id s1922z --supersedes syn-aaaaaaaaaaaa --no-first-probe 2>&1); _rc=$?
+(( _rc != 0 )) && [[ "$_o" == *"only to slurm"* && ! -e "$SPOOL1922/watches/s1922z.json" ]] \
+    && ok "#1922 --supersedes on a non-slurm subject → refused" || bad "#1922 non-slurm supersedes accepted: rc=$_rc $_o"
+# B expires (TTL 1 s, checked BEFORE any probe); D parks after one unknown
+# probe (sacct and squeue both empty → unknown).
+"$LJ" add slurm:1234562 --id s1922b --ttl 1 --supersedes syn-bbbbbbbbbbbb --no-first-probe >/dev/null 2>&1
+"$LJ" add slurm:1234564 --id s1922d --unknown-max 1 --supersedes syn-dddddddddddd --no-first-probe >/dev/null 2>&1
+[[ "$(jq -r '"\(.supersedes) \(.supersedes_kind)"' "$SPOOL1922/watches/s1922b.json" 2>/dev/null)" == "syn-bbbbbbbbbbbb slurm" ]] \
+    && ok "#1922 add --supersedes with the row present records the pairing (supersedes + its kind) in the watch's JSON" || bad "#1922 pairing not recorded: $(cat "$SPOOL1922/watches/s1922b.json" 2>&1)"
+NEXUS_ROOT="$FROOT" "$LJ" dispatch >/dev/null 2>&1 &
+D1922=$!; DPIDS+=("$D1922")
+for i in $(seq 1 180); do _retired_settled "$SPOOL1922" s1922b s1922d && break; sleep 0.5; done
+[[ "$(jq -r .retired_reason "$SPOOL1922/watches/s1922b.json")" == expired ]] && _has_wait syn-bbbbbbbbbbbb \
+    && ok "#1922 an EXPIRED watch keeps its superseded placeholder (the job may still run)" || bad "#1922 expired: $(jq -c '{retired_reason,state}' "$SPOOL1922/watches/s1922b.json") waits=$(jq -c .external_waits "$HB1922")"
+[[ "$(jq -r .retired_reason "$SPOOL1922/watches/s1922d.json")" == unknown ]] && _has_wait syn-dddddddddddd \
+    && ok "#1922 a PARKED (unknown) watch keeps its superseded placeholder" || bad "#1922 unknown: $(jq -c '{retired_reason,state}' "$SPOOL1922/watches/s1922d.json") waits=$(jq -c .external_waits "$HB1922")"
+# A ends DONE.
+printf 'COMPLETED|0:0\n' > "$LJ_SACCT_FILE"
+"$LJ" add slurm:1234561 --id s1922a --supersedes syn-aaaaaaaaaaaa --no-first-probe >/dev/null 2>&1
+for i in $(seq 1 180); do _retired_settled "$SPOOL1922" s1922a && break; sleep 0.5; done
+[[ "$(jq -r .retired_reason "$SPOOL1922/watches/s1922a.json")" == terminal ]] && ! _has_wait syn-aaaaaaaaaaaa \
+    && ok "#1922 a TERMINAL (done) watch removes the placeholder it supersedes" || bad "#1922 terminal: $(jq -c '{retired_reason,state}' "$SPOOL1922/watches/s1922a.json") waits=$(jq -c .external_waits "$HB1922")"
+_has_wait syn-cccccccccccc && _has_wait syn-bbbbbbbbbbbb && _has_wait syn-dddddddddddd \
+    && ok "#1922 …and ONLY that one: the window's other syn- rows (unpaired C, expired B, parked D) stay" || bad "#1922 collateral removal: waits=$(jq -c .external_waits "$HB1922")"
+# #2094: rm clears an EXISTING syn- placeholder wait (it lives in the heartbeat, not the spool).
+_o=$("$LJ" rm syn-cccccccccccc 2>&1); _rc=$?
+(( _rc == 0 )) && ! _has_wait syn-cccccccccccc && _has_wait syn-bbbbbbbbbbbb \
+    && ok "#2094 rm removes an existing syn- placeholder wait, and only that one" || bad "#2094 rm syn-: rc=$_rc $_o waits=$(jq -c .external_waits "$HB1922")"
+_o=$("$LJ" rm syn-ffffffffffff 2>&1); _rc=$?
+(( _rc != 0 )) && [[ "$_o" == *"no such watch"* ]] && ok "#2094 rm of an absent syn- id still says no such watch" || bad "#2094 rm absent syn-: rc=$_rc $_o"
+
+# #2061: a long-running Slurm watch on the default interval polls less often. Both
+# watches are due by the base interval (last_probe 100 s ago, interval 5); only the
+# one added 3000 s ago has its interval scaled to age/10 = 300 s (the cap). The dispatcher is stopped while
+# the specs are edited.
+: > "$LJ_SACCT_CALLS"; : > "$LJ_SACCT_FILE"
+kill -STOP "$D1922"
+"$LJ" add slurm:2061001 --id s2061old --no-first-probe >/dev/null 2>&1
+"$LJ" add slurm:2061002 --id s2061new --no-first-probe >/dev/null 2>&1
+_now2061=$(date +%s)
+for _w in s2061old s2061new; do
+    _age=0; [[ "$_w" == s2061old ]] && _age=3000
+    jq --argjson a "$(( _now2061 - _age ))" --argjson l "$(( _now2061 - 100 ))" '.added_at=$a | .last_probe=$l | .interval=5' \
+        "$SPOOL1922/watches/$_w.json" > "$SPOOL1922/watches/$_w.json.tmp" && mv -f "$SPOOL1922/watches/$_w.json.tmp" "$SPOOL1922/watches/$_w.json"
+done
+"$LJ" add slurm:2061003 --id s2061exp --interval 5 --no-first-probe >/dev/null 2>&1
+jq --argjson a "$(( _now2061 - 3000 ))" --argjson l "$(( _now2061 - 100 ))" '.added_at=$a | .last_probe=$l' \
+    "$SPOOL1922/watches/s2061exp.json" > "$SPOOL1922/watches/s2061exp.tmp" && mv -f "$SPOOL1922/watches/s2061exp.tmp" "$SPOOL1922/watches/s2061exp.json"
+kill -CONT "$D1922"
+for i in $(seq 1 80); do grep -q -e '-j 2061002' "$LJ_SACCT_CALLS" 2>/dev/null && break; sleep 0.5; done
+grep -q -e '-j 2061002' "$LJ_SACCT_CALLS" && ! grep -q -e '-j 2061001' "$LJ_SACCT_CALLS" \
+    && ok "#2061 a 3000 s-old default-interval slurm watch is not polled at 5 s (age/10 scaling); a fresh one is" \
+    || bad "#2061 poll scaling: $(cat "$LJ_SACCT_CALLS")"
+grep -q -e '-j 2061003' "$LJ_SACCT_CALLS" && ok "#2061 an explicit --interval is never raised (the 3000 s-old explicit watch was polled)" || bad "#2061 explicit interval was scaled: $(cat "$LJ_SACCT_CALLS")"
+kill "$D1922" 2>/dev/null; wait "$D1922" 2>/dev/null
+: > "$LJ_SACCT_FILE"
+unset NEXUS_WORKER_WINDOW
 
 echo; echo "=== summary: $PASS passed, $FAIL failed ==="
 (( FAIL == 0 )) && { echo "ALL TESTS PASSED"; exit 0; }; exit 1

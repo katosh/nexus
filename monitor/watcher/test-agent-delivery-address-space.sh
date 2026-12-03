@@ -189,7 +189,7 @@ echo "== the CONTRACT states the boundary, and states it CONSISTENTLY with the c
 # A doc-only claim is worth nothing if the code disagrees, which is the defect
 # class this repo keeps filing. Each assertion below pairs a sentence in the
 # contract with the behaviour measured above.
-contract=$(cat "$CONTRACT")
+contract=$(cat "$CONTRACT" "${CONTRACT%/SKILL.md}"/reference/*.md)   # the skill is SKILL.md + reference/ since #1949
 
 assert_contains "the contract declares WHERE the name is unique" \
     "$contract" "unique among LIVE tmux windows"

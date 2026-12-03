@@ -112,10 +112,27 @@ lj_probe_main() {
     local target="$1" spec="${2:-}" verdict prc="" v="" st det
     verdict=$(_lj_slurm_verdict "$target")
     [[ -n "$spec" ]] && prc=$(printf '%s' "$spec" | jq -r '.payload_rc // empty' 2>/dev/null)
-    if [[ -z "$prc" || ! -e "$prc" ]] || ! lj_slurm_jobid_valid "$target"; then
+    if [[ -z "$prc" ]] || ! lj_slurm_jobid_valid "$target"; then
         printf '%s' "$verdict"; return 0
     fi
     st="${verdict%%|*}"; det="${verdict#*|}"
+    if [[ ! -e "$prc" ]]; then
+        # THE ARMED INSTRUMENT IS ABSENT (your-org/nexus-code#1960). A job
+        # that ran nothing (a script truncated by `exec < /dev/null` under the
+        # sandbox's stdin-fed wrapper) ends COMPLETED 0:0 with no rc file, and
+        # Slurm's COMPLETED alone used to report DONE: a manufactured success.
+        # A terminal-success Slurm verdict without the rc file is `unknown`,
+        # never done: the bounded unknown retry rides out a filer that has not
+        # shown the file yet, then EMITS an UNKNOWN event. A failed verdict
+        # stays failed (now naming the missing file); pending/running/unknown
+        # are unchanged, since the payload may still be writing it.
+        case "$st" in
+            done) printf 'unknown|payload-rc file %s is MISSING although Slurm says %s: the job may have run nothing (no rc written); read its output before trusting it' "$prc" "$det" ;;
+            failed) printf 'failed|%s; payload-rc file %s missing' "$det" "$prc" ;;
+            *) printf '%s' "$verdict" ;;
+        esac
+        return 0
+    fi
     { IFS= read -r v < "$prc"; } 2>/dev/null || true
     v="${v%$'\r'}"; v="${v%%[[:space:]]}"
     # An exit code is 0..255; a longer digit string would wrap in (( )).

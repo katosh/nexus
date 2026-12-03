@@ -510,6 +510,50 @@ assert_contains "utf-8 body preserved byte-exact through stdin" "$("$RC" show "$
 # branch) yet splits to zero tokens.
 assert_refused "whitespace-only command → no verb" 12 "no verb" alice '   '
 
+echo "== 10g. transfer verbs: the bash-layer token arms (#1963) =="
+# These arms run BEFORE the transfer helper and before any grant check, so
+# they are exercised here without a grant. The helper's own refusals, the
+# per-key grant and every confinement attack are test-remote-transfer.sh.
+assert_refused "file put with no slug"            12 "file put: exactly one <slug> argument" alice 'file put'
+assert_refused "file put with two slugs"          12 "file put: exactly one <slug> argument" alice 'file put a b'
+assert_refused "file put --sha256 not hex"        12 "file put: --sha256 wants 64 lowercase hex digits" alice 'file put a --sha256 ZZ'
+assert_refused "file put ../ traversal"           12 "file put: illegal slug"                alice 'file put ../x'
+assert_refused "file put absolute path"           12 "file put: illegal slug"                alice 'file put /etc/passwd'
+assert_refused "file rm with no slug"             12 "file rm: exactly one <slug> argument"  alice 'file rm'
+assert_refused "file rm hidden name"              12 "file rm: illegal slug"                 alice 'file rm .meta'
+assert_refused "file list with an argument"       12 "file list takes no arguments"          alice 'file list x'
+assert_refused "unknown file subcommand (get)"    12 "unknown file subcommand: 'get'"        alice 'file get x'
+assert_refused "repo init with no name"           12 "repo init: exactly one <name> argument" alice 'repo init'
+assert_refused "repo init ../ traversal"          12 "repo: illegal name"                    alice 'repo init ../x'
+assert_refused "repo list with an argument"       12 "repo list takes no arguments"          alice 'repo list x'
+assert_refused "unknown repo subcommand (rm)"     12 "unknown repo subcommand: 'rm'"         alice 'repo rm x'
+assert_refused "git-upload-pack with no path"     12 "git service: exactly one repo argument" alice 'git-upload-pack'
+assert_refused "git-upload-pack --upload-pack= injection" 12 "git service: option-shaped argument refused" alice 'git-upload-pack --upload-pack=id'
+assert_refused "git-receive-pack quoted option"   12 "git service: option-shaped argument refused" alice "git-receive-pack '--help'"
+# The two fail-closed arms (exit 18). The helper arm needs a wrapper with no
+# helper beside it: a directory of symlinks to EVERY monitor/ entry except
+# remote-transfer.py. Symlinking the whole set, not a hand-picked list of
+# libraries, keeps the fixture from drifting as the sourcing chain grows
+# (_channel_lib.sh pulls in _bookkeeping.sh and more). The python3 arm needs
+# a PATH without python3: a curated dir of the tools the earlier gates use
+# (config/load.sh falls back to its defaults without python3, which is what
+# this fixture wants anyway).
+NOHELP="$WORK/nohelper"; mkdir -p "$NOHELP"
+for e in "$MON_DIR"/* "$MON_DIR"/.[!.]*; do
+    [[ -e "$e" && "${e##*/}" != remote-transfer.py ]] && ln -s "$e" "$NOHELP/${e##*/}"
+done
+[[ -e "$NOHELP/remote-transfer.py" ]] && th_abort "no-helper fixture still carries the helper"
+nh_err=$(SSH_ORIGINAL_COMMAND='file list' bash "$NOHELP/remote-forced-command.sh" alice </dev/null 2>&1 >/dev/null); nh_rc=$?
+assert_rc "transfer helper missing → rc18" "$nh_rc" "18"
+assert_contains "…with the helper arm's own message" "$nh_err" "transfer helper missing"
+NOPY="$WORK/nopy-bin"; mkdir -p "$NOPY"
+for t in bash awk grep sed date cat mktemp head wc dirname cut tr env mkdir chmod stat sort uname id; do
+    tp=$(command -v "$t" 2>/dev/null) && ln -sf "$tp" "$NOPY/$t"
+done
+np_err=$(SSH_ORIGINAL_COMMAND='file list' PATH="$NOPY" "$NOPY/bash" "$FC" alice </dev/null 2>&1 >/dev/null); np_rc=$?
+assert_rc "python3 absent → rc18" "$np_rc" "18"
+assert_contains "…with the python3 arm's own message" "$np_err" "python3 not found"
+
 echo "== 11. RATCHET: every refusal arm is declared AND exercised (#1279) =="
 # THE CLASS FIX. #1279 was found by an out-of-band coverage+mutation audit;
 # nothing in the suite could have reported it, so a NEW unexercised arm would
@@ -595,7 +639,22 @@ covered@@12@@no verb
 covered@@12@@unknown request subcommand: '${SUB}' (allowed: file|await|fetch)
 covered@@12@@$VERB takes no arguments
 covered@@12@@attach takes no arguments
-covered@@12@@unknown verb: '${VERB}' (allowed: request file|await|fetch; policy|help|onboarding; attach)
+covered@@12@@unknown verb: '${VERB}' (allowed: request file|await|fetch; policy|help|onboarding; attach; file put|list|rm; repo init|list; git-upload-pack; git-receive-pack)
+covered@@12@@file put: exactly one <slug> argument (optionally --sha256 <hex>)
+covered@@12@@file put: --sha256 wants 64 lowercase hex digits
+covered@@12@@file put: illegal slug (want [A-Za-z0-9][A-Za-z0-9._-]{0,127}, no '..')
+covered@@12@@file rm: exactly one <slug> argument
+covered@@12@@file rm: illegal slug (want [A-Za-z0-9][A-Za-z0-9._-]{0,127}, no '..')
+covered@@12@@file list takes no arguments
+covered@@12@@unknown file subcommand: '${sub}' (allowed: put|list|rm)
+covered@@12@@repo init: exactly one <name> argument
+covered@@12@@repo: illegal name (want [A-Za-z0-9][A-Za-z0-9_-]{0,63}, optional .git)
+covered@@12@@repo list takes no arguments
+covered@@12@@unknown repo subcommand: '${sub}' (allowed: init|list)
+covered@@12@@git service: exactly one repo argument
+covered@@12@@git service: option-shaped argument refused (option injection)
+covered@@18@@transfer helper missing
+covered@@18@@python3 not found (transfer unavailable)
 MANIFEST
 
 sed 's/^[a-z]*@@//' "$WORK/arms.manifest.raw" | sort > "$WORK/arms.declared"

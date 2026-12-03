@@ -33,6 +33,11 @@
 #   12. launcher: --instance-status held → reports holder + assessment, no spawn
 #   13. launcher: --instance-status free → reports free, no spawn
 #   14. launcher: false-positive `rm`   → stale lock cleared → spawns (rc 0)
+#   9b. helper: assess release-pending  → only a DEAD holder in OUR pid namespace
+#   15. launcher --replace, lock still held by a survivor of the old watcher
+#       → waits for the release, exactly ONE live watcher after (bundle 44)
+#   15b. the survivor outlasts the bound → refused rc 4, survivor named
+#   16. a foreign-namespace holder → refused at once, never waited out
 #
 # operator asked on PR #281: "could flocks also be stale?" The honest
 # answer the assess/refusal helpers encode: a same-host flock is never
@@ -414,6 +419,133 @@ else
     fail "refusal lacked the false-positive guidance; stderr: $(cat "$WORK/err")"
 fi
 rm -f "$SENT6B"; wait "$HOLDER_PID" 2>/dev/null || true
+cleanup_launcher_case
+
+echo '=== case 9b: helper — release-pending only for a DEAD holder in OUR pid namespace (bundle 44) ==='
+_dead() { return 1; }   # injectable liveness: the recorded pid is gone
+_live() { return 0; }
+MYNS=$(readlink /proc/self/ns/pid)
+SAMENS=$'host: nodeA\nboot_id: boot-1\npid: 4242\npid_ns: '"$MYNS"$'\n'
+FOREIGNNS=$'host: nodeA\nboot_id: boot-1\npid: 4242\npid_ns: pid:[999999999]\n'
+OLDMETA=$'host: nodeA\nboot_id: boot-1\npid: 4242\n'
+[[ "$(_nexus_instance_lock_assess "$SAMENS" nodeA boot-1 "$MYNS" _dead)" == release-pending ]] \
+    && pass "same namespace + dead recorded holder → release-pending (not a peer)" \
+    || fail "same-ns dead: [$(_nexus_instance_lock_assess "$SAMENS" nodeA boot-1 "$MYNS" _dead)]"
+[[ "$(_nexus_instance_lock_assess "$SAMENS" nodeA boot-1 "$MYNS" _live)" == live-local ]] \
+    && pass "same namespace + LIVE recorded holder (or a recycled pid) → live-local, refuse" \
+    || fail "same-ns live: [$(_nexus_instance_lock_assess "$SAMENS" nodeA boot-1 "$MYNS" _live)]"
+[[ "$(_nexus_instance_lock_assess "$FOREIGNNS" nodeA boot-1 "$MYNS" _dead)" == live-local ]] \
+    && pass "FOREIGN namespace + dead-looking pid → live-local (a peer in another sandbox, never waited out)" \
+    || fail "foreign-ns: [$(_nexus_instance_lock_assess "$FOREIGNNS" nodeA boot-1 "$MYNS" _dead)]"
+[[ "$(_nexus_instance_lock_assess "$OLDMETA" nodeA boot-1 "$MYNS" _dead)" == live-local ]] \
+    && pass "metadata without pid_ns → live-local (no namespace evidence, no wait)" \
+    || fail "old metadata: [$(_nexus_instance_lock_assess "$OLDMETA" nodeA boot-1 "$MYNS" _dead)]"
+
+# A stub main.sh that, like the real one, takes the instance lock (refusing
+# with rc 4 if it cannot), records the metadata the real one records, and,
+# when ESCAPEE_SECS is set, leaves a `setsid` survivor holding the inherited
+# lock fd: outside the watcher's process group, so `--replace`'s group reap
+# cannot see it. That survivor is the local stand-in for the measured
+# release lag; its limit: it reproduces the inherited-fd mechanism, NOT an
+# NFS unlock RPC in flight (which nothing local can produce). Both read
+# identically to the launcher: held, by a dead recorded pid in this namespace.
+stage_locking_main() {
+    cat > "$WORK/monitor/watcher/main.sh" <<STUB
+#!/usr/bin/env bash
+cd "$WORK" || exit 1
+exec {L}<>"$INSTLOCK"
+flock -n "\$L" || exit 4
+printf 'pid: %s\nhost: %s\nboot_id: %s\npid_ns: %s\n' "\$\$" "\$(hostname)" \
+    "\$(cat /proc/sys/kernel/random/boot_id)" "\$(readlink /proc/self/ns/pid)" > "$INSTLOCK"
+echo \$\$ > "$PIDFILE"
+if [[ -n "\${ESCAPEE_SECS:-}" ]]; then setsid sleep "\$ESCAPEE_SECS" & echo \$! > "$WORK/escapee.pid"; fi
+sleep 60
+STUB
+    chmod +x "$WORK/monitor/watcher/main.sh"
+}
+start_old_watcher() {   # <escapee-seconds>; sets OLD_PID
+    ( cd "$WORK" && ESCAPEE_SECS="$1" setsid bash "$WORK/monitor/watcher/main.sh" >/dev/null 2>&1 & )
+    OLD_PID=''
+    for _ in $(seq 1 50); do
+        [[ -s "$PIDFILE" && -s "$WORK/escapee.pid" ]] && { read -r OLD_PID < "$PIDFILE"; break; }
+        sleep 0.1
+    done
+}
+live_watchers() {   # the live processes running THIS fixture's main.sh
+    local p n=0 c
+    for p in /proc/[0-9]*; do
+        c=$( { tr '\0' ' ' < "$p/cmdline"; } 2>/dev/null) || continue
+        [[ "$c" == "bash $WORK/monitor/watcher/main.sh"* ]] && n=$(( n + 1 ))
+    done
+    echo "$n"
+}
+kill_escapee() {
+    local e=''; [[ -s "$WORK/escapee.pid" ]] && read -r e < "$WORK/escapee.pid"
+    [[ -n "$e" ]] && th_kill_fixture_pid "$e" "$WORK" KILL
+}
+
+echo '=== case 15: --replace while the old lock is still held by a survivor → waits, ONE live watcher ==='
+build_launcher_case 15
+stage_locking_main
+start_old_watcher 6
+[[ "$OLD_PID" =~ ^[0-9]+$ ]] && pass "PRECONDITION old watcher up (pid $OLD_PID) with a survivor holding its lock fd" \
+    || fail "old watcher did not start: pidfile=$(cat "$PIDFILE" 2>/dev/null)"
+_t0=$SECONDS
+WATCHER_INSTANCE_RELEASE_WAIT=30 run_launcher --replace
+_el=$(( SECONDS - _t0 ))
+NEW_PID=''; [[ -s "$PIDFILE" ]] && read -r NEW_PID < "$PIDFILE"
+(( RC == 0 )) && grep -q 'was released after' "$WORK/err" \
+    && pass "launcher waited for the release (${_el}s) and spawned (rc 0)" \
+    || fail "rc=$RC (${_el}s) stderr: $(head -c 600 "$WORK/err")"
+nw=$(live_watchers)
+[[ "$nw" == 1 && "$NEW_PID" =~ ^[0-9]+$ && "$NEW_PID" != "$OLD_PID" ]] && kill -0 "$NEW_PID" 2>/dev/null \
+    && pass "exactly ONE live watcher afterwards, the new one (pid $NEW_PID), with no manual step" \
+    || fail "live watchers=$nw new=$NEW_PID old=$OLD_PID"
+# "Someone holds it" is not the claim: on the pre-fix launcher the OLD
+# watcher's survivor still holds the lock, so a held flock alone passed
+# vacuously (your-org/nexus-code#1952 F1). The holder is named by the lock
+# metadata's `pid:` field, which only the process that WON the flock writes,
+# so it must be the NEW watcher, distinct from the old one.
+_holder=$(_nexus_instance_lock_field "$(cat "$INSTLOCK" 2>/dev/null)" pid) || _holder=''
+! flock -n "$INSTLOCK" true 2>/dev/null \
+    && [[ "$_holder" =~ ^[0-9]+$ && "$_holder" == "$NEW_PID" && "$_holder" != "$OLD_PID" ]] \
+    && pass "the new watcher holds the instance lock (metadata pid: $_holder)" \
+    || fail "instance lock holder: metadata pid=[$_holder] new=$NEW_PID old=$OLD_PID"
+kill_escapee
+cleanup_launcher_case
+
+echo '=== case 15b: a survivor that outlasts the bound → refused (rc 4), the survivor NAMED ==='
+build_launcher_case 15b
+stage_locking_main
+start_old_watcher 30
+WATCHER_INSTANCE_RELEASE_WAIT=2 run_launcher --replace
+(( RC == 4 )) && grep -q 'DEAD in THIS pid namespace' "$WORK/err" && grep -q 'comm=sleep' "$WORK/err" \
+    && pass "refused after the bound with release-pending wording and the survivor (comm=sleep) named" \
+    || fail "rc=$RC stderr: $(head -c 800 "$WORK/err")"
+[[ "$(live_watchers)" == 0 ]] \
+    && pass "no second watcher was spawned alongside the held lock" \
+    || fail "a watcher was spawned while the lock was held: $(live_watchers)"
+kill_escapee
+cleanup_launcher_case
+
+echo '=== case 16: a holder from a FOREIGN pid namespace is refused at once, never waited out ==='
+build_launcher_case 16
+SENT16="$WORK/hold"; : > "$SENT16"
+(
+    exec {fd}<>"$INSTLOCK" || exit 1
+    flock -n "$fd" || exit 1
+    printf 'pid: 4242\nhost: %s\nboot_id: %s\npid_ns: pid:[999999999]\n' "$(hostname)" \
+        "$(cat /proc/sys/kernel/random/boot_id)" > "$INSTLOCK"
+    while [[ -e "$SENT16" ]]; do sleep 0.1; done
+) & HOLDER_PID=$!
+sleep 0.4
+_t0=$SECONDS
+WATCHER_INSTANCE_RELEASE_WAIT=30 run_launcher
+_el=$(( SECONDS - _t0 ))
+(( RC == 4 && _el < 10 )) && ! grep -q 'release in flight' "$WORK/err" \
+    && pass "foreign-namespace holder: refused in ${_el}s with no release wait (a live peer is never waited out)" \
+    || fail "rc=$RC in ${_el}s stderr: $(head -c 400 "$WORK/err")"
+rm -f "$SENT16"; wait "$HOLDER_PID" 2>/dev/null || true
 cleanup_launcher_case
 
 # --- summary ------------------------------------------------------------

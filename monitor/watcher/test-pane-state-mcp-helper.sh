@@ -120,8 +120,28 @@ plant "$HELPER_MCP & $DETACHED"; C1=$CL; settle "$C1" 3
 _n=$(pgrep -P "$C1" -x npm); _s=$(pgrep -P "$_n" 2>/dev/null)
 ck "M0 the helper's shell shares claude's session" \
    "$(awk '{print $6}' "/proc/$_s/stat")" "$(awk '{print $6}' "/proc/$C1/stat")"
-_d=$(pgrep -P "$C1" -x bash)
-ck "M0 the detached tool shell is its own session leader" "$(awk '{print $6}' "/proc/$_d/stat")" "$_d"
+# `settle` counts processes, and the detached piece is one before it is `bash`:
+# it is still the forked claude, or `setsid`, until the exec. Measured once in
+# the #1951 gate (Slurm 1000103): `pgrep -x bash` ran first and `_d` was empty
+# (your-org/nexus-code#1952 F3). So wait, bounded, until claude has a bash
+# child that leads its own session. A timeout FAILS the case and says what was
+# seen; it never passes. MCP_M0_SETTLE_TENTHS (0.1 s polls, default 100) is the
+# bound, and 0 forces the timeout branch.
+_m0_tenths=${MCP_M0_SETTLE_TENTHS:-100}; [[ "$_m0_tenths" =~ ^[0-9]+$ ]] || _m0_tenths=100
+_d='' _m0_seen='nothing polled'
+for (( _i = 0; _i < _m0_tenths; _i++ )); do
+    _p=$(pgrep -P "$C1" -x bash 2>/dev/null); _sid=''
+    [[ "$_p" =~ ^[0-9]+$ ]] && _sid=$(awk '{print $6}' "/proc/$_p/stat" 2>/dev/null)
+    _m0_seen="bash child=[${_p//$'\n'/,}] sid=[${_sid}]"
+    [[ "$_p" =~ ^[0-9]+$ && "$_sid" == "$_p" ]] && { _d=$_p; break; }
+    sleep 0.1
+done
+if [[ -n "$_d" ]]; then
+    ck "M0 the detached tool shell is its own session leader" "$(awk '{print $6}' "/proc/$_d/stat")" "$_d"
+else
+    ck "M0 the detached tool shell is its own session leader" \
+       "TIMEOUT after ${_m0_tenths} x 0.1 s, last seen: $_m0_seen" "a bash child of claude $C1 leading its own session"
+fi
 
 echo "=== M1: a helper's shell is NOT counted once claude is seen detaching ==="
 ck "M1 one background-shell root (the tool shell), not two" "$(count "$C1")" "1"

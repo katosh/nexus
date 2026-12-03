@@ -1,5 +1,5 @@
 ---
-description: "Literature research for scientific work: ng lit content-relevance discovery (S2 + ASTA + OpenAlex) deduped against the reference library, ng lit add to grow it, and the convention that scientific reports cite the references (and supporting statements) they find. Use when a scientific task needs grounding in the literature."
+description: "Literature research for scientific work: `ng lit` discovery deduped against the reference library, `ng lit add`, and citing what you find in scientific reports."
 ---
 
 # nexus.lit — literature research for scientific work
@@ -43,7 +43,13 @@ ng lit setup                                     # key-acquisition references
   a record. Add the papers you end up relying on so the library (and
   future dedup) stays current. Works even with zero keys configured
   (falls back to OpenAlex for DOI lookups); an S2 key is only needed for
-  non-DOI ids (S2 paper id / `CorpusId:...`).
+  non-DOI ids (S2 paper id / `CorpusId:...`). With an S2 key, a DOI whose
+  S2 lookup fails (rate limit, not found) is also served by OpenAlex.
+- **S2 requests are paced for you.** Every `ng lit` process in the nexus
+  shares one S2 budget of about 1 request/s, and an S2 `429` is retried
+  twice before the backend is reported failed. Do not add your own sleeps
+  or retry loops around `ng lit`; several calls in a row simply take about
+  a second each.
 - **Results are ranked — read from the top.** Hits are ordered by
   reciprocal-rank fusion over the backends' own rankings (their relevance
   scores are on incomparable scales, so only rank is fused). A paper

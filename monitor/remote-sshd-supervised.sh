@@ -201,6 +201,12 @@ build_sshd_args() {
         -o "PermitTTY=$permit_tty"
         -o "PermitUserRC=no"
         -o "PermitUserEnvironment=no"
+        # Tells the forced command WHICH key authenticated ($SSH_USER_AUTH, a
+        # file sshd writes and removes; nothing the client can set). The
+        # per-key transfer grant (your-org/nexus-code#1963) is checked against
+        # it; without it transfer fails closed (exit 15). Read-only for the
+        # client: it adds no capability on its own.
+        -o "ExposeAuthInfo=yes"
         -o "AllowStreamLocalForwarding=no"
         -o "UsePAM=no"
         -o "PrintMotd=no"
@@ -341,6 +347,17 @@ fi
 
 delay="$RESTART_DELAY"
 while true; do
+    # >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+    if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+        _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+        [[ -w . ]] && _nx_hw=1
+        builtin cd -- "$PWD" >/dev/null 2>&1
+        [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+        if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+        { exec {_nx_hfd}<&-; } 2>/dev/null
+        unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+    fi
+    # <<< nexus cwd heal <<<
     # Re-check the gate each loop: a `remote-up.sh --down` (row removed)
     # should not be fought by the restart loop.
     if ! _remote_registered; then
@@ -394,6 +411,19 @@ while true; do
     # for an sshd exit that may never come on a healthy daemon).
     while kill -0 "$SSHD_CHILD" 2>/dev/null; do
         sleep "$GATE_RECHECK" & wait $! 2>/dev/null
+        # Re-resolve our cwd BY PATH (your-org/nexus-code#1904): a sandbox mount
+        # repair leaves it on the detached old mount, where getcwd() fails.
+        # >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+        if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+            _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+            [[ -w . ]] && _nx_hw=1
+            builtin cd -- "$PWD" >/dev/null 2>&1
+            [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+            if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+            { exec {_nx_hfd}<&-; } 2>/dev/null
+            unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+        fi
+        # <<< nexus cwd heal <<<
         prune_enroll        # expire stale enroll lines while sshd stays up
         gc_tokens           # …and reap their inert records
         _remote_rotate_service_log

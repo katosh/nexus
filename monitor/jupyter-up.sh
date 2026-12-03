@@ -14,6 +14,11 @@
 # only spawns on attach). This is the default answer to "give me a
 # jupyter session"; per-project mode below remains for isolation.
 # Project agents reach the root server via monitor/labsh-root.sh.
+# The root session RUNS in a scratch directory of symlinks (work/, reports/,
+# .jupyter -> work/.jupyter, ...) made by jupyter-root-dir.sh, so its cwd is
+# off the nexus mount that goes read-only; all state stays in work/.jupyter
+# (your-org/your-nexus#560). NEXUS_JUPYTER_ROOT_DIR=none roots it at the
+# work root as before.
 #
 # Given just a project directory (default: $PWD), the activate path:
 #   1. ensures a project kernel exists (`labsh kernel add` — idempotent:
@@ -51,6 +56,8 @@
 #       clone's copy registers into that clone's registry, whose
 #       recovery sweep is not the live one. For live services, run the
 #       main clone's jupyter-up.sh.
+#   NEXUS_JUPYTER_ROOT_DIR — root mode's scratch directory (default: see
+#       jupyter-root-dir.sh); "none" = the legacy layout rooted at work/.
 #   LABSH_UP_TIMEOUT — seconds to wait for green health (default 180;
 #       first activation builds venvs, so be patient on a cold cache)
 
@@ -131,6 +138,31 @@ fi
 _ju_project_arg="$PROJECT_DIR"
 PROJECT_DIR=$(CDPATH= cd "$_ju_project_arg" 2>/dev/null && pwd) \
     || die "project dir not found: $_ju_project_arg"
+
+# Where the service keeps its labsh state (.jupyter: token, kernelspecs, pin,
+# logs). Per-project mode: the project itself. Root mode: the WORK ROOT, which
+# is also what the crawl sweeps and what labsh-root.sh reads.
+WORKROOT="$PROJECT_DIR"
+JDIR="$WORKROOT/.jupyter"
+
+# ROOT LAYOUT (your-org/your-nexus#560). `scratch`: the service RUNS in a
+# directory on the scratch mount (jupyter-root-dir.sh) that holds only
+# symlinks — .jupyter, work, reports, ... — so neither the supervisor nor the
+# server has its cwd on the nexus mount that goes read-only. That directory is
+# the registry workdir (PROJECT_DIR below). The server is started with
+# ServerApp.root_dir=$NEXUS_ROOT (what labsh maps notebook paths against) and
+# FileContentsManager.root_dir=<scratch dir> (what the browser shows); the link
+# names mirror $NEXUS_ROOT, so both give a notebook the same API path.
+# `legacy`: rooted at the work root itself — used when the work root is not
+# $NEXUS_ROOT/work (fixtures) or no scratch location exists on this host.
+ROOTDIR_BIN="$_script_dir/jupyter-root-dir.sh"
+ROOT_LAYOUT=legacy
+SCRATCH_DIR=''
+NEXUS_ROOT_ABS=$(CDPATH= cd "$NEXUS_ROOT" 2>/dev/null && pwd) || NEXUS_ROOT_ABS="$NEXUS_ROOT"
+if (( ROOT_MODE )) && [[ "$WORKROOT" == "$NEXUS_ROOT_ABS/work" ]] \
+   && SCRATCH_DIR=$("$ROOTDIR_BIN" path 2>/dev/null) && [[ -n "$SCRATCH_DIR" ]]; then
+    ROOT_LAYOUT=scratch
+fi
 
 # --- registry helpers -------------------------------------------------------
 
@@ -225,8 +257,13 @@ service_name_for() {
 # activations can't interleave the rewrite.
 ensure_registry_row() {
     local name="$1" workdir="$2" row
+    # Absolute paths only (your-org/nexus-code#1938): refuse to write a row
+    # the registry lint would flag. The log is named by its durable path
+    # ($JDIR), never through the scratch root's .jupyter link (#560).
+    _recover_row_lint "$name" "$workdir" "$LAUNCH_BIN" "$JDIR/labsh-service.log" >&2 \
+        || die "refusing to register '$name': a relative path (see above)"
     printf -v row '%s\t%s\t%s\t%s\t%s' \
-        "$name" "$workdir" "$LAUNCH_BIN" "$HEALTH_BIN" "$workdir/.jupyter/labsh-service.log"
+        "$name" "$workdir" "$LAUNCH_BIN" "$HEALTH_BIN" "$JDIR/labsh-service.log"
     mkdir -p "$(dirname "$SERVICES_REGISTRY")"
     [[ -f "$SERVICES_REGISTRY" ]] || : > "$SERVICES_REGISTRY"
     _registry_rewrite() {
@@ -306,17 +343,64 @@ _has_kernelspec() {
 # async — activation never blocks on N projects' venv registrations;
 # the server picks up kernelspec files as they appear.
 ensure_root_kernels() {
-    mkdir -p "$PROJECT_DIR/.jupyter"
+    # WORKROOT, not PROJECT_DIR: under the scratch layout PROJECT_DIR is the
+    # scratch root, whose children are links, not projects (#560).
+    mkdir -p "$JDIR"
     {
         echo "# Auto-written by jupyter-up.sh --root; run async by labsh-supervised.sh."
         echo "# Re-registers new project venvs into the root session. Safe to edit/delete."
-        printf 'exec %q %q\n' "$CRAWL_BIN" "$PROJECT_DIR"
-    } > "$PROJECT_DIR/.jupyter/labsh-service.periodic"
+        printf 'exec %q %q\n' "$CRAWL_BIN" "$WORKROOT"
+    } > "$JDIR/labsh-service.periodic"
     # Explicit mode at creation (your-org/nexus-code#484). `_ensure_service_log`
     # arrives with the bootstrap-recover.sh source above.
-    _ensure_service_log "$PROJECT_DIR/.jupyter/labsh-periodic.log"
-    ( "$CRAWL_BIN" "$PROJECT_DIR" >> "$PROJECT_DIR/.jupyter/labsh-periodic.log" 2>&1 & )
-    say "kernel crawl launched (async; log: $PROJECT_DIR/.jupyter/labsh-periodic.log)"
+    _ensure_service_log "$JDIR/labsh-periodic.log"
+    ( "$CRAWL_BIN" "$WORKROOT" >> "$JDIR/labsh-periodic.log" 2>&1 & )
+    say "kernel crawl launched (async; log: $JDIR/labsh-periodic.log)"
+}
+
+# Root mode: the two server args that split "what labsh maps paths against"
+# from "what the browser shows" (#560), kept in the persisted start opts so the
+# supervisor replays them on every start and its launch fingerprint changes
+# with them (a running server with the other layout is restarted on adopt).
+# The legacy layout strips them. Every other opts line is preserved.
+persist_root_opts() {
+    local f="$JDIR/labsh-service.opts" tmp
+    [[ ! -e "$f" && "$ROOT_LAYOUT" != scratch ]] && return 0   # nothing to add or strip
+    mkdir -p "$JDIR"
+    tmp=$(mktemp "$f.XXXXXX") || die "mktemp failed for $f"
+    if [[ -e "$f" ]]; then
+        [[ -r "$f" ]] || { rm -f "$tmp"; die "cannot read $f — refusing to rewrite it"; }
+        grep -v -e '^--ServerApp\.root_dir=' -e '^--FileContentsManager\.root_dir=' "$f" > "$tmp"
+    else
+        echo "# extra 'labsh start' args, replayed by labsh-supervised.sh (one per line)" > "$tmp"
+    fi
+    if [[ "$ROOT_LAYOUT" == scratch ]]; then
+        printf -- '--ServerApp.root_dir=%s\n--FileContentsManager.root_dir=%s\n' \
+            "$NEXUS_ROOT_ABS" "$SCRATCH_DIR" >> "$tmp"
+    fi
+    if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+    mv -f "$tmp" "$f" || die "could not write $f"
+    say "start opts: browser root $([[ "$ROOT_LAYOUT" == scratch ]] && echo "$SCRATCH_DIR, server root $NEXUS_ROOT_ABS" || echo "$WORKROOT (legacy layout)")"
+}
+
+# Root mode: move an existing root row whose workdir is the OTHER layout
+# (work root <-> scratch root) to this one: stop its supervisor and server,
+# drop the row; activation then registers and launches it here. Any other
+# workdir is a different root session and stays a hard refusal (service_name_for).
+migrate_root_layout() {
+    local w
+    w=$(_registry_workdir_of "$ROOT_SERVICE_NAME") || return 0
+    [[ "$w" == "$PROJECT_DIR" ]] && return 0
+    # Ours if it is the work root, the scratch root this host computes, or any
+    # directory whose .jupyter links to OUR state (a scratch root from before
+    # an override such as NEXUS_JUPYTER_ROOT_DIR=none).
+    if [[ "$w" == "$WORKROOT" ]] || "$ROOTDIR_BIN" is-managed "$w" 2>/dev/null \
+       || { [[ -L "$w/.jupyter" ]] && [[ "$(readlink "$w/.jupyter")" == "$JDIR" ]]; }; then
+        say "moving '$ROOT_SERVICE_NAME' from $w to $PROJECT_DIR ($ROOT_LAYOUT layout, your-org/your-nexus#560)"
+        stop_supervisor "$ROOT_SERVICE_NAME"
+        ( cd "$WORKROOT" && labsh stop ) >/dev/null 2>&1 || true
+        remove_registry_row "$ROOT_SERVICE_NAME"
+    fi
 }
 
 ensure_kernel() {
@@ -341,9 +425,9 @@ ensure_kernel() {
 }
 
 persist_opts() {
-    local opts_file="$PROJECT_DIR/.jupyter/labsh-service.opts"
-    local env_file="$PROJECT_DIR/.jupyter/labsh-service.env"
-    mkdir -p "$PROJECT_DIR/.jupyter"
+    local opts_file="$JDIR/labsh-service.opts"
+    local env_file="$JDIR/labsh-service.env"
+    mkdir -p "$JDIR"
     if [[ -n "$OPT_IP" || "$OPT_HTTPS" == 1 ]]; then
         {
             echo "# extra 'labsh start' args, replayed by labsh-supervised.sh (one per line)"
@@ -375,6 +459,23 @@ stop_supervisor() {
     # #729 sweep fixed this shape in four readers and left three behind; a
     # rule applied to the sites you happened to touch is not applied.
     pid=""; [[ -r "$pf" ]] && read -r pid < "$pf"
+    # A PLAIN STOP CLEARS ANY LEFTOVER REPLACE MARK FIRST, as svc.sh's
+    # `_stop_service` does (your-org/nexus-code#1893 S2, the #1693 family). An
+    # svc.sh that died between writing the mark and cleaning up leaves it
+    # naming this supervisor; inside REPLACE_MAX_AGE its `on_term` would then
+    # HAND OFF the server instead of stopping it, and `--down` would leave a
+    # lab running with its row gone. This is the registry's own supervisor, so
+    # the mark is cleared unconditionally — in PROJECT_DIR (both callers found
+    # this row BY that workdir) and in the process's cwd, which is where
+    # `labsh-supervised.sh` reads it. Not via `_registry_workdir_of`: its `die`
+    # inside a `$(…)` would only end the subshell (test-subshell-exit-guards).
+    local wd _mark_dirs=("$PROJECT_DIR")
+    [[ "$pid" =~ ^[0-9]+$ ]] && wd=$(readlink "/proc/$pid/cwd" 2>/dev/null) && _mark_dirs+=("$wd")
+    for wd in ${_mark_dirs[@]+"${_mark_dirs[@]}"}; do
+        [[ -n "$wd" && -e "$wd/.jupyter/labsh-supervisor.replace" ]] || continue
+        rm -f "$wd/.jupyter/labsh-supervisor.replace" "$wd/.jupyter/labsh-supervisor.handoff"
+        say "removed a leftover replace mark in $wd before the stop, so the supervisor stops its server rather than hands it off (#1893)"
+    done
     say "stopping supervisor pid $pid (TERM to its process group)"
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
     for i in $(seq 1 10); do
@@ -397,7 +498,7 @@ stop_supervisor() {
 migrate_legacy_root() {
     local w
     w=$(_registry_workdir_of "$LEGACY_ROOT_SERVICE_NAME") || return 0
-    if [[ "$w" != "$PROJECT_DIR" ]]; then
+    if [[ "$w" != "$PROJECT_DIR" && "$w" != "$WORKROOT" ]]; then
         say "WARNING: legacy '$LEGACY_ROOT_SERVICE_NAME' row points at $w (not $PROJECT_DIR) — leaving it alone"
         return 0
     fi
@@ -472,6 +573,20 @@ _redacted_access_url() {
 
 # --- verbs -------------------------------------------------------------------
 
+# Root mode, --down/--status: the root row's workdir is the work root or the
+# scratch root depending on the layout it was activated with, so look the row
+# up by NAME and act on ITS workdir. Without a row: the layout this host would
+# use now. Main shell only (the registry gate above it must be able to exit).
+_root_registered_workdir() {
+    (( ROOT_MODE )) || return 0
+    local w
+    if w=$(_registry_workdir_of "$ROOT_SERVICE_NAME"); then
+        PROJECT_DIR="$w"
+    elif [[ "$ROOT_LAYOUT" == scratch ]]; then
+        PROJECT_DIR="$SCRATCH_DIR"
+    fi
+}
+
 cmd_up() {
     # your-org/nexus-code#1266 — main-shell gate. See _registry_must_be_readable
     # for why the in-function guard cannot carry this on its own.
@@ -480,6 +595,25 @@ cmd_up() {
         || die "labsh not on PATH — install via 'brew install katosh/tools/labsh' or monitor/install-labsh.sh"
     command -v uv >/dev/null 2>&1 \
         || die "uv not on PATH — labsh needs it (curl -LsSf https://astral.sh/uv/install.sh | sh)"
+
+    if [[ "$ROOT_LAYOUT" == scratch ]]; then
+        # Create/repair the scratch root and its links; it becomes the workdir.
+        # A scratch location that exists but cannot be prepared (unwritable,
+        # full, a mount blip) FALLS BACK to the legacy layout with one warning:
+        # the service must never fail because /shared-scratch did (#560).
+        local _rd _rrc=0
+        _rd=$("$ROOTDIR_BIN" ensure) || _rrc=$?
+        if (( _rrc == 0 )) && [[ "$_rd" == "$SCRATCH_DIR" ]]; then
+            PROJECT_DIR="$SCRATCH_DIR"
+            say "root layout: scratch — workdir $PROJECT_DIR, state $JDIR"
+        else
+            ROOT_LAYOUT=legacy
+            say "WARNING: root layout: legacy — could not prepare the scratch root $SCRATCH_DIR (rc=$_rrc, see above); rooted at $WORKROOT instead. Fix it and re-run, or silence with NEXUS_JUPYTER_ROOT_DIR=none."
+        fi
+    elif (( ROOT_MODE )); then
+        say "WARNING: root layout: legacy — rooted at $WORKROOT (no scratch root: $([[ "$WORKROOT" != "$NEXUS_ROOT_ABS/work" ]] && echo "work root is not \$NEXUS_ROOT/work" || echo "no /shared-scratch/*/$(id -un), or NEXUS_JUPYTER_ROOT_DIR=none"))"
+    fi
+    (( ROOT_MODE )) && migrate_root_layout
 
     local name
     # service_name_for dies inside the $() subshell on a collision; the
@@ -492,6 +626,7 @@ cmd_up() {
         ensure_kernel
     fi
     persist_opts
+    (( ROOT_MODE )) && persist_root_opts
     ensure_registry_row "$name" "$PROJECT_DIR"
 
     if (( NO_START )); then
@@ -499,9 +634,13 @@ cmd_up() {
         return 0
     fi
 
+    # A HELD service is not started from here (#1947 item 4): this path calls
+    # recover_service directly, outside svc.sh's hold gate.
+    _recover_hold_refusal "$name" || exit 77
+
     local outcome
     outcome=$(recover_service "$name" "$PROJECT_DIR" "$LAUNCH_BIN" \
-        "$HEALTH_BIN" "$PROJECT_DIR/.jupyter/labsh-service.log")
+        "$HEALTH_BIN" "$JDIR/labsh-service.log")
     case "$outcome" in
         healthy|supervisor-alive|relaunched|window-present) ;;
         # Serving, but nothing supervises it (your-org/nexus-code#606) —
@@ -526,25 +665,27 @@ cmd_up() {
     if (( ROOT_MODE )); then
         cat <<EOF
 
-  ROOT JupyterLab service '$name' is UP (rooted at $PROJECT_DIR).
-
+  ROOT JupyterLab service '$name' is UP (browser root: $PROJECT_DIR).
+$( [[ "$ROOT_LAYOUT" == scratch ]] && printf '  The browser root is a scratch dir of links (%s);
+  open notebooks under work/ — they live on the nexus tree.
+' "$(cd "$PROJECT_DIR" && ls -A | paste -sd' ' -)" )
   URL:                $url
-  Token file:         $PROJECT_DIR/.jupyter/token
-  Service log:        $PROJECT_DIR/.jupyter/labsh-service.log
-  Kernel crawl log:   $PROJECT_DIR/.jupyter/labsh-periodic.log
+  Token file:         $JDIR/token
+  Service log:        $JDIR/labsh-service.log
+  Kernel crawl log:   $JDIR/labsh-periodic.log
 
-  Every project venv under $PROJECT_DIR/<project>/.venv is (being)
+  Every project venv under $WORKROOT/<project>/.venv is (being)
   registered as kernelspec 'proj-<project>'. New projects appear on the
-  next periodic crawl, or on demand: $CRAWL_BIN $PROJECT_DIR
+  next periodic crawl, or on demand: $CRAWL_BIN $WORKROOT
 
-  Project-agent quickstart (run inside any $PROJECT_DIR/<project>):
+  Project-agent quickstart (run inside any $WORKROOT/<project>):
     $LABSH_ROOT_BIN notebook attach analysis.ipynb --kernel-name proj-<project>
     $LABSH_ROOT_BIN kernel exec -n analysis.ipynb 'CODE'   # state persists
     $LABSH_ROOT_BIN kernel ps                              # running kernels
 
   Manage:
     monitor/svc.sh status | logs $name | restart $name
-    monitor/jupyter-up.sh --root $PROJECT_DIR --down   # deactivate
+    monitor/jupyter-up.sh --root $WORKROOT --down   # deactivate
 EOF
         return 0
     fi
@@ -572,17 +713,18 @@ cmd_down() {
     # your-org/nexus-code#1266 — main-shell gate. Without it, an unreadable
     # registry reached the `||` arm below and exited 0 "no jupyter-* registry row".
     _registry_must_be_readable
+    _root_registered_workdir
     local name
     name=$(_registry_name_for_workdir "$PROJECT_DIR") || {
         say "no jupyter-* registry row for $PROJECT_DIR — stopping any bare labsh server anyway"
-        ( cd "$PROJECT_DIR" && labsh stop ) 2>/dev/null || true
+        ( cd "$WORKROOT" && labsh stop ) 2>/dev/null || true
         return 0
     }
     stop_supervisor "$name"
     # Belt and braces: the group-TERM normally takes the server down with
     # the supervisor, but an adopted (human-started) server lives outside
     # that group — labsh stop covers it.
-    ( cd "$PROJECT_DIR" && labsh stop ) >/dev/null 2>&1 || true
+    ( cd "$WORKROOT" && labsh stop ) >/dev/null 2>&1 || true
     remove_registry_row "$name"
     say "deactivated '$name' (no auto-revival until re-activated)"
 }
@@ -591,6 +733,7 @@ cmd_status() {
     # your-org/nexus-code#1266 — main-shell gate. Without it, status reported
     # `(unregistered)` for a service it merely could not look up.
     _registry_must_be_readable
+    _root_registered_workdir
     local name health sup
     name=$(_registry_name_for_workdir "$PROJECT_DIR") || name='(unregistered)'
     if "$HEALTH_BIN" "$PROJECT_DIR" >/dev/null 2>&1; then health=healthy; else health=unhealthy; fi

@@ -114,6 +114,15 @@ assert_eq "P5 COMPLETED but payload rc 7 → failed" "$(lj_probe_main 1234575 "$
 row 1234576 'PENDING|0:0|0|360'
 assert_eq "P6 an rc file beside a PENDING job is not read (stale)" "$(lj_probe_main 1234576 "$spec")" "pending|PENDING"
 rm -f "$RC"
+# #1960: the ARMED rc file is absent at a terminal Slurm verdict. A job that
+# ran nothing ends COMPLETED 0:0 with no rc file; that is never DONE.
+assert_contains "P9 COMPLETED 0:0 but the armed rc file is MISSING → unknown, never done (#1960)" "$(lj_probe_main 1234575 "$spec")" "unknown|payload-rc file $RC is MISSING although Slurm says COMPLETED exit=0:0"
+row 1234578 'FAILED|1:0|5|10'
+got=$(lj_probe_main 1234578 "$spec")
+assert_contains "P9b FAILED with the rc file missing → still failed, naming the missing file (#1960)" "$got" "payload-rc file $RC missing"
+assert_eq "P9b …and its state is failed" "${got%%|*}" failed
+assert_eq "P9c PENDING with the rc file missing → pending (#1960)" "$(lj_probe_main 1234576 "$spec")" "pending|PENDING"
+assert_eq "P9d CONTROL: COMPLETED with NO --payload-rc armed → done, as before (#1960)" "$(lj_probe_main 1234575 '{}')" "done|COMPLETED exit=0:0"
 
 echo "=== add --payload-rc: refusals ==="
 mkdir -p "$SPOOL/watches"
@@ -172,11 +181,12 @@ row 1234570 'RUNNING|0:0|100|360'; row 1234571 'RUNNING|0:0|100|360'
 "$LJ" add slurm:1234569 --id wunl  --interval 5 --no-declare >/dev/null 2>&1
 "$LJ" add slurm:1234570 --id wprc  --interval 5 --no-declare --payload-rc "$WORK/p.rc" >/dev/null 2>&1
 "$LJ" add slurm:1234571 --id wbad  --interval 5 --no-declare --payload-rc "$WORK/b.rc" --unknown-max 2 >/dev/null 2>&1
+"$LJ" add slurm:1234575 --id wmiss --interval 5 --no-declare --payload-rc "$WORK/never.rc" --unknown-max 2 >/dev/null 2>&1
 assert_eq "D0 add records the payload-rc path in the spec" "$(jq -r .payload_rc "$SPOOL/watches/wprc.json")" "$WORK/p.rc"
 # The rc files appear only after the watches are live, as a job's last line would.
 printf '3\n' > "$WORK/p.rc"; printf 'abc\n' > "$WORK/b.rc"
 _retired() { [[ "$(jq -r .retired "$SPOOL/watches/$1.json" 2>/dev/null)" == true ]]; }
-_wait 90 _retired wprc; _wait 90 _retired wbad
+_wait 90 _retired wprc; _wait 90 _retired wbad; _wait 90 _retired wmiss
 # Two more complete passes AFTER the first overtime line, so a per-poll
 # re-emit would have had two chances to print.
 _wait 60 grep -q 'OVERTIME' "$WORK/out.txt"
@@ -197,7 +207,10 @@ assert_eq "P7 the watch retired terminal" "$(jq -r .retired_reason "$SPOOL/watch
 bl=$(grep 'UNKNOWN wbad ' "$WORK/out.txt")
 assert_contains "P8 a malformed rc file is refused LOUDLY: an UNKNOWN emit naming the content" "$bl" "holds 'abc', not an exit code"
 assert_eq "P8 never a DONE/FAILED from a malformed rc" "$(grep -cE '(DONE|FAILED) wbad ' "$WORK/out.txt")" 0
+ml=$(grep 'UNKNOWN wmiss ' "$WORK/out.txt")
+assert_contains "P10 COMPLETED with the armed rc file never written → an UNKNOWN emit naming the missing file (#1960)" "$ml" "payload-rc file $WORK/never.rc is MISSING"
+assert_eq "P10 never a DONE for a job whose rc file is missing (#1960)" "$(grep -cE 'DONE wmiss ' "$WORK/out.txt")" 0
 echo "--- what the dispatcher printed:"; sed 's/^/    /' "$WORK/out.txt"
-EXPECTED=53
+EXPECTED=60
 if (( PASS + FAIL != EXPECTED )); then printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected.\n' "$(( PASS + FAIL ))" "$EXPECTED" >&2; _th_fail; fi
 th_summary_and_exit

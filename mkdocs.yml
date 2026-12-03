@@ -101,11 +101,15 @@ nav:
       - Watcher protocol: reference/watcher-protocol.md
       - Orchestrator liveness: reference/orchestrator-liveness.md
       - Worker states: reference/worker-states.md
+      - Pane-state sources: reference/pane-state-sources.md
+      - Agent traps: reference/agent-traps.md
       - Literature research: reference/literature.md
       - Skills: reference/skills.md
       - Files: reference/files.md
       - Dependency surface: reference/dependency-surface.md
   - Contributing:
+      - Principles: PRINCIPLES.md
+      - Project map: PROJECT-MAP.md
       - Design guidelines: contributing/design-guidelines.md
       - Development: contributing/development.md
       - Tests: contributing/tests.md

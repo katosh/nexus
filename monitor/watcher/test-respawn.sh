@@ -2358,6 +2358,23 @@ roots=$(
 assert_eq "#1720: real-dir projects → both roots, CLAUDE_CONFIG_DIR first" \
           "$(printf '%s' "$roots" | tr '\n' '|')" "$CFG_WORK/cfg/projects|$CFG_WORK/home/.claude/projects"
 
+# --- #2093: a ghost-only box after a dead turn is an empty box ----------
+_bl() {   # <probe line> -> brief_lost rc
+    (
+        # shellcheck disable=SC1091
+        . "$_test_dir/_respawn.sh"
+        _respawn_probe_raw() { printf '%s\n' "$PROBE"; }
+        PROBE="$1" _respawn_brief_lost w1 /bin/true; echo $?
+    )
+}
+assert_eq "#2093: autosuggest-only + input=ghost: brief lost (re-paste)" \
+          "$(_bl 'state=autosuggest-only active=0 input=ghost')" 0
+assert_eq "#2093: idle + input=blank: brief lost (unchanged)" \
+          "$(_bl 'state=idle active=0 input=blank')" 0
+assert_eq "#2093: user-typing + input=typed: not lost (an operator draft)" \
+          "$(_bl 'state=user-typing active=0 input=typed')" 1
+assert_eq "#2093: busy: not lost" "$(_bl 'state=busy active=0 input=blank')" 1
+
 # --- Summary ------------------------------------------------------------
 
 echo

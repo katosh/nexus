@@ -1,5 +1,5 @@
 ---
-description: "Durable session-state for harness CronCreate-driven recurring agents: TSV state file + recovery-marker pattern so a respawned orchestrator can re-instantiate a cron without losing fire count."
+description: "Durable state for a recurring CronCreate-driven agent: a TSV state file plus recovery marker, so a respawned orchestrator re-creates the cron without losing its fire count."
 ---
 
 # nexus.cron-state-tsv — durable state for recurring crons

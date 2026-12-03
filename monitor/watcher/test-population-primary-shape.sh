@@ -14,7 +14,7 @@
 # its repo root is therefore correct and fast in every tree it is ever TESTED
 # in, and wrong and unbounded in the one tree where it is USED:
 #
-#   * `#1487` — `test-claude-md-block-coverage.sh` walked `-- .`. Fixed at that
+#   * `#1487` — a doc-coverage suite (since deleted) walked `-- .`. Fixed at that
 #     call site, 2026-09-08.
 #   * `#1588` — `tee-reopen-lint.sh` arrived ONE DAY LATER with the same walk
 #     via `shf_find0 "$ROOT"`. In the primary its probe hit the selector's

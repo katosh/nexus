@@ -181,7 +181,7 @@ _claude_help_key() {   # -> "<size> <mtime.ns> <inode> <realpath>"; rc 1 = unkey
 # _claude_help_answers
 #   rc 0  COMPLETED: $_CLAUDE_HELP_ANS_NAME and $_CLAUDE_HELP_ANS_PLUGIN_DIR
 #         are `yes`/`no` (from the memo, the disk cache, or one --help).
-#   rc 1  NOT completed: $_CLAUDE_HELP_FAIL is `timeout` or `empty`, and
+#   rc 1  NOT completed: $_CLAUDE_HELP_FAIL is `timeout`, `empty` or `incomplete`, and
 #         $_CLAUDE_HELP_RC is the status. Nothing was memoised or written.
 # The warnings stay in the two callers, which decide per FLAG what an answer
 # or an UNKNOWN means; this function only establishes what the binary said.
@@ -210,18 +210,24 @@ _claude_help_answers() {
     # claude's, and a claude that failed to run would read as "no such flag"
     # (CLAUDE.md, pipeline-status entry). $_rc is read on the very next line
     # because anything executing in between is a write to $?.
+    # To a FILE, not a pipe: under load node can exit before a pipe has drained
+    # and the read is cut at one pipe buffer, rc 0 (#2013).
+    local _hf=''
+    _hf=$(mktemp "${TMPDIR:-/tmp}/claude-help.XXXXXX" 2>/dev/null) || _hf=''
+    [[ -n "$_hf" ]] || _hf=/dev/null
     if [[ -n "$_CLAUDE_TIMEOUT_BIN" ]]; then
         _bounded=1
-        help_out=$("$_CLAUDE_TIMEOUT_BIN" -k 2 "$NEXUS_CLAUDE_HELP_TIMEOUT" "${CLAUDE_BIN}" --help 2>/dev/null)
+        "$_CLAUDE_TIMEOUT_BIN" -k 2 "$NEXUS_CLAUDE_HELP_TIMEOUT" "${CLAUDE_BIN}" --help >"$_hf" 2>/dev/null
         _rc=$?
     else
         # No `timeout` on this host: the #1289 wedge is UNBOUNDED again. Say so
         # rather than degrade in silence — a missing bound is exactly the
         # condition whose whole symptom is that nothing appears to be wrong.
         echo "_claude-bin: no 'timeout' binary found — probing '${CLAUDE_BIN} --help' UNBOUNDED. On the watcher respawn path a hang here holds the in-flight guard and the orchestrator stays dead (your-org/nexus-code#1289)." >&2
-        help_out=$("${CLAUDE_BIN}" --help 2>/dev/null)
+        "${CLAUDE_BIN}" --help >"$_hf" 2>/dev/null
         _rc=$?
     fi
+    [[ "$_hf" == /dev/null ]] || { help_out=$(<"$_hf"); rm -f -- "$_hf"; }
 
     # A TIMEOUT IS NOT "THE BINARY SAID NO" — and it is not even in the
     # callee's vocabulary (your-org/nexus-code#1248). `timeout` INJECTS 124
@@ -252,6 +258,13 @@ _claude_help_answers() {
         _CLAUDE_HELP_RC=$_rc
         return 1
     fi
+
+    # A help that lacks its last option (`--version`) is cut short, not "no":
+    # not an answer, not cached (#2013).
+    case "$help_out" in
+        *"--version"*) ;;
+        *) _CLAUDE_HELP_FAIL=incomplete; _CLAUDE_HELP_RC=$_rc; return 1 ;;
+    esac
 
     _CLAUDE_HELP_ANS_NAME=no
     _CLAUDE_HELP_ANS_PLUGIN_DIR=no

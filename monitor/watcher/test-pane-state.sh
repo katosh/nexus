@@ -1179,7 +1179,7 @@ assert_dead_pid_absent() {
 # The pane content for each fixture would classify as alive without
 # the gate; pairing each with a dead pid must produce absent.
 assert_dead_pid_absent "$FIX_DIR/autosuggest-merge-win3.ansi"  "autosuggest bytes + dead pid → absent"
-assert_dead_pid_absent "$FIX_DIR/busy-encode-win5.ansi"        "busy spinner + dead pid → absent"
+assert_dead_pid_absent "$FIX_DIR/busy-spinner-todo-shells-synthetic.ansi"        "busy spinner + dead pid → absent"
 assert_dead_pid_absent "$FIX_DIR/idle-empty-synthetic.ansi"    "idle empty input + dead pid → absent"
 assert_dead_pid_absent "$FIX_DIR/user-typing-synthetic.ansi"   "user-typed bright text + dead pid → absent"
 assert_dead_pid_absent "$FIX_DIR/busy-mid-render-no-chevron-synthetic.ansi" "busy mid-render + dead pid → absent"
@@ -3149,7 +3149,7 @@ if [[ -f "$_repo_root/monitor/_bookkeeping.sh" ]]; then
     else
         bad "kill gate" "#1340 NEGATIVE CONTROL idle-empty-synthetic -> $_v, want idle|AUTHORIZED — the fix made every quiet pane active, which wedges the cleanup loop"
     fi
-    _1340_busy=$(bash "$HELPER" --fixture "$FIX_DIR/busy-encode-win5.ansi" 2>/dev/null)
+    _1340_busy=$(bash "$HELPER" --fixture "$FIX_DIR/busy-spinner-todo-shells-synthetic.ansi" 2>/dev/null)
     if grep -qF 'throttled=1' <<<"$_1340_busy"; then
         bad "kill gate" "#1340 an ORDINARY busy pane was labelled throttled=1 — the detector fires on any spinner"
     else
@@ -3220,6 +3220,31 @@ if [[ -f "$_repo_root/monitor/_bookkeeping.sh" ]]; then
     else
         ok "#1552 NEGATIVE CONTROL an ordinary busy pane carries no retrying= field"
     fi
+
+    # #2063: Claude Code >= 2.1.326 rewords two rows. Each is the real fixture
+    # with one row substituted; the 2.1.325 form stays as the control.
+    _2063_tmp=$(mktemp -d)
+    _2063_v() {   # <fixture> <sed-expr> -> the verdict line
+        sed "$2" "$FIX_DIR/$1" >"$_2063_tmp/f.ansi"
+        bash "$HELPER" --fixture "$_2063_tmp/f.ansi" 2>/dev/null
+    }
+    for _w in 's/Retrying in 3s/retrying…/' 's/Retrying in 3s/retrying, waiting up to 30s/' 's/Retrying in 3s/retrying in 3s/'; do
+        _o=$(_2063_v transport-retry-connrefused-realmodel-273.ansi "$_w")
+        if grep -qE '^state=busy .*retrying=3/10( |$)' <<<"$_o"; then
+            ok "#2063 retry row '${_w#s/Retrying in 3s/}' reads busy retrying=3/10"
+        else
+            bad "kill gate" "#2063 retry row '${_w#s/Retrying in 3s/}' reads: $_o"
+        fi
+    done
+    for _w in "s/team's shared budget/team's pooled group budget/" "s/team's shared budget/team's shared budget/"; do
+        _o=$(_2063_v over-limit-team-budget-derived-302.ansi "$_w;s/ · raise it at [^ ]*//;s/ · your session limit resets 3pm (America\/Los_Angeles)//")
+        if grep -qE '^state=over-limit .*reset_at=unknown( |$)' <<<"$_o"; then
+            ok "#2063 no-reset budget row '$_w' reads over-limit"
+        else
+            bad "kill gate" "#2063 no-reset budget row '$_w' reads: $_o"
+        fi
+    done
+    rm -rf "$_2063_tmp"
 
     # your-org/nexus-code#1527 — a stranded BRACKETED multi-line paste. Real
     # capture, 2.1.273. At base: `state=idle input=blank`, i.e. paste- AND
@@ -3335,7 +3360,7 @@ blocked-login-codepaste-realmodel-268.ansi|empty|auth=login|#1521: the code-past
 queued-vim-insert-realmodel-273.ansi|busy|queued=1|#1531: a message queued behind a turn the hooks have not announced
 busy-dialog-quoted-queued-synthetic.ansi|busy|queued=1|#1531: the older placeholder rendering, which replaces the REPL row
 transport-retry-connrefused-realmodel-273.ansi|busy|retrying=3/10|#1552: a harness-initiated turn mid-retry
-busy-encode-win5.ansi|busy||a live token counter under a stale idle stamp
+busy-spinner-todo-shells-synthetic.ansi|busy||a live token counter under a stale idle stamp
 pasted-multiline-chip-realmodel-273.ansi|user-typing|input=typed|#1527: the stranded respawn brief, on the route a respawned worker takes
 user-typing-vim-dim-box-border-synthetic.ansi|user-typing|input=typed|#603's vim-INSERT text, never applied on this route before
 HBROWS
@@ -3359,7 +3384,7 @@ else
     bad "heartbeat route" "ROUTE POTENCY: with-stamp='$_hb_got' (want idle) without='$_hb_ren' (want autosuggest-only) — the rows above do not show what they claim"
 fi
 _hb_write permission_prompt
-_hb_got=$(_hb_state "$(_hb_line "$FIX_DIR/busy-encode-win5.ansi")")
+_hb_got=$(_hb_state "$(_hb_line "$FIX_DIR/busy-spinner-todo-shells-synthetic.ansi")")
 if [[ "$_hb_got" == blocked ]]; then
     ok "ROUTE POTENCY: a permission_prompt stamp turns a busy capture into blocked — the stamp is read"
 else

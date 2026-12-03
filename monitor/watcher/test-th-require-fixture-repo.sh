@@ -11,7 +11,7 @@ _test_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # EXITS when it handles the flag, so it stands above the first line of output.
 # shellcheck disable=SC1091
 . "$_test_dir/../_guard_population.sh"
-gp_population() { printf '%s\n' CLAUDE.md monitor/repo-root.sh monitor/watcher/_test_helpers.sh; }
+gp_population() { printf '%s\n' docs/reference/agent-traps.md monitor/repo-root.sh monitor/watcher/_test_helpers.sh; }
 gp_handle "$@"
 
 WORK=$(mktemp -d -t nxfixrepo-XXXXXX); trap 'rm -rf "$WORK"' EXIT
@@ -32,7 +32,7 @@ echo '=== the positive control: a fixture that IS its own repo passes ==='
 git -C "$WORK" init -q "$WORK/fx" 2>/dev/null || git init -q "$WORK/fx"
 assert_eq "CONTROL: an initialised fixture repo passes (rc 0)" "$(_try "$WORK/fx")" "0"
 echo '=== CLAUDE.md names it ==='
-assert_eq "CLAUDE.md carries the #1429 entry" "$(grep -c 'th_require_fixture_repo' "$_test_dir/../../CLAUDE.md" || true)" "1"
+assert_eq "agent-traps.md carries the #1429 entry" "$(grep -c 'th_require_fixture_repo' "$_test_dir/../../docs/reference/agent-traps.md" || true)" "1"
 echo
 EXPECTED=9
 if (( PASS + FAIL != EXPECTED )); then printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected.\n' "$(( PASS + FAIL ))" "$EXPECTED" >&2; _th_fail; fi

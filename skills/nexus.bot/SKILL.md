@@ -1,5 +1,5 @@
 ---
-description: "nexus bot identity for all GitHub writes: monitor/ng for nexus repo, GH_TOKEN=$(mint-token.sh) gh for cross-repo. Never plain gh. Also: which real `gh` client the wrapper selects and why the floor is a capability rather than a version boundary, the per-attempt job-log trap (`gh run view --job` serves the LATEST attempt regardless of the job id — use `gh api .../jobs/<id>/logs`), and reading a user-pasted `user-attachments` asset, which poisons the session if fetched directly."
+description: "Bot identity for every GitHub write: `monitor/ng` for the nexus repo, `GH_TOKEN=$(mint-token.sh) gh` cross-repo, never plain gh. Also per-attempt CI job logs and reading a user-pasted `user-attachments` asset safely."
 ---
 
 # nexus.bot — GitHub identity for spawned agents
@@ -22,156 +22,29 @@ The only GitHub interactions that may still use the user's identity
 are `git commit` and `git push` (commit authorship stays the user's
 on the commit graph).
 
+**Pin the identity a git network call authenticates as; the helper chain
+decides it, not your intent.** With a global `credential.helper cache`, a
+bot token in a git URL (`https://x-access-token:${T}@github.com/…`) is
+stored keyed by host, and for the next hour every session's
+"user-identity" push runs as the bot (403 "Resource not accessible by
+integration", or "denied to …-bot[bot]"). `-c http.extraheader=…$(base64
+…)` puts the token in argv. Reset the helper list, then name one:
+
+```bash
+# user identity
+git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:refs/heads/<branch>
+# bot identity, token in the ENV only
+GH_TOKEN="$T" git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' <verb> …
+```
+
+A bare `-c credential.helper=` alone fails rc 128 by design. Reviewing a
+push script, check WHICH identity authenticates (grep the push line for a
+`mint-token` call), not only that no token is in argv. Clearing a poisoned
+cache is the operator's call.
+
 ## The bot is the DEFAULT — the `gh` wrapper is a BACKSTOP
 
-A bare `gh <write>` normally runs as the bot. **Do not rely on that.**
-Lead with `GH_TOKEN=$("$NEXUS_ROOT"/monitor/mint-token.sh) gh <write> …`
-and then assert the identity with
-`"$NEXUS_ROOT"/monitor/assert-bot-author.sh <url>`. The wrapper has been
-observed broken on a live clone — five operator-authored writes in one
-day (`#497`) — and the failure is silent by construction: the write
-succeeds, GitHub mutes the operator's self-notification, and the thread
-goes dark. The assertion is the only loud check, and it is independent
-of whether the wrapper is healthy — so lead with the explicit mint +
-`assert-bot-author` REGARDLESS. The wrapper is what catches the quick
-ack you fire off without thinking; it is not the mechanism you design
-around. A PATH-FRONT `gh` wrapper (`monitor/ghwrap/gh`) is prepended to
-the front of `PATH` for every agent process: process-wide by
-`monitor/locals-env.sh` (full mode), and re-asserted to the FRONT
-per-command by a shared snippet (`monitor/shellenv/front-path.zsh`)
-sourced from `.zshenv` AND the interactive/login proxies
-`.zshrc`/`.zprofile`/`.zlogin` (reached via
-`ZDOTDIR=$NEXUS_ROOT/monitor/shellenv`). The per-command force-front is
-the load-bearing bit — `~/.zshenv`/`~/.zshrc` re-prepend linuxbrew (where
-the real `gh` lives) on every shell, so the wrapper dir is pushed back to
-the front AFTER that, winning the race (<your-org>/nexus-code PR #349,
-operator request comment 4795415597).
-
-`#578` closed the specific hole behind the `#497` breakage — the
-Claude Code Bash tool sources a PATH SNAPSHOT captured by a
-LOGIN+INTERACTIVE shell, and the `.zshrc` proxy re-prepended linuxbrew
-without re-fronting, so the snapshot buried the wrapper — by re-fronting
-in all four proxies, AND made wrapper reachability a fail-CLOSED
-spawn-time precondition (`monitor/assert-shims-wrapped.sh`, run by every
-agent launcher). So the bare-`gh` backstop is now RELIABLE rather than
-silently broken.
-
-`#589` generalised that precondition. The PATH root cause is not
-`gh`-specific — it buries EVERY PATH-front shim at once — and the other
-shims fail in the opposite direction: an unwrapped `gh` is fail-SAFE by
-accident (the scoped `GH_CONFIG_DIR` leaves it with no credentials),
-whereas an unwrapped `pip` is fail-OPEN and takes the node down
-(`#487`). So the guard now enumerates the shim set from the shim
-DIRECTORIES (`monitor/*wrap` → `gh`, `pip`, `pip3`, `sandbox-notify`, …)
-rather than a hand-maintained list, refuses if any is unresolved or
-shadowed by an alias, and additionally OBSERVES that the worker's soft
-`RLIMIT_NPROC` ceiling reaches a spawned child and grandchild (the
-launcher's `ulimit -Su … || true` swallows its own failure, so the
-ceiling cannot be inferred from the source). `monitor/assert-gh-wrapped.sh`
-survives as a deprecated forwarding shim for stale launchers and forks.
-
-`#612` gave it a THIRD outcome. When the guard cannot examine its subject at
-all — `NEXUS_ROOT` unset, no shim dirs, no probe shell — it exits **79 "NOT
-CHECKED"** rather than `0`, because a guard that did not run must not be
-indistinguishable from one that passed. 79 still allows the spawn, but the
-launcher records it as a durable row in
-`monitor/.state/guard-unverified.log`, so "this agent started unverified" is
-establishable after the fact; `NEXUS_REQUIRE_SHIM_CHECK=1` turns it into a
-refusal. If you see that row for your own window, the bare-`gh` backstop was
-NOT verified for your spawn — lead with the explicit mint and assert the
-author, which you should be doing anyway.
-
-That does NOT demote the lead-with-explicit rule: the
-`assert-bot-author` loud check remains the only thing that catches an
-identity slip from ANY cause, and in a spawn context with no operator
-ambient auth the explicit bot-token mint is also what makes even READS
-resolve. Explicit mint + assert stays the default; the reliable wrapper
-is the safety net under it.
-
-A real **executable** — not the earlier zsh *function* — because a
-function only shadows `gh` inside the zsh shells that source it; the
-wrapper, being on PATH, is inherited by EVERY child an agent spawns
-(bash subshells, `python subprocess`, Makefiles). The classification
-+ token logic is single-sourced in `monitor/gh-shim.sh`, which the
-wrapper sources after resolving the real `gh` — the first candidate on
-`PATH` that is not itself AND meets the declared capability floor (see
-"Which `gh` client the wrapper runs" below). Passing the resolved
-ABSOLUTE path into the shim is what makes it recursion-safe.
-
-What it does, per invocation:
-
-- **WRITE verb → auto-inject the bot token** (minted via
-  `monitor/mint-token.sh`, the same source `ng` uses — no token
-  logic is reimplemented). It FAILS LOUD on an empty/failed
-  mint (refuses the call) rather than letting `GH_TOKEN=""` fall
-  through to the operator's ambient auth (the security-boundary
-  rule below).
-- **READ + `gh auth …` → run as the OPERATOR, on the operator's own
-  credentials.** Not "untouched": `locals-env` scopes the ambient
-  `GH_CONFIG_DIR` to a credential-free dir (so an unwrapped `gh` fails
-  CLOSED), and the wrapper RE-SUPPLIES the operator's real config for
-  reads. So a read — including of a PRIVATE repo — succeeds with NO
-  caller-supplied token; do NOT hand-roll
-  `GH_TOKEN=$(./monitor/mint-token.sh) gh …` for a read. `gh auth token`
-  is the user-PAT path `ng fetch-asset` needs.
-- **`GH_TOKEN` already set → pass through unchanged.** The watcher
-  and correct callers (incl. `GH_TOKEN=$(./monitor/mint-token.sh)
-  gh …`) set it explicitly; the wrapper never double-injects.
-
-Verb classification is **FAIL-CLOSED, and the table below is the READ
-side** (`monitor/gh-shim.sh` branch 3, `<your-org>/nexus-code#568` A3). The
-classifier does not enumerate writes: it enumerates the reads and
-defaults **everything else to WRITE** — an unenumerated subcommand, a
-subcommand a future `gh` adds, a command group the shim has never heard
-of. This document enumerates the same side the code does, so the two
-cannot disagree about what the DEFAULT is. It used to list the WRITE
-side, and that list went stale the moment an arm was added: `gh project
-item-create`, `gh codespace create`, `gh release delete-asset`, `gh repo
-deploy-key add` and `gh agent-task create` all posted as the OPERATOR
-until the polarity was inverted.
-
-| Group | Classified READ (runs as the operator) when the subcommand is… |
-|---|---|
-| whole groups | `auth` · `alias` · `config` · `extension` · `completion` · `help` · `version` · `status` · `search` · `browse` — read-only, or purely local `gh` state. `gh auth token` is load-bearing: it is the user-PAT path `ng fetch-asset` depends on. |
-| `pr` | list · view · diff · checks · status · checkout |
-| `issue` | list · view · status |
-| `release` | list · view · download |
-| `repo` | list · view · clone · license · gitignore; `deploy-key`/`autolink` → list · view |
-| `label` · `secret` · `variable` · `cache` · `gpg-key` · `ssh-key` · `org` | list |
-| `gist` | list · view · clone |
-| `workflow` · `agent-task` | list · view |
-| `run` | list · view · watch · download |
-| `codespace` | list · view · logs · ports · code · ssh · jupyter |
-| `project` | list · view · item-list · field-list |
-| `ruleset` | list · view · check |
-| `attestation` | verify · download · trusted-root |
-| `api` | a plain GET: no `--method`/`-X` in {POST,PATCH,PUT,DELETE}, not `graphql`, and no request body (`-f`/`-F`/`--field`/`--raw-field`/`--input`). **`api graphql` is a WRITE** — mutations are hard to tell from queries, so graphql defaults to the bot. |
-| no group token | `gh` bare, or flags only (`gh --version`, `gh --help`). An UNRECOGNISED group is a WRITE. |
-
-`gh <group>` with no subcommand prints help and is a read. Everything
-not in that table is a WRITE and runs on the bot token.
-
-**A fail-closed WRITE verdict announces itself on stderr** — `gh-shim:
-\`gh <group> <sub>\` is not on any read allowlist — classified WRITE
-(fail-closed), using the BOT identity.` — except for the long-familiar
-writes (`pr create`, `issue comment`, `release upload`, …), which stay
-quiet. Set `GH_SHIM_QUIET=1` if you parse stderr. The cost of the
-inversion, stated honestly: a READ mis-classified as a WRITE runs under
-the bot's installation token and can 404 on a repo where the bot is not
-installed. That failure is LOUD and immediate; the one it replaced was
-silent by construction (the `#497` signature). The remedy for both is
-`GH_IMPERSONATE=1 GH_IMPERSONATE_REASON='…'`.
-
-Scope: the wrapper is **inert for the watcher** (it runs with
-`WATCHER_WINDOW` set and presets `GH_TOKEN` inline, so its
-deterministic `gh` calls — including `snapshot_mentions`'
-intentional user-PAT `gh api graphql` — short-circuit straight to
-the real `gh`) and **inert for the operator's own interactive
-shells** (they use `locals-env`'s PATH-only mode, which never
-prepends the wrapper dir). A PreToolUse backstop
-(`monitor/hooks/gh-write-guard.sh`) WARNS (does not block) if a `gh`
-write bypasses the wrapper via `command gh` / an absolute path with
-neither a token nor `GH_IMPERSONATE`.
+Moved to [reference/detail.md](reference/detail.md#the-bot-is-the-default--the-gh-wrapper-is-a-backstop) (<your-org>/nexus-code#1949).
 
 ## Impersonating the operator — the loud opt-in
 
@@ -196,16 +69,7 @@ opt-in.
 
 ## Why
 
-GitHub mutes mobile push notifications for actions taken by the
-recipient's own account. Any PR opened, issue created, or comment
-posted as `@<user>` silently fails to notify `@<user>` — defeating the
-whole point of the GitHub-issues control surface. The bot has its own
-account (`<bot>[bot]`), so its writes always wake the user.
-
-The bot also gives the watcher's eligibility filter a clean signal:
-only comments authored by `github.user_login` are surfaced to the
-monitor agent, so bot-authored content can never be mistaken for a
-directive.
+Moved to [reference/detail.md](reference/detail.md#why) (<your-org>/nexus-code#1949).
 
 ## `ng` verb table
 
@@ -216,11 +80,11 @@ Run from the nexus root (`monitor/ng <verb> ...` or
 |------------|---------|-------------------|
 | `ng pr create --head <branch> [--base main] --title "…" --body-file b.md` | Open a PR | PR URL |
 | `ng pr edit <n> [--title "…"] [--body-file b.md]` | Edit a PR | PR URL |
-| `ng pr merge <n> [--squash\|--merge\|--rebase] [--sha <head>] [--base-sha <base>\|--verify-base] [--delete-branch]` | Merge a PR. `--sha` pins the head you verified (#628); `--verify-base` re-checks the BASE inside the verb, ms before the PUT — prefer it, the verdict→merge window has been measured at 4s (#880) | merge SHA |
+| `ng pr merge <n> [--squash\|--merge\|--rebase] [--sha <head>] [--base-sha <base>\|--verify-base] [--verify-ci\|--no-verify-ci <reason>] [--delete-branch]` | Merge a PR. `--sha` pins the head you verified (#628); `--verify-base` re-checks the BASE inside the verb, ms before the PUT — prefer it, the verdict→merge window has been measured at 4s (#880); it merges only if `ng ci-attempts <n>` exits 0, by DEFAULT since #1889 (`--verify-ci` is accepted and redundant) — never gate on `gh pr checks`, which a body edit's skipped run shadows (#1885); `--no-verify-ci <reason>` skips the check and records the reason in the action log first | merge SHA |
 | `ng pr view <n>` | Brief PR summary | `#<n> state=… author=… title=…` |
 | `ng issue create --title "…" --body-file b.md [--label foo]…` | Create an issue | issue URL |
 | `ng issue comment <n> --body-file b.md` | Comment on an issue | comment URL |
-| `ng issue close <n> [--comment "…"]` | Optional comment, then close | `CLOSED` |
+| `ng issue close <n> [--comment "…"]` | Comment, then close; the comment is required unless the close follows a merge or fix | `CLOSED` |
 | `ng issue <n>` | One-line issue summary | `#<n> state=<STATE> title=<title>` |
 | `ng reply <n>` | Same as `issue comment`, body from stdin | comment URL |
 | `ng react <comment-id> <eyes\|rocket>` | Single reaction POST | (silent — see "react silence" below) |
@@ -232,6 +96,8 @@ Run from the nexus root (`monitor/ng <verb> ...` or
 | `ng watcher-status` | One-shot watcher liveness summary | key=value block |
 | `ng log-action <agent> --event <name> [--note <t>] [--extra k=v]…` | Append one JSONL action-trace line | (silent) |
 | `ng wrap-up <issue> <report-path> [--trigger-comment <id>] [--repo <owner/name>] [--retain <reason>\|--no-retain]` | Universal end-of-task hand-off: uploads the report, posts a templated link comment, rockets the trigger comment, logs the wrap-up, AND auto-logs a `window-retain` event for the source tmux window (reason `wrap-up-<YYYY-MM-DD>` unless `--retain` overrides; `--no-retain` opts out). The retain mutes the wrapped row for `monitor.retain_ttl_seconds` (default 24 h) so the orchestrator can `claude --continue` against a follow-up user comment instead of spawning a fresh worker every time. | per-step status lines on stdout |
+
+Every close that is not a merge or fix posts a reason: superseded by #N / duplicate of #N / obsolete because … / won't fix because …
 
 ### `react` confirmation
 
@@ -285,21 +151,23 @@ same path do NOT change what the URL resolves to. Permalinks survive
 overwrites. Pass `--shape latest` to emit a `main`-branch URL instead
 (useful when you genuinely want "current head" semantics).
 
-Three defaults worth knowing:
+The placement rule (<your-org>/<your-nexus>#551):
 
-- **`--issue N` routes to `assets/N/`.** Pass `--issue 104` for an
-  asset that belongs to issue `#104`; the file lands at
-  `assets/104/<basename>`. The per-issue subtree keeps related
-  artefacts together.
-- **`reports/` auto-clusters at `assets/reports/`** when no
-  `--issue` is given. Sources whose path contains `reports/` keep
-  the `assets/reports/<basename>` placement.
-- **Everything else lands at `assets/general/<basename>`** — non-
-  issue-tied figures, lab diagrams, branding, etc.
+- **`--issue N` is required** and routes to `assets/N/<basename>`. Without it the
+  upload is REFUSED (exit 8): there is no `assets/general/` and no
+  `assets/reports/` fallback. For a report, `ng upload reports/<file>.md --issue N`.
+- **What may be committed: only artefacts of ONE GitHub issue, under `assets/<issue-N>/` (figures, reports, rendered exports). No project code, run records, datasets, project docs or secrets: those belong in the project's own repo. `ng upload` without `--issue N` is REFUSED (exit 8). There is no size ceiling except GitHub's hard per-file limit (100 MiB = 104,857,600 bytes, measured at a symlink's target): a larger file is REFUSED (exit 9) before anything is staged; publish it as a release asset instead (`gh release create <tag> <file> --repo <asset repo> --latest=false`; ask the orchestrator first). See <your-org>/<your-nexus>#551.
+- A `--repo-path` must stay under `assets/<N>/` (e.g. `--repo-path 104/figs/a.png`).
 
-Override the default destination with `--repo-path foo/bar.png` for
-fine control. The push always lands under `assets/`; the loader
-prepends if you omit it.
+**Never upload a read-only (0444) source, nor retry during a drain.** The
+blob is staged with the source's mode, so a duplicate request fails at the
+`cp` and blocks EVERY caller's `ng upload`. Copy frozen evidence to a
+writable temp file first. Recovery: `chmod u+w` only your own staged blobs,
+run ONE drain, confirm zero pending requests and unpushed asset commits.
+
+Refine the destination inside the issue's folder with
+`--repo-path <N>/sub/name.png`. The push always lands under `assets/`; the
+loader prepends if you omit it.
 
 **A claude.ai Artifact is never the GitHub copy** (<your-org>/nexus-code#1856).
 The operator reading a thread on GitHub cannot open `claude.ai/artifact/…` or
@@ -372,6 +240,17 @@ GH_TOKEN=$(./monitor/mint-token.sh) gh pr create \
 ```
 
 Same for `gh issue create`, `gh issue comment`, `gh api ...`.
+
+> **Not for merging: a raw `gh pr merge` is UNGUARDED** (`<your-org>/nexus-code#1893`).
+> It checks no CI run at the head and pins no head sha. `ng pr merge <n>`
+> merges only if `ng ci-attempts <n>` exits 0, so use it for every merge,
+> with `--repo` for another repo. A repo with NO CI refuses a bare merge
+> (`ng ci-attempts` exits 2); pass `--no-verify-ci "<reason>"`, a sentence,
+> not a flag. A nexus-code PR to `dev` runs no CI (CI is for `main` only), so
+> its reason names the local test run. If a raw `gh pr merge` is unavoidable, run
+> `monitor/ng ci-attempts <n> --repo <owner>/<repo>` first and merge only on
+> exit 0 — never on `gh pr checks` (`#1885`). The `gh` shim warns on stderr
+> whenever it sees one.
 
 > **`gh api` body-from-file gotcha — `-F`, never `-f`.** The `@file`
 > load-from-file syntax works ONLY with `-F`/`--field` (capital). With
@@ -524,6 +403,11 @@ Three traps that have each produced a wrong action (a duplicate post, a
   if `updated_at`/edit-count shows active editing); and **prefer
   appending your own comment** over mutating a shared one when the
   content can stand alone.
+  An over-cap PATCH (limit 262,144 chars) can be swallowed at rc 0 while
+  the response ECHOES your body: verify with an independent GET, sizing the
+  body the verb SENDS (after any splice). `--jq .body` appends a newline,
+  so a `cmp` against the file is off by one byte. Attribute a write by what
+  you did and were told, never by bot authorship.
 
 - **A backticked `#N` in a PR body or comment creates NO cross-reference
   event on the issue — an owned issue then reads as UNOWNED**

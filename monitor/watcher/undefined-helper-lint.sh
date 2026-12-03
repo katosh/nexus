@@ -179,7 +179,7 @@ UNKNOWN_MANIFEST="${UHL_UNKNOWN_MANIFEST:-monitor/watcher/uhl-unknown-callsites.
 # ── Population: suites that source the helper ──────────────────────────────
 # `git ls-files` pathspecs ARE globs; `git ls-tree` pathspecs are path
 # prefixes and would return a confident zero here (CLAUDE.md, #770).
-mapfile_guard=$(git ls-files -- 'monitor/**/*.sh' 'monitor/*.sh' 2>/dev/null | wc -l)
+mapfile_guard=$(git ls-files -- 'monitor/**/*.sh' 'monitor/*.sh' | wc -l)
 if (( mapfile_guard == 0 )); then
     echo "undefined-helper-lint: REFUSED — git ls-files returned no shell files at all." >&2
     echo "  Not a clean result: the enumeration did not run." >&2
@@ -235,7 +235,7 @@ if ! declare -F shf_is_shell >/dev/null 2>&1; then
     echo "undefined-helper-lint: REFUSED — shf_is_shell is not defined after sourcing $_uhl_shf" >&2
     exit 2
 fi
-SUITES=$(git ls-files -- 'monitor/**' 2>/dev/null \
+SUITES=$(git ls-files -- 'monitor/**' \
          | while IFS= read -r _f; do
                case "${_f##*/}" in test-*) ;; *) continue ;; esac
                [[ -r "$_f" ]] || continue
@@ -362,7 +362,7 @@ declare -A LIBPATH=()
 while IFS= read -r lf; do
     [[ -n "$lf" ]] || continue
     LIBPATH["$(basename "$lf")"]="${LIBPATH[$(basename "$lf")]:-}${lf} "
-done < <(git ls-files -- 'monitor/**/*.sh' 'monitor/*.sh' 2>/dev/null)
+done < <(git ls-files -- 'monitor/**/*.sh' 'monitor/*.sh')
 (( ${#LIBPATH[@]} > 0 )) || {
     echo "undefined-helper-lint: REFUSED — built an empty library index." >&2; exit 2; }
 

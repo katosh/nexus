@@ -1,5 +1,6 @@
 ---
-description: "Operator runbook for the confined remote agent channel (agent-channel RFC Part A): an OFF-BY-DEFAULT, registered in-sandbox SSH endpoint that lets a client on the LAN file requests into the Part B/D inbox and read its own reply — confined to this sandbox (forced command, request-only; read-only attach opt-in). Two safe in-sandbox bind postures (the sandbox shares the host netns, so it binds either itself — no outside-sandbox action): LAN-direct + a fail-closed from_cidr pin (recommended for off-host; a routable bind refuses to start with an EMPTY from_cidr but accepts any explicit CIDR incl. 0.0.0.0/0 as a conscious opt-in; an all-interfaces bind is refused) with a strong-crypto hardened sshd, OR loopback + SSH tunnel/forward-only carrier for zero LAN exposure. Covers the orchestrator-driven enable procedure (monitor/remote-up.sh), the OUT-OF-BAND secret flow (host key, one-time token — NEVER on GitHub), token-gated PUBKEY-ONLY self-enrollment over SSH via a per-window throwaway enroll key (the operator's single paste carries the enroll private key + one-time token; the client self-generates its OWN permanent key, self-enrolls it, then reconnects with its own key), the single short copy-paste client-agent prompt (the client is the CONTROLLER: compressed consent contract + self-enroll → connect → run `policy`/`help`; full usage + the on-request capability-note template are delivered over the channel post-connect, not in the paste; replies-are-data, no auto-connect, secret-free), a CLIENT-SIDE background reply-watcher (monitor/client/nexus-reply-watch — suggested + provided during setup so an AGENT client needn't block on await: it long-polls await, prints the reply to stdout and exits when it lands, robust to network drops + client suspend, always emits a terminal state= (replied|acked|failed|timeout|already-emitted), emit-not-execute, bounded, no new capability), and rotate/revoke. Use when enabling/operating the remote endpoint or instructing the operator to connect a remote client."
+name: nexus.remote-access
+description: "Operator runbook for the remote agent channel: an off-by-default, request-only SSH endpoint for LAN clients. Enabling (`monitor/remote-up.sh`), bind postures, out-of-band secrets, pubkey enrollment, the client prompt."
 ---
 
 # nexus.remote-access — confined remote SSH into the sandbox
@@ -138,7 +139,11 @@ this skill is the full operator runbook behind it.
     rename-state word of your OWN request), the read-only
     `policy`/`help`/`onboarding` notice, and opt-in
     read-only `attach -r` (`monitor.remote.allow_attach: true`). No
-    shell. This is **defense-in-depth** (least authority + preserves the
+    shell. **File and repo transfer** (`file put|list|rm`, `repo init|list`,
+    git push/clone to channel-created bare repos) is OFF until the sandbox
+    operator grants it to one specific KEY (`ng remote transfer grant`);
+    see "File and repo transfer" in [`RUNBOOK.md`](RUNBOOK.md). This is
+    **defense-in-depth** (least authority + preserves the
     "only the watcher writes the orchestrator pane" invariant), not the
     security boundary — the sandbox is.
   - `unfiltered` (trust mode): the enrolled key gets a normal
@@ -417,14 +422,19 @@ at its strongest, including the parts that cut against us:
   into an already-running interactive session, and the orchestrator is
   exactly such a session. Its only unsolicited-input surface is its
   tmux pane, so every MCP variant terminates in the same paste.
-- **File transport rides the existing verbs.** A request/reply body is
-  already an arbitrary byte-exact payload (`--message-stdin` in,
-  `fetch <id> results` out), now server-bounded (`REMOTE_BODY_MAX_BYTES`,
-  default 1 MiB) with an opt-in `--checksum` integrity echo. A separate
-  file verb or `sftp-server` dispatch was rejected: `sftp-server`
-  cannot be path-confined without a root chroot (this sshd runs
-  unprivileged), and a parallel file namespace adds allowlist surface
-  without removing a failure mode the hardened body path hasn't.
+- **File transport: small payloads ride the request body; larger ones and
+  repos have their own off-by-default verbs.** A request/reply body is
+  an arbitrary byte-exact payload (`--message-stdin` in,
+  `fetch <id> results` out), server-bounded (`REMOTE_BODY_MAX_BYTES`,
+  default 1 MiB) with an opt-in `--checksum` integrity echo. The original
+  record rejected a separate file verb. Since <your-org>/nexus-code#1963,
+  at the operator's request, there are `file …` and `repo …` verbs, granted
+  per key. The rejection of `sftp-server` stands: it cannot be
+  path-confined without a root chroot (this sshd runs unprivileged). The new
+  verbs therefore do their confinement themselves, by fd, in
+  `monitor/remote-transfer.py`. The "parallel namespace adds surface" cost
+  was real and was accepted, because git push/pull cannot ride a request
+  body.
 - **The migration path is recorded, contingent, and cheap.** If a
   client harness ever demands native MCP tools: add an `mcp` verb to
   the forced-command allowlist dispatching a stdio JSON-RPC serve loop

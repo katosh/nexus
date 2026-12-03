@@ -34,6 +34,16 @@ fi
 _dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$_dir/../.." && pwd)
 
+# These cases pin the OUTAGE path (a failed probe IS an outage): blip window
+# off, and the off-tree incident buffer, the writers' retry ledger and the
+# broadcast record kept inside the fixture (your-org/nexus-code#1905, #1906).
+# The blip path has its own suite, test-fs-blip.sh.
+export MONITOR_FS_BLIP_SECONDS=0
+_pin_scratch=$(mktemp -d "${TMPDIR:-/tmp}/fsguard-pins.XXXXXX")
+export NEXUS_FS_INCIDENT_PENDING_DIR="$_pin_scratch/pending"
+export NEXUS_RO_RETRY_LOG="$_pin_scratch/ro-retries.tsv"
+export NEXUS_FS_OUTAGE_MARKER="$_pin_scratch/outage.roots"
+export NEXUS_FS_DEGRADED_ALIVE_DIR="$_pin_scratch/alive"
 # shellcheck source=monitor/watcher/_lib.sh
 source "$_dir/_lib.sh"
 # shellcheck source=monitor/watcher/_fs_guard.sh
@@ -462,7 +472,13 @@ assert_contains "T9: trace names the event"          "$trace" "fs-readonly-incid
 assert_contains "T9: trace records the duration"     "$trace" '"duration_seconds"'
 assert_contains "T9: trace records onset bounds"     "$trace" '"onset_before"'
 assert_contains "T9: trace records the channel used" "$trace" "sandbox-notify"
-assert_eq "T9: exactly one incident recorded" "$(wc -l < "$t8_state/fs-incidents.jsonl")" "1"
+# Since #1905 the ONSET is recorded too (buffered off-tree while read-only,
+# flushed at the heal), so the file holds the onset row and the incident row.
+assert_eq "T9: exactly one incident recorded" "$(grep -c '"event":"fs-readonly-incident"' "$t8_state/fs-incidents.jsonl")" "1"
+# PRESENCE, not a count: the buffer is shared by every case in this suite, so
+# T7's onset is flushed here too.
+assert_contains "T9: and its onset row, flushed from the off-tree buffer" "$(cat "$t8_state/fs-incidents.jsonl")" '"event":"fs-readonly-onset"'
+assert_eq "T9: the off-tree buffer is empty after the flush" "$(cat "$NEXUS_FS_INCIDENT_PENDING_DIR/fs-incidents.jsonl" 2>/dev/null)" ""
 
 # =============================================================================
 # T10 — the watcher never self-restarts onto a read-only FS.

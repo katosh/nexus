@@ -30,7 +30,9 @@ name: leak-screen
 #
 # COST: no apt, no matrix, one job of about a minute. No `paths:` filter and
 # no `branches:` filter, for the reasons conflict-markers.yml gives (#774,
-# #604): a leak can land in any tracked byte, on a PR against any base. No
+# #604): a leak can land in any tracked byte, on a PR against any base. Since
+# 2026-11-19 it does filter `branches: [main]` (operator, CI budget): the
+# screen runs when `dev` is promoted, before anything reaches `main`. No
 # `push` trigger: a merge resolution can introduce a conflict marker that
 # neither parent has, but it cannot introduce a new identifier, so the merge
 # preview checked here is the published content. No `concurrency:` block: the
@@ -40,7 +42,10 @@ name: leak-screen
 
 on:
   pull_request:
+    # Base main only: dev merges are tested locally, CI runs when dev is merged
+    # to main (operator 2026-11-19; skills/nexus.self-fix/reference/merge-and-ci-policy.md)
     types: [opened, synchronize, reopened, edited, ready_for_review]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -49,10 +54,22 @@ permissions:
 jobs:
   leak-screen:
     name: public-mirror leak screen (build + gate)
-    runs-on: ubuntu-latest
+    # PINNED, not ubuntu-latest (<your-org>/nexus-code#1894): GitHub moved
+    # ubuntu-latest to ubuntu-26.04 on 2026-10-19 (bash 5.3 vs the 5.2 pin,
+    # nine suites red in every band). Move off 24.04 only as a deliberate port.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+
+      # SECRETS/ TRACKS ONLY ITS TEMPLATE. secrets/<service>/ holds an
+      # operator's TLS keys and hashed passwords; two ignore files keep them
+      # out, and `git add -f` defeats both. This reads what the merge preview
+      # (HEAD) actually TRACKS, needs no dictionary, and runs first because a
+      # committed key is the one leak that has to be rotated rather than
+      # scrubbed. Exit 2 (git could not be asked) is a red too, never a pass.
+      - name: secrets/ tracks only the template
+        run: bash monitor/secrets-guard.sh --ref HEAD
 
       # NO DICTIONARY IS A PROPERTY OF THE REPOSITORY, not a failure: the
       # public mirror excludes mapping.tsv by design, and a fresh operator has
@@ -78,3 +95,45 @@ jobs:
             exit 1
           fi
           exit "$rc"
+
+      # COMMIT MESSAGES, ADVISORY (<your-org>/nexus-code#1889 item 9). A commit
+      # message on dev once named three live internal services; the tree scan
+      # above never reads messages, and `leak-gate.sh --commit` screens only the
+      # one squashed sync commit that ships. This screens every NON-MERGE
+      # commit message in the PR range with the same deny/keep rows.
+      #
+      # ADVISORY ON PURPOSE, AND MEASURED: over 2,267 non-merge commits on dev
+      # (068c70cd~150..068c70cd), 405 messages hit a deny row, nearly all of
+      # them the internal-project-slug rows, which private messages use
+      # legitimately. A blocking screen would be red on most PRs. So hits are
+      # `::warning::` annotations naming `<sha>:message:<line>` (never the
+      # text) and the step always exits 0. A range it cannot fetch or resolve
+      # says so as a warning: an unscreened range is not a clean one.
+      #
+      # THE RANGE: a pull_request checkout IS the merge commit, so after the
+      # history is fetched HEAD^1 is the base it was merged with and HEAD^2 the
+      # PR head. That works for a fork PR too, whose head is on no branch here.
+      # COST: one --unshallow fetch, after the screen above, so that screen's
+      # clone is untouched. (`--filter=blob:none` was measured refused on a
+      # repository that is not already a partial clone.)
+      - name: commit messages in this PR (advisory)
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ ! -e monitor/public-mirror/mapping.tsv ]; then
+            echo "::notice::no public-mirror dictionary in this repository: commit messages not screened."
+            exit 0
+          fi
+          if ! git fetch -q --no-tags --unshallow origin || ! git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+            echo "::warning::could not fetch the PR's history (or HEAD is not a merge): commit messages were NOT screened."
+            exit 0
+          fi
+          rc=0
+          out=$(bash monitor/public-mirror/leak-gate.sh monitor/public-mirror/mapping.tsv . --messages 'HEAD^1..HEAD^2' 2>&1) || rc=$?
+          case "$rc" in
+            0) printf '%s\n' "$out" ;;
+            1) printf '%s\n' "$out" | grep ':message:' | while IFS= read -r hit; do
+                 echo "::warning::commit message holds a denied identifier: $hit"
+               done ;;
+            *) echo "::warning::commit messages were NOT screened (leak-gate rc $rc): $(printf '%s' "$out" | head -1)" ;;
+          esac
+          exit 0

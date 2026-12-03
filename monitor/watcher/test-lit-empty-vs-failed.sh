@@ -256,7 +256,7 @@ run_lit() {
     local _rc _out_tmp _err_tmp
     _out_tmp=$(mktemp); _err_tmp=$(mktemp)
     env -u S2_API_KEY -u ASTA_API_KEY \
-        NEXUS_CONFIG="$_cfg" NEXUS_ROOT="$LIBDIR" LIT_PROBE_DELAY_SECS=0 \
+        NEXUS_CONFIG="$_cfg" NEXUS_ROOT="$LIBDIR" LIT_PROBE_DELAY_SECS=0 LIT_S2_MIN_INTERVAL_SECS=0 \
         PATH="$STUB_DIR:$PATH" \
         "$LIT" "$@" >"$_out_tmp" 2>"$_err_tmp"
     _rc=$?

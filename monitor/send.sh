@@ -84,6 +84,11 @@
 #                        the agent. Deliberately not guessed from --note prose.
 #   --confirm-timeout <sec>  how long to wait for the receipt before
 #                        reporting `unknown`. Forwarded to the carrier.
+#   --force-raw          send even though the window shows no agent evidence
+#                        (no descriptor, no heartbeat, no claude/codex in the
+#                        pane tree). Without it such a send is REFUSED, rc 1,
+#                        before a byte goes out (#1962): a non-agent pane reads
+#                        the paste as its own input.
 #   --help, -h           this text.
 #
 # Test seams (hermetic suite; never set in production):
@@ -94,7 +99,8 @@
 # Exit (SKILL §5): 0 delivered | 3 unknown (chain halted) | 4 established
 # non-delivery, INCLUDING a ledger the preflight finds unwritable (degraded
 # tree, #1724: nothing was sent, a fallback is licensed) | 1 refused (usage,
-# no window, a stamp that failed after the preflight passed) | 2 internal.
+# no window, no agent evidence and no --force-raw (#1962), a stamp that
+# failed after the preflight passed) | 2 internal.
 # --ledger-coverage: 0 complete over the declared transports | 3 a declared
 # transport escapes the ledger. --list: 0 records printed | 1 none.
 #
@@ -245,9 +251,18 @@ if [[ -r "$_sd/_ledger_path.sh" ]]; then
 else
     LEDGER="$STATE_DIR/machine-input.tsv"   # ledger-resolver-absent: a fixture that copied this file without monitor/_ledger_path.sh, where no pointer can name its state dir (#1724)
 fi
+# A short read-only blip of the tree is waited out, not failed (#1905). A copy
+# of this file with no helper beside it (the suites' mutants) runs each write
+# once, exactly as before the helper existed.
+if [[ -r "$_sd/_ro_retry.sh" ]]; then
+    # shellcheck source=monitor/_ro_retry.sh
+    . "$_sd/_ro_retry.sh" || die "cannot source $_sd/_ro_retry.sh"
+fi
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
 
 WINDOW=""; MSG_FILE=""; MSG_TEXT=""; NONCE=""; ONLY_TRANSPORT=""
-STAMP_ONLY=0; CHECK=0; DRY=0; ADMIN=0; TIMEOUT=""
+STAMP_ONLY=0; CHECK=0; DRY=0; ADMIN=0; TIMEOUT=""; FORCE_RAW=0
 NONCE_GIVEN=0; LAST=0; LIST=0; COVERAGE=0
 PASS=()
 [[ $# -gt 0 ]] || { sed -n '/^# Usage:/,/^# Exit/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
@@ -268,6 +283,7 @@ _prev=-1; while (( $# > 0 )); do (( $# != _prev )) || _stuck "$1"; _prev=$#
         --stamp-only) STAMP_ONLY=1; shift ;;
         --check)      CHECK=1; shift ;;
         --dry-run)    DRY=1; shift ;;
+        --force-raw)  FORCE_RAW=1; PASS+=(--force-raw); shift ;;
         --administrative|--no-retask) ADMIN=1; PASS+=(--administrative); shift ;;
         --note)       PASS+=(--note "${2:-}");    shift 2 || die "--note needs text" ;;
         --issue)      PASS+=(--issue "${2:-}");   shift 2 || die "--issue needs a number" ;;
@@ -293,7 +309,7 @@ _harness_for_window() {
     local h=""
     if [[ -f "$d" ]] && command -v python3 >/dev/null 2>&1; then
         h=$(NEXUS_D="$d" python3 -c 'import json,os,sys
-try: print(json.load(open(os.environ["NEXUS_D"])).get("harness") or "")
+try: print(json.load(open(os.environ["NEXUS_D"], "rb")).get("harness") or "")
 except Exception: pass' 2>/dev/null) || h=""
     fi
     # The PRIMARY's config, not the clone's (your-org/nexus-code#1428): NEXUS_ROOT
@@ -349,6 +365,7 @@ _submit_stamp_epoch() {
 # caller may change it. Historical name; read it as "machine-injected input,
 # subject to the delivery guard".
 GUARD_KEY="paste-followup"
+_stamp_row() { printf '%s\t%s\t%s\t%s\n' "$@" >> "$LEDGER"; }
 _stamp_ledger() {
     local epoch="$1" transport="$2" admin_col=""
     (( ADMIN )) && admin_col="admin"
@@ -359,8 +376,10 @@ _stamp_ledger() {
     # false positive); send→stamp fails SILENT, leaving unstamped input the
     # watcher may sample. Order any two-part operation so the failure mode is
     # the observable one.
-    printf '%s\t%s\t%s\t%s\n' "$WINDOW" "$epoch" "$GUARD_KEY" "$admin_col" \
-        >> "$LEDGER" \
+    # A blip of a second or two is retried, bounded (your-org/nexus-code#1905):
+    # an append that fails with EROFS wrote nothing, so a retry cannot double it.
+    nexus_ro_retry --label ng-send-stamp "${LEDGER%/*}" \
+        _stamp_row "$WINDOW" "$epoch" "$GUARD_KEY" "$admin_col" \
         || die "cannot stamp $LEDGER — refusing to send unstamped (the watcher would misattribute the input to the operator)"
     local dir="$STATE_DIR/paste-verdicts" tmp
     mkdir -p "$dir" 2>/dev/null || return 0
@@ -759,7 +778,12 @@ _ledger_unwritable() {   # -> 0 and the reason on stdout when the ledger cannot 
     printf '%s: %s' "$ld" "${err##*: }"
     return 0
 }
-if _why=$(_ledger_unwritable); then
+# A ledger dir that is READ-ONLY for a moment (a mount-guard blip) is waited
+# out for a bounded few seconds before this send is refused (#1905); a
+# persistent read-only tree still ends in the DEGRADED refusal below.
+_ledger_writable() { ! _ledger_unwritable >/dev/null; }
+if ! nexus_ro_retry --label ng-send-ledger "${LEDGER%/*}" _ledger_writable \
+   && _why=$(_ledger_unwritable); then
     say "DEGRADED — the delivery ledger cannot be written (${_why}). See: monitor/ng degraded status (your-org/nexus-code#1724)."
     say "NOTHING WAS SENT to $WINDOW. This is an ESTABLISHED non-delivery, so a fallback cannot double-deliver."
     say "FALLBACK: deliver it with SendMessage to '$WINDOW' (address it by the name ListAgents prints). Do not retry ng send until 'ng degraded status' exits 0, or until the orchestrator has run 'ng degraded enter', which relocates the ledger out of the tree."
@@ -786,6 +810,57 @@ if (( STAMP_ONLY )); then
     printf 'ng send:   that --check answers about %s specifically (0 delivered | 3 unknown, do NOT fall back | 4 %s provably unreachable, fallback licensed)\n' "$ONLY_TRANSPORT" "$ONLY_TRANSPORT" >&2
     printf 'nonce=%s\nepoch=%s\n' "$NONCE" "$ep"
     exit 0
+fi
+
+# ---- the agent gate (your-org/nexus-code#1962) -----------------------------
+# `ng send` delivers to AGENTS. A pane that runs no agent harness (a TUI, a
+# pager, a REPL, a bare shell) reads the pasted bytes as its own input: on
+# 2026-10-26 a send to the `services` window typed into the svc.sh cockpit,
+# whose single-key commands (`q` quits) killed it, and the receipt could only
+# ever say UNKNOWN because a non-agent writes no receipt. So before ANY byte
+# goes out, the window must show one piece of agent evidence:
+#   descriptor  <state>/windows/<w>.json — the nexus recorded a spawn here;
+#   heartbeat   <state>/heartbeat/<w>.json — the nexus hooks run in it;
+#   process     a claude/codex binary in the pane's process tree (a session
+#               started by hand, without the nexus hooks).
+# None of the three → REFUSED, rc 1, nothing sent. `--force-raw` is the
+# explicit opt-in for a deliberate paste into a non-agent pane.
+# The process walk is monitor/_agent-proc.sh's (shared with paste-followup.sh,
+# your-org/nexus-code#2016), which mirrors pane-state.sh's `_pid_runs_claude`
+# identity test (the kernel's exe path first, `comm` as the fallback), bounded
+# at depth 6. Without the helper there is no process evidence at all, so only
+# a descriptor or a heartbeat can pass the gate (fail-closed, never open).
+if [[ -r "$_sd/_agent-proc.sh" ]]; then
+    # shellcheck source=monitor/_agent-proc.sh
+    . "$_sd/_agent-proc.sh"
+fi
+declare -F nexus_agent_proc_in_tree >/dev/null 2>&1 || nexus_agent_proc_in_tree() { return 1; }
+_agent_evidence() {   # -> 0 + the evidence name on stdout | 1 + why not
+    if [[ -f "$STATE_DIR/windows/$WINDOW.json" ]]; then printf 'descriptor'; return 0; fi
+    if [[ -f "$STATE_DIR/heartbeat/$WINDOW.json" ]]; then printf 'heartbeat'; return 0; fi
+    local wid pids pid
+    wid=$(bash "$_sd/_tmux-window.sh" id "$WINDOW" 2>/dev/null)   # not executable: a dual-mode file
+    case $? in
+        0) ;;
+        1) printf 'no tmux window named %s' "$WINDOW"; return 1 ;;
+        *) printf 'tmux could not be asked about %s' "$WINDOW"; return 1 ;;
+    esac
+    pids=$(tmux list-panes -t "$wid" -F '#{pane_pid}' 2>/dev/null) \
+        || { printf 'tmux list-panes failed for %s (%s)' "$WINDOW" "$wid"; return 1; }
+    for pid in $pids; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        nexus_agent_proc_in_tree "$pid" 6 && { printf 'process'; return 0; }
+    done
+    printf 'no claude/codex process in the pane tree of %s (%s), no window descriptor, no heartbeat' "$WINDOW" "$wid"
+    return 1
+}
+if (( ! FORCE_RAW )); then
+    if ! _why=$(_agent_evidence); then
+        say "REFUSED — $WINDOW does not run a known agent harness: ${_why}."
+        say "NOTHING WAS SENT. Pasting into a non-agent pane (a TUI, a pager, a REPL, a shell) types the message into that program as its own input (your-org/nexus-code#1962)."
+        say "If the paste is deliberate, re-run with --force-raw. To reach an agent, check the window name: monitor/pane-state.sh $WINDOW"
+        exit 1
+    fi
 fi
 
 # ---- the chain -----------------------------------------------------------
@@ -859,6 +934,12 @@ for t in "${TRANSPORTS[@]}"; do
             # double execution, which is strictly worse than not falling back.
             say "$name returned UNKNOWN — halting the chain (a fallback may only fire on a PROVEN negative). Do NOT re-send. Re-check with: ng send $WINDOW --check --nonce $NONCE — or, if this nonce was not captured, ng send $WINDOW --check --last — either answers about $name, the transport that carried this send"
             exit $RC_UNKNOWN ;;
+        5)
+            # paste-followup.sh's pre-paste agent refusal (your-org/nexus-code#2016):
+            # the pane that would receive the paste runs no agent. Established
+            # BEFORE any byte went out, so this is a refusal, not an unknown.
+            say "$name REFUSED before pasting (rc=5): the target pane runs no agent — NOTHING WAS SENT (reason above). Check the window: monitor/pane-state.sh $WINDOW"
+            exit 1 ;;
         *) say "$name refused (rc=$rc) — treating as unknown, halting. Read its reason above; if the tree went read-only mid-send, check: monitor/ng degraded status"; exit $RC_UNKNOWN ;;
     esac
 done

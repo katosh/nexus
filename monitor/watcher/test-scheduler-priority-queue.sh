@@ -701,6 +701,44 @@ fi
 rm -rf "$MONITOR_SCHEDULER_STAGE_DIR"
 unset MONITOR_SCHEDULER_STAGE_DIR MONITOR_SCHEDULER_LOG MONITOR_SCHEDULER_ASYNC_TIMEOUT_FLOOR NEXUS_TEST_NOW
 
+echo '=== (10b2) a watchdog-killed task stderr is replayed (#1993) ==='
+_scheduler_reset_for_tests
+export MONITOR_SCHEDULER_STAGE_DIR=$(mktemp -d -t scheduler-wd3-XXXXXX)
+MONITOR_SCHEDULER_LOG="$MONITOR_SCHEDULER_STAGE_DIR/sched.jsonl"
+export MONITOR_SCHEDULER_LOG
+MONITOR_SCHEDULER_ASYNC_TIMEOUT_FLOOR=100
+export MONITOR_SCHEDULER_ASYNC_TIMEOUT_FLOOR
+_LOGCAP=""
+log() { _LOGCAP+="$*"$'\n'; }
+NEXUS_TEST_NOW=30000
+hang2() { return 0; }
+_schedule_task hung2 15 hang2 --class medium --async
+sleep 600 & HUNG2_PID=$!
+TASK_BG_PID[hung2]=$HUNG2_PID
+TASK_BG_STARTED[hung2]=29800
+printf 'step one\nstep two\n' > "$MONITOR_SCHEDULER_STAGE_DIR/hung2.err"
+_scheduler_check_async_timeout hung2 30000
+assert_eq "killed task: last stderr line replayed with the kill tag" \
+    "$(grep -c 'scheduler\[hung2 rc=124 killed\]: step two' <<<"$_LOGCAP")" "1"
+assert_eq "killed task: the WARN line still follows the replay" \
+    "$(grep -c 'WARN scheduler: async task .hung2. exceeded' <<<"$_LOGCAP")" "1"
+# Control: a task that ends normally is replayed exactly once, not twice.
+_LOGCAP=""
+norm() { return 0; }
+_schedule_task norm 15 norm --class medium --async
+( : ) & NORM_PID=$!
+wait "$NORM_PID" 2>/dev/null || true
+TASK_BG_PID[norm]=$NORM_PID
+TASK_BG_STARTED[norm]=29990
+printf 'step one\nstep two\n' > "$MONITOR_SCHEDULER_STAGE_DIR/norm.err"
+printf '0\n' > "$MONITOR_SCHEDULER_STAGE_DIR/norm.rc"
+_scheduler_reap_async norm
+assert_eq "control: a normal reap replays each stderr line once" \
+    "$(grep -c 'scheduler\[norm\]: step ' <<<"$_LOGCAP")" "2"
+unset -f log
+rm -rf "$MONITOR_SCHEDULER_STAGE_DIR"
+unset MONITOR_SCHEDULER_STAGE_DIR MONITOR_SCHEDULER_LOG MONITOR_SCHEDULER_ASYNC_TIMEOUT_FLOOR NEXUS_TEST_NOW
+
 echo '=== (10c) a completed-but-late run still reaps (not killed) ==='
 _scheduler_reset_for_tests
 export MONITOR_SCHEDULER_STAGE_DIR=$(mktemp -d -t scheduler-wd2-XXXXXX)
@@ -724,6 +762,42 @@ assert_eq "completed run reaped to rc=0 (not 124)" "${TASK_LAST_RC[latec]}" "0"
 assert_eq "BG_PID cleared by reap"                 "${TASK_BG_PID[latec]}"  "0"
 rm -rf "$MONITOR_SCHEDULER_STAGE_DIR"
 unset MONITOR_SCHEDULER_STAGE_DIR MONITOR_SCHEDULER_ASYNC_TIMEOUT_FLOOR NEXUS_TEST_NOW
+
+echo '=== (10d) every async-done row carries load1; the other phases are unchanged (#1953 item 6) ==='
+# The host keeps no load history and the only samples in the record sat on
+# TIMED OUT lines, biased toward bad moments. Assert the field on a REAPED row
+# (the writer's real call site, not a direct _scheduler_log_fire call), that it
+# is a JSON number, and that the row still parses as one object — a bare empty
+# token there would break every JSON reader of the file.
+_scheduler_reset_for_tests
+export MONITOR_SCHEDULER_STAGE_DIR=$(mktemp -d -t scheduler-ld-XXXXXX)
+MONITOR_SCHEDULER_LOG="$MONITOR_SCHEDULER_STAGE_DIR/sched.jsonl"
+export MONITOR_SCHEDULER_LOG
+NEXUS_TEST_NOW=30000
+ld_task() { return 0; }
+_schedule_task ldt 15 ld_task --class medium --async
+( : ) & LD_PID=$!
+wait "$LD_PID" 2>/dev/null || true
+TASK_BG_PID[ldt]=$LD_PID
+TASK_BG_STARTED[ldt]=29990
+printf '0\n' > "$MONITOR_SCHEDULER_STAGE_DIR/ldt.rc"
+TASK_NEXT_FIRE[ldt]=999999
+_scheduler_tick
+_scheduler_log_fire ldt 0 5 0 sync
+_ld_done=$(grep -m1 '"phase":"async-done"' "$MONITOR_SCHEDULER_LOG" 2>/dev/null)
+_ld_sync=$(grep -m1 '"phase":"sync"' "$MONITOR_SCHEDULER_LOG" 2>/dev/null)
+assert_eq "POSITIVE CONTROL: the reap wrote an async-done row" "$( [[ -n "$_ld_done" ]] && echo yes || echo no )" "yes"
+assert_eq "the async-done row's load1 is a JSON number (not null, not a string) on a readable /proc/loadavg" \
+    "$(python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get("load1"); print(type(v).__name__ if v is not None else "missing-or-null")' "$_ld_done" 2>&1)" "float"
+read -r _ld_ref _ld_rest < /proc/loadavg
+assert_eq "…and it is /proc/loadavg's FIRST field, sampled at reap (within 50 of a sample taken now)" \
+    "$(python3 -c 'import json,sys; v=json.loads(sys.argv[1])["load1"]; print("near" if abs(v-float(sys.argv[2]))<50 else "far:%s"%v)' "$_ld_done" "$_ld_ref" 2>&1)" "near"
+assert_eq "…appended LAST, so the key-anchored readers keep their offsets" \
+    "$( [[ "$_ld_done" =~ \"phase\":\"async-done\",\"load1\":[0-9.]+\}$ ]] && echo last || echo "not-last:$_ld_done" )" "last"
+assert_eq "a sync row is unchanged: no load1 key" \
+    "$( [[ -n "$_ld_sync" && "$_ld_sync" != *load1* ]] && echo unchanged || echo "changed:$_ld_sync" )" "unchanged"
+rm -rf "$MONITOR_SCHEDULER_STAGE_DIR"
+unset MONITOR_SCHEDULER_STAGE_DIR MONITOR_SCHEDULER_LOG NEXUS_TEST_NOW
 
 # ---- summary ------------------------------------------------------------
 

@@ -26,6 +26,9 @@
 #   ARM G  THE KILL PRECONDITION: a transcript exists for the session id at
 #          detection -> recovery REFUSED before any kill, exit 21.
 #   ARM H  tmux cannot resolve the window key: UNVERIFIED quickly, exit 0.
+#   ARM J  the launcher EXITED before claude ran (#1976): a dead pane, or a
+#          window gone from a non-empty listing -> exit 31, the pane's error
+#          quoted, no `spawned:`; an empty listing stays UNVERIFIED.
 #   ARM I  structural: both window-creation sites keep the launcher and call
 #          the verifier; the kill is preceded by the precondition; the
 #          exemption names bk_pane_kill_authorized; the kill allowlist in
@@ -48,7 +51,7 @@ _test_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # tree, the mutant is a copy). Default: the real script.
 SPAWN_REAL="${SPAWN_WORKER_UNDER_TEST:-$_test_dir/../spawn-worker.sh}"
 BK_REAL="$_test_dir/../_bookkeeping.sh"
-EXPECTED_ASSERTIONS=88
+EXPECTED_ASSERTIONS=101   # +13: ARM J (#1976 launcher death: 8 pane-dead, 3 window-gone, 2 controls)
 
 command -v jq >/dev/null 2>&1 || { echo "test: jq required" >&2; exit 2; }
 [ -r "$SPAWN_REAL" ] || { echo "test: not readable: $SPAWN_REAL" >&2; exit 2; }
@@ -120,7 +123,17 @@ case "$1" in
         n=$(cat "$TMUX_WIN" 2>/dev/null || echo 9); echo "@$n"; echo $((n+1)) > "$TMUX_WIN"; exit 0 ;;
     display-message)
         [ "${TMUX_NOKEY:-0}" = 1 ] && exit 1
+        [ "${TMUX_WINDOW_GONE:-0}" = 1 ] && exit 1
+        # #1976 arm J: a DEAD pane answers `#{pane_dead}` with 1.
+        if [ "${TMUX_PANE_DEAD:-0}" = 1 ] && [[ "$*" == *pane_dead* ]]; then echo 1; exit 0; fi
         echo "0:7"; exit 0 ;;
+    list-windows)
+        # #1976 arm J: a NON-EMPTY listing without the spawned id = window gone.
+        [ "${TMUX_WINDOW_GONE:-0}" = 1 ] && printf '@1\n@2\n'
+        exit 0 ;;
+    capture-pane)
+        [ "${TMUX_PANE_DEAD:-0}" = 1 ] && printf 'launcher: line 192: /data/proj-x/bin/claude: Argument list too long\n'
+        exit 0 ;;
     send-keys)
         if [ "${TMUX_PLANT_TRANSCRIPT:-0}" = 1 ]; then
             l="$4"
@@ -319,6 +332,30 @@ out=$(NEXUS_SPAWN_TRUST_VERIFY_SECONDS=0 spawn wF); rc=$?
 assert_eq "F: spawn exits 0" "$rc" "0"
 assert_eq "F: pane-state was never consulted" "$(ps_calls)" "0"
 assert_eq "F: no kept files linger" "$(keeps_left)" "0"
+
+# ---- ARM J: the launcher died before claude ran (#1976) -------------------
+echo '=== ARM J: a launcher that EXITED before claude ran fails the spawn (exit 31) ==='
+reset_arm 'state=empty active=0'
+out=$(TMUX_PANE_DEAD=1 spawn wJ); rc=$?
+assert_eq "J pane-dead: spawn exits 31" "$rc" "31"
+assert_contains "J pane-dead: the failure says the launcher exited" "$out" "the launcher EXITED before claude was running (pane-dead)"
+assert_contains "J pane-dead: …quoting the dead pane's own error" "$out" "Argument list too long"
+assert_not_contains "J pane-dead: no spawned: line" "$out" "spawned: window=wJ"
+assert_eq "J pane-dead: nothing was killed (the pane is left readable)" "$(tmux_count kill-window)" "0"
+assert_eq "J pane-dead: pane-state was never needed" "$(ps_calls)" "0"
+assert_eq "J pane-dead: the death reached the ACTION LOG" "$(elog spawn-launcher-died)" "1"
+assert_eq "J pane-dead: no kept files linger" "$(keeps_left)" "0"
+reset_arm 'state=empty active=0'
+out=$(TMUX_WINDOW_GONE=1 spawn wJ2); rc=$?
+assert_eq "J window-gone: spawn exits 31" "$rc" "31"
+assert_contains "J window-gone: …naming the shape" "$out" "(window-gone)"
+assert_not_contains "J window-gone: no spawned: line" "$out" "spawned: window=wJ2"
+# CONTROL: an unresolvable key with an EMPTY listing is "could not look" (ARM H's
+# UNVERIFIED), never a death — the stub's default list-windows prints nothing.
+reset_arm 'state=empty active=0'
+out=$(TMUX_NOKEY=1 spawn wJ3); rc=$?
+assert_eq "J control: unresolvable key + empty listing still exits 0 (UNVERIFIED)" "$rc" "0"
+assert_not_contains "J control: …and claims no launcher death" "$out" "launcher EXITED"
 
 # ---- ARM G: the kill precondition ------------------------------------------
 echo '=== ARM G: a transcript EXISTS at detection -> recovery REFUSED before any kill ==='

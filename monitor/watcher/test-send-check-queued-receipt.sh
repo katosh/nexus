@@ -285,6 +285,53 @@ write_sidecar "$QUEUED_OUTCOME"
 # Restore the pinned-past stamp for the mutants below.
 printf '%s\t%s\n' "$(( SEND_EPOCH_S - 3600 ))" "$SID" > "$ST/user-prompt/$W"
 
+echo '=== Q11: #1955 item 2 — the COORDINATOR window resolves its session from the PIN ==='
+# The orchestrator runs orchestrator-settings.json: no worker-heartbeat hook, so
+# no `session_id` in heartbeat/<window>.json and no user-prompt stamp. Its
+# session-id lives ONLY in <state>/orchestrator-session-id (written every turn by
+# hooks/orchestrator-session-pin.sh). Before #1955 every send to it read
+# `unknown`. The pin is consulted for the coordinator window and NO other: each
+# case below differs from Q11a in ONE variable.
+OW=orchestrator
+OSID="99999999-8888-7777-6666-555555555555"
+OLD="77777777-6666-5555-4444-333333333333"
+printf '{"window":"%s","harness":"fake"}\n' "$OW" > "$ST/windows/$OW.json"
+# What production has: a heartbeat file that `ng longjob` wrote, no session_id.
+printf '{"window":"%s","external_waits":[]}\n' "$OW" > "$ST/heartbeat/$OW.json"
+rm -f "$ST/user-prompt/$OW"
+printf '%s\n' "rc=3" "window=$OW" "epoch=$SEND_EPOCH" "digest=$DIGEST" "nonce=$NONCE" \
+    "transport=tmux-paste" "outcome=pasted (submission unconfirmed: no session-id for window $OW)" \
+    > "$ST/paste-verdicts/$OW.$SEND_EPOCH"
+OT="$CC/projects/some-slug/$OSID.jsonl"
+: > "$OT"
+for _i in 1 2 3; do enqueue_record "$TS_AFTER" "$MSG" >> "$OT"; done
+: > "$CC/projects/some-slug/$OLD.jsonl"
+enqueue_record "$TS_AFTER" "an older session's traffic" >> "$CC/projects/some-slug/$OLD.jsonl"
+printf '%s\n' "$OSID" > "$ST/orchestrator-session-id"
+q11a=$(MONITOR_TARGET=$OW run "$OW" --check --nonce "$NONCE"; echo "rc=$?")
+ck  "Q11a coordinator + valid pin + bytes in ITS transcript -> rc 0"  "$(sed -n 's/^rc=//p' <<<"$q11a")" "0"
+ckc "Q11a …answered by the MESSAGE-scoped content receipt"             "$q11a" "receipt=content-digest"
+q11b=$(MONITOR_TARGET=claude run "$OW" --check --nonce "$NONCE"; echo "rc=$?")
+ck  "Q11b the SAME window when it is NOT the coordinator -> rc 3 (the pin is never read for it)" \
+    "$(sed -n 's/^rc=//p' <<<"$q11b")" "3"
+printf 'not-a-uuid\n' > "$ST/orchestrator-session-id"
+q11c=$(MONITOR_TARGET=$OW run "$OW" --check --nonce "$NONCE"; echo "rc=$?")
+ck  "Q11c a malformed pin resolves nothing -> rc 3"                    "$(sed -n 's/^rc=//p' <<<"$q11c")" "3"
+# A STALE pin (an older session, whose transcript lacks these bytes) cannot
+# manufacture a receipt.
+printf '%s\n' "$OLD" > "$ST/orchestrator-session-id"
+q11d=$(MONITOR_TARGET=$OW run "$OW" --check --nonce "$NONCE"; echo "rc=$?")
+ck  "Q11d a STALE pin (bytes absent from that session) -> rc 3, never delivered" \
+    "$(sed -n 's/^rc=//p' <<<"$q11d")" "3"
+ckc "Q11d …and the content receipt answered NO"                        "$q11d" "content receipt was consulted and answered NO"
+# A heartbeat session_id still wins: the pin is a FALLBACK, never an override.
+printf '%s\n' "$OSID" > "$ST/orchestrator-session-id"
+printf '{"window":"%s","session_id":"%s"}\n' "$OW" "$OLD" > "$ST/heartbeat/$OW.json"
+q11e=$(MONITOR_TARGET=$OW run "$OW" --check --nonce "$NONCE"; echo "rc=$?")
+ck  "Q11e a heartbeat session_id outranks the pin (that old session answers NO) -> rc 3" \
+    "$(sed -n 's/^rc=//p' <<<"$q11e")" "3"
+rm -f "$ST/orchestrator-session-id"
+
 echo '=== M0-M2: MUTANT POTENCY — applied, and in a fixture that can tell ==='
 # TWO independent ways a mutant verdict can be meaningless, and both are
 # checked here because the first draft of this suite fell into the second:
@@ -343,7 +390,7 @@ fi
 # A suite can lose assertions silently: an arm that stops running still reports
 # a clean green, and a FLOOR cannot catch that. Update this number DELIBERATELY
 # when adding an arm; a mismatch is a red, not a warning.
-EXPECTED_ASSERTIONS=45
+EXPECTED_ASSERTIONS=52
 _run_total=$(( PASS + FAIL ))
 assert_eq "assertion count is exactly what this suite declares" "$_run_total" "$EXPECTED_ASSERTIONS"
 

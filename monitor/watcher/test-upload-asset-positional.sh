@@ -174,22 +174,22 @@ assert_not_contains "…and not as a file AT assets/846" \
 echo '=== --repo-path still overrides placement ==='
 TIP_BEFORE=$(remote_tip)
 printf '# Another\n\nbody2\n' > "$WORK/other.md"
-run_upload "$WORK/other.md" --repo-path 'custom/place.md'
+run_upload "$WORK/other.md" --repo-path '846/custom/place.md'
 assert_eq "exit 0" "$RC" "0"
 assert_contains "the file landed at the explicit repo-path" \
-    "$(remote_paths)" 'custom/place.md'
+    "$(remote_paths)" 'assets/846/custom/place.md'
 
-echo '=== a lone positional still uploads (the documented form) ==='
+echo '=== a positional plus --issue uploads (a lone one is refused since #551) ==='
 printf '# Third\n\nbody3\n' > "$WORK/third.md"
-run_upload "$WORK/third.md"
+run_upload "$WORK/third.md" --issue 847
 assert_eq "exit 0" "$RC" "0"
-assert_contains "the file landed under assets/general/" \
-    "$(remote_paths)" 'assets/general/third.md'
+assert_contains "the file landed under assets/847/ (no --issue is refused, #551)" \
+    "$(remote_paths)" 'assets/847/third.md'
 assert_not_contains "an .md upload prints no HTML note (#1856 negative)" "$OUT" 'GitHub does not render HTML'
 
 echo '=== an .html upload still uploads, and NOTES that GitHub will not render it (#1856) ==='
 printf '<html><body>plan</body></html>\n' > "$WORK/plan.html"
-run_upload "$WORK/plan.html"
+run_upload "$WORK/plan.html" --issue 847
 assert_eq "exit 0" "$RC" "0"
 assert_contains "the NOTE says GitHub does not render HTML" "$OUT" 'GitHub does not render HTML'
 

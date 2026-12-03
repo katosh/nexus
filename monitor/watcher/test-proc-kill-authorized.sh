@@ -100,7 +100,16 @@ assert_kind "this process" "$$" self 1
 # T13 reaches that arm for real, from an orphan whose walk cannot see the
 # leader. What THIS asserts is the shadowing itself, which is worth pinning:
 # the leader is refused, and refused as `self`.
-assert_kind "the session leader, as seen from a DESCENDANT (shadowed by the ancestor arm — see T13)" "$MY_SID" self 1
+# UNMEASURABLE where the leader is not in our pid namespace: `ps -o sid=` then
+# reports 0, and pid 0 is refused as `not-a-pid` (rc 1, still a refusal) before
+# any arm that could say `self`. Measured in a sandboxed Slurm job (dev gate
+# 1000101 @0ef9b7af: `pid=0 … kind=not-a-pid`); visible in an agent shell and in
+# CI. A skip, not a pass: nothing about the leader arm was observed there.
+if [[ "$MY_SID" == 0 ]]; then
+    th_skip "the session leader, as seen from a DESCENDANT" "the session leader is outside this pid namespace (ps reports sid 0)"
+else
+    assert_kind "the session leader, as seen from a DESCENDANT (shadowed by the ancestor arm — see T13)" "$MY_SID" self 1
+fi
 
 echo
 echo '=== T3: a pid in ANOTHER session is REFUSED as not-owned ==='

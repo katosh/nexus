@@ -5,6 +5,9 @@
 #   config/load.sh <dotted.key>                # prints value on stdout
 #   config/load.sh --dump                      # prints every resolved key=value
 #   config/load.sh <dotted.key> <default>      # falls back to default if missing
+#   config/load.sh --get <key>[=<default>] ... # MANY keys, ONE process: a header
+#                                              # line `load.sh --get v1`, then one
+#                                              # line per key, in order
 #   config/load.sh --check-identity            # exit 4 (loud) if identity keys
 #                                              # resolve to nexus.example.yml
 #                                              # placeholders; exit 0 if real
@@ -29,7 +32,8 @@
 # Exit codes:
 #   0  value printed
 #   1  usage error or no config file found
-#   2  key not present and no default supplied
+#   2  key not present and no default supplied (--get: for ANY key, whose
+#      line is then EMPTY; a value spanning lines is refused the same way)
 #   3  python3 / pyyaml missing
 #   4  --check-identity / --validate: a required key resolves to its
 #      nexus.example.yml placeholder (or, for --validate, is present but
@@ -37,12 +41,19 @@
 
 set -euo pipefail
 
-usage() { sed -n '3,20p' "$0" >&2; exit "${1:-1}"; }
+usage() { sed -n '3,23p' "$0" >&2; exit "${1:-1}"; }
 
 [[ $# -ge 1 ]] || usage 1
 
 KEY="$1"
 DEFAULT="${2-__NEXUS_NO_DEFAULT__}"
+# --get: every remaining argument is a `key[=default]` spec, handed to python
+# as its argv.
+GET_ARGS=()
+if [[ "$KEY" == --get ]]; then
+    shift
+    GET_ARGS=("$@")
+fi
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 nexus_root="${NEXUS_ROOT:-$(cd "$script_dir/.." && pwd)}"
@@ -60,7 +71,7 @@ done
 
 command -v python3 >/dev/null || { echo "load.sh: python3 required" >&2; exit 3; }
 
-NEXUS_CFG_PATH="$pick" NEXUS_EXAMPLE_PATH="$nexus_root/config/nexus.example.yml" KEY="$KEY" DEFAULT="$DEFAULT" python3 - <<'PY'
+NEXUS_CFG_PATH="$pick" NEXUS_EXAMPLE_PATH="$nexus_root/config/nexus.example.yml" KEY="$KEY" DEFAULT="$DEFAULT" python3 - "${GET_ARGS[@]+"${GET_ARGS[@]}"}" <<'PY'
 import os
 import re, sys
 try:
@@ -70,7 +81,7 @@ except ImportError:
     sys.exit(3)
 
 path, key, default = os.environ['NEXUS_CFG_PATH'], os.environ['KEY'], os.environ['DEFAULT']
-with open(path) as f:
+with open(path, "rb") as f:
     cfg = yaml.safe_load(f) or {}
 
 def _stringify(v):
@@ -138,7 +149,7 @@ if key in ('--check-identity', '--validate'):
     example = {}
     expath = os.environ.get('NEXUS_EXAMPLE_PATH', '')
     if expath and os.path.isfile(expath):
-        with open(expath) as f:
+        with open(expath, "rb") as f:
             example = yaml.safe_load(f) or {}
 
     def _dig(d, dotted):
@@ -289,6 +300,45 @@ if key in ('--check-identity', '--validate'):
               file=sys.stderr)
         sys.exit(4)
     sys.exit(0)
+
+# --get — MANY keys from ONE interpreter (your-org/nexus-code#1917). Each
+# separate `load.sh <key>` is a bash, a dirname, a python3 and two opens of
+# files on the filer; `longjob-watch.sh` read ten keys that way on EVERY
+# invocation, and the watcher's render ran it fifteen times a cycle (150 of the
+# render's 158 config reads, measured 2026-10-22). The per-key rule below is
+# applied UNCHANGED to each spec, so a key resolves exactly as a single
+# `load.sh <key> [<default>]` would. The header line lets a caller tell this
+# answer from an older load.sh, which would read `--get` as a key name.
+def _lookup(k):
+    c = cfg
+    for part in k.split('.'):
+        if not isinstance(c, dict) or part not in c:
+            return None
+        c = c[part]
+    return c
+
+if key == '--get':
+    specs = sys.argv[1:]
+    print('load.sh --get v1')
+    rc = 0
+    for spec in specs:
+        k, has_def, d = spec.partition('=')
+        v = _lookup(k)
+        if v is None:
+            if has_def:
+                out = d
+            else:
+                print(f"load.sh: key not found and no default: {k}", file=sys.stderr)
+                rc = 2; out = ''
+        else:
+            out = _stringify(v)
+            if out.startswith('~'):
+                out = os.path.expanduser(out)
+        if '\n' in out or '\r' in out:
+            print(f"load.sh: --get refuses a value spanning lines: {k}", file=sys.stderr)
+            rc = 2; out = ''
+        print(out)
+    sys.exit(rc)
 
 cur = cfg
 for part in key.split('.'):

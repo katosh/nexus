@@ -35,7 +35,7 @@
 #                # auto-requests review from $github.user_login;
 #                # opt-out via --no-reviewer, override via --reviewer <login>
 #   ng pr edit   12 [--title t] [--body-file b.md]                   # print URL
-#   ng pr merge  12 [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--delete-branch]  # print sha
+#   ng pr merge  12 [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--verify-ci|--no-verify-ci <reason>] [--delete-branch]  # print sha; verifies CI first (#1889)
 #   ng pr view   12                        # #12 state=OPEN author=login title=...
 #   ng pr view   12 --json number,state,title   # scriptable JSON (bare --json = full object)
 #   ng ci-attempts <sha|branch|PR#>        # is this head green — and was it green
@@ -70,9 +70,9 @@
 #                                # issue. --issue N does BOTH.
 #   ng wrap-up <issue> <report> [--trigger-comment <id>] [--repo OWNER/REPO]
 #                                [--trigger-repo OWNER/REPO]
-#                                [--comment-body-file <path> | --no-comment]
+#                                [--comment-body-file <path> | --no-comment | --no-upload]
 #                                [--allow-stub]
-#                                [--skeptic-decision require|deny --skeptic-rationale "<why>"]
+#                                [--skeptic-decision require|deny|satisfied --skeptic-rationale "<why>"]
 #                                [--skeptic-waive "<reason>"]
 #                                [--skeptic-rearm "<what changed>"]
 #                                [--skeptic-role --skeptic-target <window>
@@ -89,19 +89,22 @@
 #                # comment lives on a different repo than the issue.
 #                # --comment-body-file lets you supply a bespoke
 #                # comment body ({{REPORT_URL}} expanded; else footer
-#                # appended). --no-comment skips step 2 entirely.
+#                # appended). --no-comment skips step 2 AND the
+#                # `## Dispositions` comments, but STILL uploads the report
+#                # as an asset; --no-upload (implies --no-comment) makes no
+#                # asset write either. Only the trigger rocket remains
+#                # (#1975). `--dry-run` lists every GitHub write.
 #                # --allow-stub forwards --allow-todo to the
 #                # pre-flight report-check (intentional checkpoint).
 #                # FAN-OUT (your-org/nexus-code#1140): if the session
 #                # transcript records `Agent` spawns, the frontmatter
 #                # must carry `fanout: N spawned / M returned` (M =
 #                # RETURNED; optional `/ K used`, K <= M); M < N is
-#                # stated in the link comment. GUARDS (#1459): runs
-#                # `guards-for-diff --quiet` and names each selected
-#                # guard the report omits — automatic for a report under
-#                # the primary reports corpus in a nexus-code checkout;
-#                # --guards forces, --no-guards-preflight skips,
-#                # --strict-guards refuses on an omission.
+#                # stated in the link comment. GUARDS (#1459): OPT-IN,
+#                # --guards runs `guards-for-diff --quiet` and names each
+#                # selected guard the report omits; --strict-guards
+#                # (implies --guards) refuses on an omission;
+#                # --no-guards-preflight is an accepted no-op.
 #                # SKEPTIC PROTOCOL (skills/nexus.skeptic): wrap-up reads
 #                # the worker's spawn-stamped skeptic mode and acts —
 #                # require enforces, auto presents the responsible-default
@@ -272,6 +275,7 @@
 #   # ── pass-through facades over standalone monitor/*.sh (exec; stdout/
 #   #    stderr/exit unchanged — the script keeps its logic + test-*.sh unit):
 #   ng retire-preflight <window>           # synchronous go/no-go gate pre-kill
+#   ng scan-print <patterns> <file> [N[,M]]  # print only at a zero scan count
 #   ng obligation pairs                    # who is waiting on whom (live edges)
 #   ng obligation settle --debtor <w> --reason "…"   # discharge on the record
 #   ng pane-state <window-index>           # classify a worker pane
@@ -305,6 +309,19 @@
 # Identity (repo, user_login) comes from config/nexus.yml via config/load.sh.
 
 set -uo pipefail
+# Re-resolve a cwd left on a DETACHED mount by a sandbox mount repair, before
+# anything resolves a path (your-org/nexus-code#1904; monitor/_cwd_heal.sh).
+# >>> nexus cwd heal (your-org/nexus-code#1904; monitor/_cwd_heal.sh) >>>
+if [[ "${PWD:-}" == /* ]] && { exec {_nx_hfd}<.; } 2>/dev/null; then
+    _nx_hp=$PWD _nx_hw=0 _nx_hos=${OLDPWD+x} _nx_ho=${OLDPWD-}
+    [[ -w . ]] && _nx_hw=1
+    builtin cd -- "$PWD" >/dev/null 2>&1
+    [[ "$_nx_hw" == 1 && ! -w . ]] && builtin cd -- "/proc/self/fd/$_nx_hfd" >/dev/null 2>&1 && PWD=$_nx_hp
+    if [[ -n "$_nx_hos" ]]; then OLDPWD=$_nx_ho; else unset OLDPWD; fi
+    { exec {_nx_hfd}<&-; } 2>/dev/null
+    unset _nx_hfd _nx_hp _nx_hw _nx_hos _nx_ho
+fi
+# <<< nexus cwd heal <<<
 
 # ARGUMENT-LOOP PROGRESS GUARD (your-org/nexus-code#924). A value-taking flag
 # given LAST has no value to consume: `shift 2` with `$#` == 1 is REFUSED, `$#`
@@ -383,6 +400,18 @@ source "$_script_dir/_bookkeeping.sh" || {
     echo "ng: $_script_dir/_bookkeeping.sh failed to source (syntax error?)" >&2
     exit 1
 }
+# Ride out a short read-only blip of the tree in ng's own state writes
+# (your-org/nexus-code#1905; monitor/_ro_retry.sh). A copy of ng with no helper
+# beside it writes once, exactly as before the helper existed.
+if [[ -r "$_script_dir/_ro_retry.sh" ]]; then
+    # shellcheck source=monitor/_ro_retry.sh
+    source "$_script_dir/_ro_retry.sh"
+fi
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
+_ng_append_line() { printf '%s\n' "$2" >> "$1"; }   # <file> <line>
+_ng_write_file()  { printf '%s\n' "$2" >  "$1"; }   # <file> <content>
+_ng_write_raw()   { printf '%s'   "$2" >  "$1"; }   # <file> <content>, no newline
 
 # `github.repo` IS READ FROM THE SAME TREE THE ROOT IDENTITY IS KEYED ON
 # (your-org/nexus-code#1650, #1649 N1). `_resolve_repo` recognises the nexus
@@ -428,8 +457,37 @@ unset _ng_crc
 [[ -n "$_NG_ROOT" ]] || _NG_ROOT=$(cd "$_script_dir/.." && pwd -P)
 # Read a github.* identity key from _NG_ROOT's config — never bare "$_cfg".
 _ng_cfg() { NEXUS_ROOT="$_NG_ROOT" "$_cfg" "$@"; }
-REPO="$(_ng_cfg github.repo)"
-USER_LOGIN="$(_ng_cfg github.user_login)"
+# BOTH keys from ONE load.sh (your-org/nexus-code#1917): every `ng` call
+# paid two bash+dirname+python3 config loads before doing anything, and on a
+# slow filer each is two GETATTR round trips more. The header line tells this
+# answer from anything else (an older load.sh reads `--get` as a key name; a
+# fixture's stub may answer only the keys it knows): without the header the
+# answer is discarded and each key is asked alone, exactly as before.
+#
+# A HELP REQUEST SKIPS IT ALTOGETHER. `ng pr merge --help` took >120 s to print
+# one line on 2026-10-22, nearly all of it this load. Help is printed by
+# `_help_check` / `main` from text in this file and reads neither key. The test
+# is the LAST argument, the shape every documented help call has. NG_REPO_CONFLICT
+# is set, so a verb that does NOT treat the trailing flag as help and goes on to
+# use $REPO refuses via `_require_repo` instead of acting on an empty repo.
+REPO="" USER_LOGIN="" _ng_idl="" _ng_help_only=0
+if (( $# > 0 )) && [[ "${!#}" == --help || "${!#}" == -h \
+                      || ( $# == 1 && ( "$1" == help || "$1" == verbs ) ) ]]; then
+    _ng_help_only=1
+    NG_REPO_CONFLICT="${NG_REPO_CONFLICT:-the repo was not loaded because this call ends in a help flag (your-org/nexus-code#1917); drop the trailing --help/-h}"
+else
+    _ng_idl=$(_ng_cfg --get github.repo github.user_login)
+fi
+if (( _ng_help_only )); then
+    :
+elif [[ "${_ng_idl%%$'\n'*}" == 'load.sh --get v1' ]]; then
+    { IFS= read -r _ng_hdr; IFS= read -r REPO; IFS= read -r USER_LOGIN; } <<<"$_ng_idl"
+    unset _ng_hdr
+else
+    REPO="$(_ng_cfg github.repo)"
+    USER_LOGIN="$(_ng_cfg github.user_login)"
+fi
+unset _ng_idl _ng_help_only
 [[ -z "$NG_REPO_CONFLICT" ]] || REPO=""
 
 # Refuse, naming both sides, when the two roots disagree about github.repo.
@@ -618,14 +676,15 @@ _usage_for() {
         cmd_show)           echo "usage: ng show <comment-id> [--repo <owner/name>] [--meta]" ;;
         cmd_comment_edit)   echo "usage: ng comment-edit <comment-id> (--expect-updated-at <ts> | --force) [--repo <owner/name>] [--body-file <path>]   # CAS: exit 4 on concurrent edit; get <ts> from \`ng show <id> --meta\`" ;;
         cmd_upload)         echo "usage: ng upload <local-path> [--issue N] [--repo-path <path>] [--shape pin|latest] [--message <msg>] [--replace]" ;;
+        cmd_scan_print)     echo "usage: ng scan-print [--check] [--normalised] <pattern-file> <file> [<first>[,<last>]]   # count scan-rule matches first; print the range only at count 0 (exit 3 = refused, 2 = unusable input); never echoes a pattern or a matched line (#2143)" ;;
         cmd_retire_window)  echo "usage: ng retire-window <window> [--reason <text>] [--dry-run] [--keep-window] [--assume-absent] [--strict]   # preflight + kill + prune the MANIFESTED state surfaces + verify, then report references the manifest does not name (--strict makes those a failure)" ;;
         cmd_decision_answer) echo "usage: ng decision-answer <window> <fp> allow|deny --nonce <nonce> [--reason <text>]   # ANSWER a forwarded dangerous-rm request (orchestrator-only, #1632)" ;;
         cmd_decision_ack)   echo "usage: ng decision-ack <window> <fingerprint> | <path-to-decision-json> | <window> --all [--reason <text>]   # DURABLE ack of a pending-decision row (\`rm\` does not stick)" ;;
-        cmd_wrap_up)        echo "usage: ng wrap-up <issue> <report-path> [--trigger-comment <id>] [--repo <owner/name>] [--trigger-repo <owner/name>] [--comment-body-file <path>|--no-comment] [--dry-run] [--allow-stub] [--guards|--no-guards-preflight] [--strict-guards] [--retain <reason>|--no-retain]
+        cmd_wrap_up)        echo "usage: ng wrap-up <issue> <report-path> [--trigger-comment <id>] [--repo <owner/name>] [--trigger-repo <owner/name>] [--comment-body-file <path>|--no-comment|--no-upload] [--dry-run] [--allow-stub] [--guards|--no-guards-preflight] [--strict-guards] [--declare-exception '<fanout|async|disposition>: <why>']... [--retain <reason>|--no-retain]
        ng wrap-up --reply-to <request-id> <report-path> [--issue <n>] [--answer-file <path>] [--repo <owner/name>] [--allow-stub] [--retain <reason>|--no-retain]   # channel delivery: no GitHub issue unless --issue
        ng wrap-up --last [<window>] | --explain [<window>]   # READ-ONLY: replay the last run's persisted output (+ ledger evidence); arms nothing, posts nothing (#1370)
    skeptic protocol (skills/nexus.skeptic) — producer side:
-       [--skeptic-decision require|deny --skeptic-rationale <why>] [--skeptic-waive <reason>] [--skeptic-satisfied --skeptic-satisfied-by <report-path|sha256>] [--skeptic-contradicted <what>] [--skeptic-delta <what changed since a DECLINED prior request>] [--skeptic-rearm <what-changed>]
+       [--skeptic-decision require|deny|satisfied --skeptic-rationale <why>] [--skeptic-waive <reason>] [--skeptic-satisfied --skeptic-satisfied-by <report-path|sha256>] [--skeptic-contradicted <what>] [--skeptic-delta <what changed since a DECLINED prior request>] [--skeptic-rearm <what-changed>]
    skeptic protocol — the skeptic's OWN wrap-up:
        [--skeptic-role --skeptic-verdict credible|check|suspect|refuted [--skeptic-target <window>] [--skeptic-depth <n>] [--skeptic-findings <n>] [--skeptic-orig <window>]]
        [--skeptic-subject <report-path|sha256>]   # WHAT YOU ACTUALLY READ. --skeptic-target is a SPAWN-TIME stamp and goes stale the moment a retained reviewer is re-tasked; this is the one field on the path that is your assertion rather than an inference (#963)
@@ -647,9 +706,11 @@ _usage_for() {
         cmd_report_check)   echo "usage: ng report-check <path> [--allow-todo] [--skeptic-gate-settling]" ;;
         cmd_report_grep)    echo "usage: ng report-grep [grep-opts] <pattern> [path...]   # ignore-file-blind corpus search; exit 3 (not a silent zero) if the tree is invisible to the search (#618)" ;;
         cmd_doctor)         echo "usage: ng doctor [--quiet]   # read-only setup check: cc install vs expected, gh floor, config placeholders + mode, transcript root; one PASS/WARN/FAIL/UNKNOWN row each; exit 1 on any FAIL (#1722)" ;;
+        cmd_job_precheck)   echo "usage: ng job-precheck <sbatch-script> [--sbatch-args \"...\"] [--submit-dir DIR] [--expect-head SHA] [--config PATH]   # the notice desk's mechanical checklist (DESK-TRIM r1): repo/exclude/time/mem/stdin/outdir + SMALL eligibility; exit 0 = PASS small=yes (no desk notice), 10 FAIL, 11 PASS small=no (desk), 64 usage, 70 internal error (#1997)" ;;
+        cmd_job_new)        echo "usage: ng job-new new --out </abs/run.sbatch> --name <job> --steps <file> [--form M1|M2] [...] | --check <script> | manifest --out </abs/m.tsv> --family <name> <member>=<script>[@after,...]... | --check-manifest <m.tsv>   # the standard Slurm job template (PIPELINE-r1 §1, §3): the generator writes the floor, the lane writes STEPS; --check verifies the floor byte for byte; exit 0 PASS, 10 FAIL, 64 usage, 70 error (#509)" ;;
         cmd_degraded)       echo "usage: ng degraded probe [--timeout S] [--surface NAME=ABS_DIR]... | status [--timeout S] | enter [--force] [--timeout S] [--max-kb K] | exit [--force] [--timeout S] [--probes N] [--interval S] [--ack-loss]   # probe: per-surface writability OK/EROFS/ENOSPC/EACCES/HANG/MISSING/ERROR; status: the watcher's degraded status file + a probe + the relocation pointer; exit 0 all OK, 1 not OK or watcher degraded, 2 usage/refused path, 3 could not probe. enter: relocate the delivery ledger + request inbox into the degraded run dir (pointer outside the tree); exit: N consecutive OK probes, then a no-clobber merge home with an itemised conflict list; 0 done, 1 refused (nothing changed), 3 no run dir, 4 exited with items STILL STAGED, 5 LOST: a restart wiped an unexited relocation (--ack-loss clears) (#1724)" ;;
         cmd_codex)          echo "usage: ng codex [run] --cd <git-root> (--prompt-file F | --prompt-stdin) [--out DIR] [--model M] [--sandbox MODE] [--timeout S] [--allow-dirty] [--no-git] [--resume ID] [--ephemeral] [--config K=V] [--also-watch DIR] [--output-schema F] [--background] [--dry-run]   # supervised Codex co-worker; exit 0 completed, 3 turn-failed, 4 timeout, 5 unavailable, 6 workdir, 7 indeterminate (#1640)" ;;
-        cmd_longjob)        echo "usage: ng longjob add <kind>:<target> [--desc T] [--interval S] [--notify terminal|transitions] [--persistent] [--for-lead NAME] | run [--for-lead NAME] -- <cmd…> | list | show <id> | rm <id> | status | events [N] | await <id> [--timeout S] | probe <kind>:<target>   # kinds: slurm asyncrun pid file cmd (#1535)" ;;
+        cmd_longjob)        echo "usage: ng longjob add <kind>:<target> [--desc T] [--interval S] [--notify terminal|transitions] [--persistent] [--for-lead NAME] [--supersedes syn-<hex>] | run [--for-lead NAME] -- <cmd…> | list | show <id> | rm <id> | status | events [N] | await <id> [--timeout S] | probe <kind>:<target>   # kinds: slurm asyncrun pid file cmd (#1535)" ;;
         cmd_fetch_asset)    echo "usage: ng fetch-asset <user-attachments URL> [--out PATH] [--image-only]" ;;
         cmd_issue)          echo "usage: ng issue <n> | ng issue create ... | ng issue comment <n> ... | ng issue close <n> ... | ng issue view <n> ..." ;;
         cmd_issue_view)     echo "usage: ng issue <n> [--repo <owner/name>] [--with-body] [--with-comments]" ;;
@@ -658,7 +719,7 @@ _usage_for() {
         cmd_pr)             echo "usage: ng pr create|edit|merge|view ..." ;;
         cmd_pr_create)      echo "usage: ng pr create --head <branch> --title <t> [--body-file <path>] [--base main] [--repo <owner/name>] [--reviewer <login>|--no-reviewer]" ;;
         cmd_pr_edit)        echo "usage: ng pr edit <n> [--repo <owner/name>] [--title <t>] [--body-file <path>]" ;;
-        cmd_pr_merge)       echo "usage: ng pr merge <n> [--repo <owner/name>] [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--delete-branch]" ;;
+        cmd_pr_merge)       echo "usage: ng pr merge <n> [--repo <owner/name>] [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--verify-ci|--no-verify-ci <reason>] [--delete-branch]" ;;
         cmd_pr_view)        echo "usage: ng pr view <n> [--repo <owner/name>] [--json [field,...]]" ;;
         cmd_preflight)      echo "usage: ng preflight <owner/repo>" ;;
         cmd_dashboard)      echo "usage: ng dashboard get|put|scaffold|validate [--body-file <path>]" ;;
@@ -674,6 +735,7 @@ _usage_for() {
         cmd_respawn)        echo "usage: ng respawn <window | session-id> [--window N] [--workdir P] [--replace] [--nudge|--no-nudge] [--dry-run]" ;;
         cmd_spawn_decision) echo "usage: ng spawn-decision <window> [--topic <slug>]" ;;
         cmd_wrap_up_check)  echo "usage: ng wrap-up-check <window>" ;;
+        cmd_exception)     echo "usage: ng exception clear <window> <fanout|async|disposition> --reason \"<why>\"   # clear a wrap-up --declare-exception row so retire-preflight stops refusing the window" ;;
         cmd_engaged_done)          echo "usage: ng engaged-done [--window <name>]" ;;
         cmd_interactive_sessions)  echo "usage: ng interactive-sessions [--limit N] [--days D] [--upsert-overview] [--dry-run] [--repo <owner/name>]" ;;
         cmd_nexus_identity)        echo "usage: ng nexus-identity [--upsert-overview] [--dry-run] [--repo <owner/name>]" ;;
@@ -1005,9 +1067,18 @@ _alc_warn() {   # <body> <where>
 _post_body() {
     local endpoint="$1" body="$2" url
     [[ -n "$body" ]] || die "empty body"
-    url=$(jq -n --arg b "$body" '{body: $b}' \
-          | api -X POST "$endpoint" --input - \
-          | jq -r '.html_url // empty')
+    # One retry only when the call exited 0 but the body is empty or not JSON
+    # (a transport fault, your-org/nexus-code#2122); a 4xx/5xx exits non-zero
+    # and is never retried.
+    local _try _resp _rc
+    local _payload; _payload=$(jq -n --arg b "$body" '{body: $b}')
+    for _try in 1 2; do
+        _resp=$(printf '%s' "$_payload" | api -X POST "$endpoint" --input -); _rc=$?
+        url=$(printf '%s' "$_resp" | jq -r '.html_url // empty' 2>/dev/null) || url=""
+        [[ -n "$url" ]] && break
+        (( _rc == 0 )) && (( _try == 1 )) && { printf '%s' "$_resp" | jq -e . >/dev/null 2>&1 && break; sleep 2; continue; }
+        break
+    done
     [[ -n "$url" ]] || die "POST $endpoint failed"
     printf '%s\n' "$url"
 }
@@ -2008,7 +2079,13 @@ EOF
     # only reports created from here on, whose authors are present by
     # construction. Requiring the field of reports that already exist would
     # refuse 256 of the 677 in the live corpus (2026-09-01).
-    cat > "$path" <<EOF
+    # WRITTEN THROUGH THE RETRY HELPER AND CHECKED (your-org/nexus-code#1905).
+    # This used to be an unchecked `cat > "$path"`: on a read-only tree bash
+    # printed its error, then this verb printed the path and exited 0 with NO
+    # file, a manufactured success. A short blip is now waited out; a
+    # persistent one is a loud refusal.
+    local _ri_content
+    _ri_content=$(cat <<EOF
 ---
 project: ${project}
 date: ${date_part}
@@ -2041,6 +2118,9 @@ _(fill in)_
 
 _(fill in)_
 EOF
+)
+    nexus_ro_retry --label report-init "${path%/*}" _ng_write_file "$path" "$_ri_content" \
+        || die "report-init: could not write $path (read-only tree? see: monitor/ng degraded status) — NO report was created"
 
     printf '%s\n' "$path"
 }
@@ -2838,6 +2918,39 @@ _wrapup_teaser_degenerate() {
     return 1
 }
 
+# Close any `code` or **bold** span a hard cut left open (your-org/nexus-code#1958).
+# The sentence-boundary walk in `_wrapup_report_summary` declines a `. ` inside
+# an open span (#1955 item 4), but the 200-char CAP cuts wherever the cap falls,
+# so the "never publish an open span" guarantee held only at boundaries. Parity
+# is the same naive count that walk uses: an odd number of backticks means a
+# code span is open; with code spans removed, an odd number of `**` means bold
+# is open. The code span closes first, because `**` inside it is literal. An
+# opener with nothing after it is dropped rather than closed onto nothing, and
+# trailing whitespace goes first, since `**text **` does not close in Markdown.
+#   $1 the cut teaser (no ellipsis yet)
+_wrapup_close_spans() {
+    local s="$1" bare
+    s="${s%"${s##*[![:space:]]}"}"
+    bare="${s//\`/}"
+    if (( (${#s} - ${#bare}) % 2 == 1 )); then
+        if [[ "$s" == *'`' ]]; then
+            s="${s%\`}"; s="${s%"${s##*[![:space:]]}"}"
+        else
+            s="${s}\`"
+        fi
+    fi
+    bare=$(printf '%s' "$s" | sed 's/`[^`]*`//g')
+    local nob="${bare//\*\*/}"
+    if (( (${#bare} - ${#nob}) / 2 % 2 == 1 )); then
+        if [[ "$s" == *'**' ]]; then
+            s="${s%\*\*}"; s="${s%"${s##*[![:space:]]}"}"
+        else
+            s="${s}**"
+        fi
+    fi
+    printf '%s' "$s"
+}
+
 # Pull a one-sentence summary from a report:
 #   1. body of `## Summary` (case-insensitive) if present
 #   2. else body of the section under the H1, before the next H2
@@ -2913,12 +3026,25 @@ _wrapup_report_summary() {
     # Walk the candidate boundaries in order and take the first SAFE one.
     # `%%` strips the LONGEST `. *` suffix, i.e. it finds the EARLIEST `. ` —
     # which is what the old rule used as its answer and is only a candidate.
-    local pos=0 rest="$prefix" left tok abs cut=""
+    local pos=0 rest="$prefix" left tok abs cut="" before nb nt
     while [[ "$rest" == *". "* ]]; do
         left="${rest%%. *}"
         abs=$(( pos + ${#left} ))
         tok="${left##* }"
-        if _wrapup_boundary_safe "$tok" "${prefix:abs+2:1}"; then
+        # NEVER INSIDE AN OPEN SPAN (your-org/nexus-code#1955 item 4). A `. `
+        # between an opening `**` and its closing `**`, or inside a `code`
+        # span, is not a sentence end for this teaser: cutting there publishes
+        # an unclosed span. Measured twice on your-nexus#423: the bullet
+        # `…: **CHECK. BIND-OK: NO, until … lands** (text only…)` composed to
+        # `…: **CHECK.`, the verdict's qualifier dropped and the bold left open.
+        # Odd counts of `**` or of backticks before the period mean "inside".
+        # Declining extends the teaser to the next boundary or the cap, the
+        # direction #1114 chose for every case it cannot prove safe.
+        before="${prefix:0:abs}"
+        nb="${before//\*\*/}"; nb=$(( (${#before} - ${#nb}) / 2 ))
+        nt="${before//\`/}";    nt=$(( ${#before} - ${#nt} ))
+        if (( nb % 2 == 0 && nt % 2 == 0 )) \
+           && _wrapup_boundary_safe "$tok" "${prefix:abs+2:1}"; then
             cut="${prefix:0:abs}."
             break
         fi
@@ -2948,7 +3074,7 @@ _wrapup_report_summary() {
         # split at 200 chars costs a reader nothing.
         local trimmed="${prefix% *}"
         if (( ${#trimmed} >= 150 )); then prefix="$trimmed"; fi
-        prefix="${prefix}..."
+        prefix="$(_wrapup_close_spans "$prefix")..."
     fi
     if _wrapup_teaser_degenerate "$prefix" "$text"; then
         printf '%s' "$prefix"
@@ -3170,8 +3296,114 @@ _skeptic_provenance() {
         [[ "$r" == "true" ]] && role=true
         [[ "$t" != "null" ]] && target="$t"
         [[ "$o" != "null" ]] && orig="$o"
+    elif [[ ! -e "$rec" ]]; then
+        # NO DESCRIPTOR: FALL BACK TO THE SPAWN EVENT (your-org/nexus-code#1920).
+        #
+        # Retirement prunes `windows/<w>.json` (`_bookkeeping.sh`
+        # `"file:windows/{s}.json"`), and `spawn-worker.sh --resume` NEVER
+        # recreates it — its ABSENCE is what marks a window operator-manual, so
+        # manufacturing one is refused there by design. The orchestrator
+        # routinely resumes a retired skeptic and pastes it the next round, so
+        # every verdict that skeptic then filed read `target=""`, logged
+        # `<unknown-target>`, wrote NO ledger row, and still exited 0 having
+        # cleared its own marker. Measured 2026-10-22 on the live log: 11
+        # `<unknown-target>` verdicts, the six from October all on resumed
+        # skeptics (three distinct reviewer windows), every one
+        # needing a hand-written `resolve` row in place of the verdict.
+        #
+        # The pairing IS on record: spawn-worker.sh writes a `skeptic-spawn`
+        # action-log event at the fresh spawn. READ it; never write anything, so
+        # the "never create a descriptor" invariant stands. Only an ABSENT
+        # descriptor falls back — a present one without skeptic fields is a
+        # positive statement about the current incarnation and is believed.
+        local lt=""
+        if lt=$(_skeptic_provenance_from_log "$window"); then
+            local ld lo
+            IFS=$'\t' read -r ld lt lo <<<"$lt"
+            role=true; depth="$ld"; target="$lt"; orig="$lo"
+        fi
     fi
     printf '%s\t%s\t%s\t%s\t%s' "$mode" "$depth" "$role" "$target" "$orig"
+}
+
+# _skeptic_provenance_from_log <window> → "depth<TAB>target<TAB>orig", rc 0;
+# rc 1 + nothing when no usable `skeptic-spawn` row is on record.
+#
+# The NEWEST row for EXACTLY this window wins, read from the live action log
+# and then the watcher's size-rotated archives (`action-log.jsonl.<epoch>`,
+# monitor/watcher/main.sh `_prune_rotate_if_oversized … rename`), newest
+# first — a skeptic resumed after a rotation has its spawn row only there.
+#
+# A FRESH `spawn` row (no `mode=resume`) NEWER than the last `skeptic-spawn`
+# means the NAME was reused by a later, non-skeptic incarnation, so the old
+# pairing is NOT carried over to it. A fresh skeptic spawn writes `spawn`
+# first and `skeptic-spawn` seconds later, so its own pair never trips this.
+#
+# THE SAME SESSION (your-org/nexus-code#1930). An absent descriptor is also
+# what an operator-MANUAL window looks like, and a hand-opened window writes no
+# `spawn` row, so a window opened by hand under an old skeptic's name used to
+# inherit that skeptic's pairing — and a verdict it filed discharged against
+# the OLD target. `skeptic-spawn` rows carry no session id; `spawn` rows do
+# (fresh and `mode=resume` alike), and `--resume` keeps the session. So the
+# pairing is accepted only when the NEWEST `spawn` row for this window names
+# the CALLER's session, read from the harness itself (CODEX_THREAD_ID, else
+# CLAUDE_CODE_SESSION_ID — never the freshest-transcript heuristic, which can
+# name another agent). No session on either side is a refusal, not a match.
+#
+# ERROR DIRECTION: every failure (no jq, unreadable log, a name whose JSON
+# escaping defeats the literal prefilter, a malformed row, no session id)
+# yields rc 1 — no target — which the wrap-up role path REFUSES. It can miss
+# a pairing; it cannot invent one, because the jq predicate is an exact
+# `.window == $w` and the session match is an exact string comparison.
+_skeptic_provenance_from_log() {
+    local window="$1" f row="" found=0
+    [[ -n "$window" ]] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    local -a logs=()
+    [[ -f "$STATE_DIR/action-log.jsonl" ]] && logs+=("$STATE_DIR/action-log.jsonl")
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && logs+=("$f")
+    done < <(for f in "$STATE_DIR"/action-log.jsonl.[0-9]*; do
+                 [[ -f "$f" ]] && printf '%s\n' "$f"
+             done | sort -r)
+    for f in "${logs[@]}"; do
+        # `fromjson?` skips an unparseable line instead of aborting the stream:
+        # one torn row must not hide every row after it.
+        row=$(grep -F "\"window\":\"$window\"" "$f" 2>/dev/null \
+            | jq -cR --arg w "$window" 'fromjson? | select(type == "object" and .window == $w
+                  and (.event == "skeptic-spawn"
+                       or (.event == "spawn" and (.mode // "") != "resume")))' 2>/dev/null \
+            | tail -n 1)
+        [[ -n "$row" ]] && { found=1; break; }
+    done
+    (( found == 1 )) || return 1
+    # The caller's session, from the harness only (see THE SAME SESSION above).
+    local my_sid="${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}" spawn_sid=""
+    my_sid="${my_sid//[$'\n\r\t ']/}"
+    [[ -n "$my_sid" ]] || return 1
+    for f in "${logs[@]}"; do
+        spawn_sid=$(grep -F "\"window\":\"$window\"" "$f" 2>/dev/null \
+            | jq -rR --arg w "$window" 'fromjson? | select(type == "object" and .window == $w
+                  and .event == "spawn")
+                  | ((.["session-id"] // "") | if . == "" then "<none>" else . end)' 2>/dev/null \
+            | tail -n 1)
+        # A `spawn` row with NO session id still ends the search (`<none>`):
+        # it is the newest incarnation, and it names no session to match.
+        [[ -n "$spawn_sid" ]] && break
+    done
+    [[ -n "$spawn_sid" && "$spawn_sid" == "$my_sid" ]] || return 1
+    # The target is selected NON-EMPTY inside jq, before `read`: tab is IFS
+    # whitespace, so an empty middle field would collapse and slide `orig`
+    # into the target slot.
+    local tsv
+    tsv=$(jq -r 'select(.event == "skeptic-spawn" and ((.["target-window"] // "") != ""))
+           | [(if ((.depth // "") | tostring) == "" then "0" else (.depth | tostring) end), (.["target-window"] // ""), (.["orig-window"] // "")] | @tsv' \
+        <<<"$row" 2>/dev/null) || return 1
+    local d t o
+    IFS=$'\t' read -r d t o <<<"$tsv" || return 1
+    [[ -n "$t" ]] || return 1
+    [[ "$d" =~ ^[0-9]+$ ]] || d=0
+    printf '%s\t%s\t%s' "$d" "$t" "$o"
 }
 
 # The RESOLUTION state of a window's skeptic require-gate
@@ -3534,9 +3766,10 @@ _skeptic_artefact_sha() {
 _skeptic_record_arm() {
     local dir="$1" key="$2" sha="$3" issue="${4:-}" report="${5:-}"
     [[ -n "$dir" && -n "$key" && -n "$sha" ]] || return 0
-    printf 'armed\t%s\t%s\t%s\t%s\n' "$sha" "$(date -Is 2>/dev/null || printf '?')" \
-        "${issue:--}" "${report:--}" \
-        >> "$(_skeptic_ledger_file "$dir" "$key")" 2>/dev/null || return 1
+    local _lf; _lf=$(_skeptic_ledger_file "$dir" "$key")
+    nexus_ro_retry --label skeptic-arm-ledger "${_lf%/*}" _ng_append_line "$_lf" \
+        "$(printf 'armed\t%s\t%s\t%s\t%s' "$sha" "$(date -Is 2>/dev/null || printf '?')" \
+            "${issue:--}" "${report:--}")" 2>/dev/null || return 1
     return 0
 }
 
@@ -4086,19 +4319,24 @@ _skeptic_record_discharge() {
         _SK_DISCHARGE_RECORDED=1; _SK_DISCHARGE_DETAIL="already-recorded:${_sk_dup}"
         return 0
     fi
+    # THROUGH `nexus_ro_retry`, like the arm writer `_skeptic_record_arm`
+    # (your-org/nexus-code#1920). This was a bare `>> "$ledger"`, so a
+    # read-only blip on the filer — routine on this host — dropped the row
+    # while the arm beside it, written moments earlier, had been retried. The
+    # caller now keeps every marker when this reports not-recorded.
+    local _sk_row
     if [[ -n "$drift" ]]; then
-        printf 'discharged\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sha" \
+        _sk_row=$(printf 'discharged\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$sha" \
             "$(date -Is 2>/dev/null || printf '?')" \
-            "${verdict:--}" "${issue:--}" "${by:--}" "$detail" "$drift" \
-            >> "$ledger" 2>/dev/null \
-            && { _SK_DISCHARGE_RECORDED=1; _SK_DISCHARGE_DETAIL="$detail"; }
+            "${verdict:--}" "${issue:--}" "${by:--}" "$detail" "$drift")
     else
-        printf 'discharged\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sha" \
+        _sk_row=$(printf 'discharged\t%s\t%s\t%s\t%s\t%s\t%s' "$sha" \
             "$(date -Is 2>/dev/null || printf '?')" \
-            "${verdict:--}" "${issue:--}" "${by:--}" "$detail" \
-            >> "$ledger" 2>/dev/null \
-            && { _SK_DISCHARGE_RECORDED=1; _SK_DISCHARGE_DETAIL="$detail"; }
+            "${verdict:--}" "${issue:--}" "${by:--}" "$detail")
     fi
+    nexus_ro_retry --label skeptic-discharge-ledger "${ledger%/*}" \
+        _ng_append_line "$ledger" "$_sk_row" 2>/dev/null \
+        && { _SK_DISCHARGE_RECORDED=1; _SK_DISCHARGE_DETAIL="$detail"; }
     return 0
 }
 
@@ -4152,6 +4390,24 @@ _skeptic_artefact_discharged() {
         "$f" 2>/dev/null) || return 1
     [[ -n "$line" ]] || return 1
     printf '%s' "$line"
+}
+
+# _skeptic_verdict_named_shas <pending-dir> <key>
+# The DISTINCT 64-hex artefacts a verdict NAMES on this key since the last
+# `resolved` row, one per line, in first-named order. Empty output means none.
+# Every line satisfies `_skeptic_artefact_discharged`, which is the predicate
+# `ng wrap-up --skeptic-satisfied` checks, so this is the set a refusal may
+# honestly offer as a citation. An OUTSTANDING arm never is: an attributed
+# verdict deletes its arm from `_skeptic_open_arms`, so an arm that is still
+# open is by construction one no verdict has named.
+_skeptic_verdict_named_shas() {
+    local f; f=$(_skeptic_ledger_file "$1" "$2")
+    [[ -r "$f" ]] || return 1
+    awk -F'\t' '
+        $1 == "resolved" { n = 0; delete seen; next }
+        $1 == "discharged" && $2 ~ /^[0-9a-f]{64}$/ && !($2 in seen) { seen[$2] = 1; order[++n] = $2 }
+        END { for (i = 1; i <= n; i++) print order[i] }
+    ' "$f" 2>/dev/null || return 1
 }
 
 # _skeptic_close_settlement <pending-dir> <key>
@@ -4835,6 +5091,85 @@ _skeptic_verdict_evidence() {
     ' "$f" 2>/dev/null || return 2
 }
 
+# _skeptic_issue_settlement <pending-dir> <key> <issue>
+# The LAST event on this window's ledger that settled a review OF THIS ISSUE,
+# for `--skeptic-decision satisfied` (your-org/nexus-code#1893 S1). The
+# window-level counts `_skeptic_verdict_evidence` prints cannot answer that:
+# measured by the #1891 skeptic, a `refuted` verdict on issue 77 satisfied a
+# wrap-up of issue 99 on the same window, because `verdicts=1` is true of the
+# window and says nothing about the task or the verdict's value.
+#
+# An event settles issue I when it is
+#   * a `discharged` row whose issue field ($5) is I — `verdict=<v>`, or
+#     `void` when the row names no verdict;
+#   * a `discharged` row that CLOSES an arm armed for I while naming a
+#     DIFFERENT issue — `cross-issue`, because which task that verdict judged
+#     cannot be established from the row;
+#   * a `resolved` row that closes an arm still open for I — `resolution`.
+#     A resolution names no issue, so it is credited only through the arms it
+#     actually closed: an operator release of the WINDOW is not a review of a
+#     task that had nothing outstanding when it was signed.
+# Arms supersede on re-arm of the same deliverable, exactly as the evidence
+# reader does, so the open set is the same one.
+#
+# OUTPUT — one line: settled=<verdict|resolution|cross-issue|void|none|?>
+#   verdict=<v|-> by=<w|-> at=<iso|->
+# `?` = a row this reader cannot parse; it asserts nothing, and the caller
+# refuses on it. rc 0 = looked · 1 = no ledger or no key · 2 = unreadable.
+#
+# NO ISSUE IS ITSELF A KEY (your-org/nexus-code#1968). A channel-only wrap-up
+# (`ng wrap-up --reply-to <request>`, no issue) arms and discharges with `-` in
+# the issue field, so `<issue>` = `-` settles on exactly those rows: an
+# issue-less verdict or a resolution of an issue-less arm. It cannot cross to
+# a numbered issue in either direction, because the comparison is exact.
+# Refusing `-` outright made `satisfied` unreachable on that path even with a
+# credible verdict and an orchestrator resolve on the record. BOUNDARY: two
+# issue-less tasks on one window share the key, so the LAST issue-less
+# settlement answers for both; the caller's open-arm check still refuses a
+# round that is armed and unanswered.
+_skeptic_issue_settlement() {
+    local dir="${1:-}" key="${2:-}" issue="${3:-}" f
+    [[ -n "$dir" && -n "$key" && -n "$issue" ]] || return 1
+    f=$(_skeptic_ledger_file "$dir" "$key")
+    [[ -e "$f" ]] || return 1
+    [[ -r "$f" ]] || return 2
+    awk -F'\t' -v want="$issue" '
+        $1 == "armed" {
+            if (NF < 3 || $2 !~ /^[0-9a-f]{64}$/) { malformed++; next }
+            if ($5 != "" && $5 != "-") {
+                dlv = $4 SUBSEP $5
+                if ((dlv in deliv) && deliv[dlv] != $2) delete open[deliv[dlv]]
+                deliv[dlv] = $2
+            }
+            open[$2] = $4; next
+        }
+        $1 == "discharged" {
+            if (NF < 7) { malformed++; next }
+            if ($5 == want) {
+                if ($4 != "" && $4 != "-") { st = "verdict"; v = $4 } else { st = "void"; v = "-" }
+                by = $6; at = $3
+            } else if (($2 in open) && open[$2] == want) {
+                st = "cross-issue"; v = $4; by = $6; at = $3
+            }
+            if ($2 in open) delete open[$2]
+            next
+        }
+        $1 == "resolved" {
+            if (NF < 3) { malformed++; next }
+            for (s in open) if (open[s] == want) { st = "resolution"; v = "-"; by = $4; at = $3 }
+            delete open; delete deliv; next
+        }
+        { malformed++ }
+        END {
+            if (malformed > 0) { st = "?"; v = "-"; by = "-"; at = "-" }
+            if (st == "") st = "none"
+            gsub(/[ \t]/, "_", v); gsub(/[ \t]/, "_", by); gsub(/[ \t]/, "_", at)
+            printf "settled=%s verdict=%s by=%s at=%s\n", st, (v == "" ? "-" : v), \
+                (by == "" ? "-" : by), (at == "" ? "-" : at)
+        }
+    ' "$f" 2>/dev/null || return 2
+}
+
 # Config reader with env override for skeptic knobs. $1=config-key
 # $2=env-var $3=default. Integers only.
 _skeptic_cfg_int() {
@@ -4928,7 +5263,9 @@ _skeptic_spawn_cmd() {
         printf '    #       in await): `ng skeptic ask %s ...` and `ng skeptic ask %s ...`;\n' "$orig" "$target"
         printf '    #   (3) ADJUDICATE any worker↔skeptic disagreement — break the tie with a\n'
         printf '    #       reasoned verdict (worker-right / skeptic-right / both-wrong /\n'
-        printf '    #       needs-more), citing evidence.\n'
+        printf '    #       needs-more), citing evidence;\n'
+        printf '    #   (4) judge whether each change the prior skeptic requested was\n'
+        printf '    #       beneficial: it is skeptical of THAT skeptic, not its ally (#2039).\n'
     else
         printf '        --skeptic-role --skeptic-target %s --skeptic-depth %s\n' "$target" "$depth"
         printf '    # prompt-file: brief the skeptic per skills/nexus.skeptic/SKILL.md\n'
@@ -5324,6 +5661,30 @@ _wrapup_skeptic_step() {
             fi
         fi
 
+        # ── A VERDICT ABOUT NO WINDOW IS REFUSED (your-org/nexus-code#1920) ──
+        #
+        # `<unknown-target>` used to flow on: a `skeptic-verdict` row naming it,
+        # NO ledger row (there is no key to write under), the filer's OWN marker
+        # `rm`ed, and rc 0 — a filed verdict that every downstream reader
+        # (`skeptic-evidence`, `skeptic-obligations`, `await`, retire-preflight)
+        # then reports as never filed, while the wrap-up said it went through.
+        # The live population was resumed skeptics, whose descriptor was pruned
+        # at retirement; `_skeptic_provenance` now recovers their pairing from
+        # the `skeptic-spawn` event, so reaching here means even that is absent.
+        #
+        # Refused HERE, before the event row and before any `rm`, so "nothing
+        # was recorded" is true when printed. Unknown never becomes success.
+        if [[ "$reviewed" == "<unknown-target>" ]]; then
+            echo "ng wrap-up: REFUSING to record a verdict that names NO reviewed window." >&2
+            echo "  This window has no skeptic provenance (no windows/<w>.json and no" >&2
+            echo "  skeptic-spawn event on record — a hand-opened window, or a pairing older" >&2
+            echo "  than the retained action log), so there is no target to record it against." >&2
+            echo "  Say which window you reviewed:" >&2
+            echo "      ng wrap-up ... --skeptic-target <window>" >&2
+            echo "  Nothing was recorded and no marker was touched." >&2
+            return 1
+        fi
+
         # ── READ THE DISPOSITION AND REFUSE *BEFORE* ANY SIDE EFFECT ──────
         #
         # This block used to sit ~200 lines further down, after the
@@ -5459,9 +5820,10 @@ _wrapup_skeptic_step() {
             # contradicted + findings 0 + no-further-pass still prints
             # "Skeptic chain TERMINATES". Gating on severity would print
             # "neither statement will terminate" at 8 cells where BOTH do.
-            if [[ "$verdict" == "suspect" || "$verdict" == "refuted" ]]; then
+            if [[ "$verdict" == "suspect" || "$verdict" == "refuted" ]] \
+               || [[ -n "$f_contradicted" && "$verdict" != credible ]]; then   # why: #2039 dispute
                 echo "   NEITHER STATEMENT WILL TERMINATE THIS CHAIN, and this refusal will not" >&2
-                echo "   pretend otherwise. Your verdict is \`$verdict\`, which sets substantive=1" >&2
+                echo "   pretend otherwise. Your verdict is \`$verdict\`${f_contradicted:+ with a recorded dispute}, which sets substantive=1" >&2
                 echo "   on its own and which #678 makes non-overridable by a disposition. State" >&2
                 echo "   one anyway — it is what makes the escalation HONEST rather than derived" >&2
                 echo "   from absence, and it is what the next skeptic reads:" >&2
@@ -5691,18 +6053,32 @@ _wrapup_skeptic_step() {
         if [[ -n "$_sk_reviewed_key" ]]; then
             _sk_rounds_left=$(_skeptic_open_arms "$pending_dir" "$_sk_reviewed_key" 2>/dev/null) || _sk_rounds_left=""
         fi
-        for _sk_disch_key in \
-            "$( [[ -n "$reviewed" && "$reviewed" != "<unknown-target>" ]] && wk_encode "$reviewed" )" \
-            "$orig_safe" "$sw_safe"
-        do
-            [[ -n "$_sk_disch_key" ]] || continue
-            [[ "$_sk_disch_seen" == *"|$_sk_disch_key|"* ]] && continue
-            _sk_disch_seen="${_sk_disch_seen}|$_sk_disch_key|"
-            if [[ "$_sk_disch_key" == "$_sk_reviewed_key" && -n "$_sk_rounds_left" ]]; then
-                continue
-            fi
-            rm -f "$pending_dir/${_sk_disch_key}" 2>/dev/null || true
-        done
+        # NO RECORD, NO RELEASE (your-org/nexus-code#1920). When there IS a
+        # reviewed key the discharge row is the evidence this verdict exists;
+        # if its append failed, clearing the markers anyway leaves a verdict
+        # that is written nowhere and a gate that reads as discharged — the
+        # silent half of the defect. Every marker is KEPT (the `0:k` banner
+        # below says so), and re-running this wrap-up once the ledger path is
+        # writable records and releases. A self-review (no reviewed key) is
+        # unchanged: it records nothing by design.
+        local _sk_release=1
+        if [[ -n "$_sk_reviewed_key" && "${_SK_DISCHARGE_RECORDED:-0}" != 1 ]]; then
+            _sk_release=0
+        fi
+        if (( _sk_release == 1 )); then
+            for _sk_disch_key in \
+                "$( [[ -n "$reviewed" && "$reviewed" != "<unknown-target>" ]] && wk_encode "$reviewed" )" \
+                "$orig_safe" "$sw_safe"
+            do
+                [[ -n "$_sk_disch_key" ]] || continue
+                [[ "$_sk_disch_seen" == *"|$_sk_disch_key|"* ]] && continue
+                _sk_disch_seen="${_sk_disch_seen}|$_sk_disch_key|"
+                if [[ "$_sk_disch_key" == "$_sk_reviewed_key" && -n "$_sk_rounds_left" ]]; then
+                    continue
+                fi
+                rm -f "$pending_dir/${_sk_disch_key}" 2>/dev/null || true
+            done
+        fi
 
         # OBLIGATION: RECORD THE ROUND, DO NOT SETTLE THE PAIRING
         # (your-org/nexus-code#845, corrected by sk926).
@@ -5788,7 +6164,10 @@ _wrapup_skeptic_step() {
                  printf '                  Check permissions and free space on that path first.\n'
                  printf '                  `ng skeptic resolve` APPENDS TO THAT SAME FILE, so while it\n'
                  printf '                  is unwritable that remedy is a SILENT no-op at rc 0 — fix\n'
-                 printf '                  the path, then re-run this wrap-up.\n' ;;
+                 printf '                  the path, then re-run this wrap-up.\n'
+                 # your-org/nexus-code#1920: the release is gated on the record.
+                 printf '                  Every pending marker this verdict would clear was KEPT:\n'
+                 printf '                  a release with no record is the silent loss this refuses.\n' ;;
             *)   printf 'ledger          : not recorded — no reviewed target to key on\n' ;;
         esac
         if [[ -n "$_sk_rounds_left" ]]; then
@@ -5825,6 +6204,10 @@ _wrapup_skeptic_step() {
             # the fabricated zero surviving the removal of the default.
             substantive=1
         fi
+        # your-org/nexus-code#2039 — a dispute this skeptic still holds (it
+        # recorded the reviewed party's pushback and did not concede with
+        # `credible`) is exactly what a depth+1 skeptic adjudicates.
+        [[ -n "$f_contradicted" && "$verdict" != credible ]] && substantive=1
 
         # your-org/nexus-code#678 — the derived escalation above is a COUNT,
         # and a count measures THOROUGHNESS, not DOUBT. The two are close to
@@ -5901,7 +6284,67 @@ _wrapup_skeptic_step() {
             substantive=1
         fi
 
-        if (( substantive == 1 )) && (( depth < max_depth )); then
+        # your-org/nexus-code#2039 (operator, c7304410190) — WHO makes the next
+        # pass. A skeptic that wants more is in DIALOG with the party it
+        # reviewed: that party fixes and THIS skeptic re-reviews, as many passes
+        # as needed, at the SAME depth. A depth+1 skeptic reviews THIS skeptic
+        # (in light of the work), so it is warranted only when the reviewed
+        # party PUSHED BACK — recorded as --skeptic-contradicted. Without it, a
+        # skeptic-of-the-skeptic would only add a supporter for its own side.
+        if (( substantive == 1 )) && [[ -z "$f_contradicted" ]]; then
+            local _np_key _np_file _np_st=recorded
+            # The discharge key: empty for a self-review or an unknown target.
+            _np_key="${_sk_reviewed_key:-}"
+            # A reviewed SKEPTIC (depth >= 2: reviewed != chain root) wraps up on
+            # the ROLE path, which never arms a delta-owed record, so one would
+            # only wedge its retirement. Its next pass runs in the channel.
+            if [[ -n "$_np_key" && "$reviewed" != "$orig_eff" ]]; then
+                _np_st=via-channel
+            elif [[ -n "$_np_key" ]]; then
+                _np_file="$pending_dir/.${_np_key}.delta-owed"
+                if [[ -e "$_np_file" ]]; then
+                    _np_st=already-owed
+                elif ! { printf 'ts=%s\nby=%s\nwhat=%s\nreason=%s\n' \
+                            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                            "ng wrap-up --skeptic-role (${source_window:-skeptic}, depth $depth)" \
+                            "the next pass of skeptic ${source_window:-skeptic} on ${reviewed}'s answer to its verdict=${verdict}" \
+                            "skeptic next pass, your-org/nexus-code#2039" > "$_np_file.tmp" \
+                          && mv -f "$_np_file.tmp" "$_np_file"; }; then
+                    rm -f "$_np_file.tmp" 2>/dev/null; _np_st=FAILED
+                fi
+            else
+                _np_st=no-reviewed-window
+            fi
+            ( cmd_log_action monitor --event skeptic-next-pass \
+                --extra "window=${source_window:-skeptic}" \
+                --extra "target-window=$reviewed" \
+                --extra "orig-window=$orig_eff" \
+                --extra "depth=$depth" \
+                --extra "verdict=$verdict" \
+                --extra "delta-owed=$_np_st" \
+                --extra "issue=$issue" ) 2>/dev/null || true
+            printf '\nNEXT PASS IS YOURS — verdict=%s, findings=%s, depth %s (your-org/nexus-code#2039).\n' \
+                "$verdict" "$findings_disp" "$depth"
+            [[ "$_sk_stated" == no-further-pass ]] \
+                && printf 'Your report says no-further-pass, but verdict=%s means %s owes a fix.\n' "$verdict" "$reviewed"
+            printf 'No new skeptic is requested: %s answers your findings and YOU re-review,\n' "$reviewed"
+            printf 'as many passes as it takes. Delta owed on %s: %s.\n' "$reviewed" "$_np_st"
+            [[ "$_np_st" == recorded || "$_np_st" == already-owed ]] \
+                && printf 'Its next `ng wrap-up` arms that review and notifies you; it cannot retire before.\n'
+            [[ "$_np_st" == FAILED ]] \
+                && printf '!! The delta-owed record could NOT be written (%s): tell the orchestrator.\n' "$_np_file"
+            [[ "$_np_st" == via-channel ]] \
+                && printf '%s is a skeptic: put your next pass to it with `ng skeptic ask %s …`.\n' "$reviewed" "$reviewed"
+            printf 'Stay reachable: do not retire. Ask through `ng skeptic ask %s`, and park\n' "$reviewed"
+            printf 'in await on YOUR OWN window so any chain member can reach you:\n'
+            printf '    monitor/skeptic-channel.sh await %s; rc=$?; echo "AWAIT_RC=$rc"; exit $rc   # run_in_background\n' \
+                "${source_window:-<this-skeptic-window>}"
+            printf 'If %s REJECTS points you still hold, wrap up again with\n' "$reviewed"
+            printf '`--skeptic-contradicted "<the disputed points>"`: that requests a depth-%s\n' "$((depth + 1))"
+            printf 'skeptic who reviews YOUR work in light of theirs and breaks the tie.\n'
+            printf '(%s, for its part, pushes back with `ng skeptic pushback %s --points …`.)\n' \
+                "$reviewed" "${source_window:-<this-skeptic-window>}"
+        elif (( substantive == 1 )) && (( depth < max_depth )); then
             local next=$((depth + 1))
             # NOTE: no pending markers are (re-)written here. A second pass
             # is only RECOMMENDED — the markers that BLOCK retirement and
@@ -6136,6 +6579,8 @@ _wrapup_skeptic_step() {
                     printf '     disposition: no-further-pass (in the report frontmatter)\n'
                 fi
             fi
+            printf '\nADJUDICATION — %s pushed back: %s\n' "$reviewed" "$f_contradicted"
+            printf 'The depth-%s skeptic reviews YOUR work in light of theirs (#2039).\n' "$next"
             if (( _sk_nothing_stated == 1 )); then
                 # your-org/nexus-code#881 — do NOT claim this pass "found
                 # substantive new issues". It stated nothing; that is a
@@ -6194,10 +6639,11 @@ _wrapup_skeptic_step() {
                 --extra "depth=$depth" \
                 --extra "verdict=$verdict" \
                 --extra "issue=$issue" ) 2>/dev/null || true
-            printf '\nMAX SKEPTIC DEPTH REACHED (depth %s >= cap %s) and issues persist.\n' "$depth" "$max_depth"
-            printf 'Do NOT spawn another skeptic — ESCALATE to the operator instead.\n'
-            printf 'The chain is bounded by design; persistent issues at the cap are a\n'
-            printf 'signal for human judgement, not more automated passes.\n'
+            printf '\nMAX SKEPTIC DEPTH REACHED (depth %s >= cap %s) and the dispute persists.\n' "$depth" "$max_depth"
+            printf 'Do NOT spawn another skeptic. The ORCHESTRATOR decides (your-org/nexus-code#2039):\n'
+            printf 'it may route the dispute to an agent or project that can settle it, but in\n'
+            printf 'most cases it informs and involves the operator. Send it the disputed points:\n'
+            printf '    SendMessage(to: <orchestrator>, "skeptic chain on %s at cap %s: <points>")\n' "$orig_eff" "$max_depth"
         elif (( _sk_honoured == 1 )); then
             # your-org/nexus-code#678 — the count WOULD have escalated; the
             # author's explicit disposition governs and no request is filed.
@@ -6287,8 +6733,27 @@ _wrapup_skeptic_step() {
             echo "  nor a readable file. Nothing was recorded." >&2
             return 1
         fi
-        if ! _sat_ev=$(_skeptic_verdict_evidence "$pending_dir" "$sw_safe" 2>/dev/null); then
-            echo "ng wrap-up: --skeptic-satisfied could not READ the ledger for '$source_window'." >&2
+        # rc 1 = NO LEDGER, rc 2 = a ledger that cannot be read. Both refuse
+        # (release polarity), but they are different instructions, and printing
+        # the second for the first sent a worker hunting a permissions fault
+        # (bundle 49 N2, 2026-11-03): a skeptic that reported through
+        # `ng request file --kind wrap-up` writes NO ledger row, so its target
+        # has no ledger at all and nothing here can find its verdict.
+        local _sat_ev_rc=0
+        _sat_ev=$(_skeptic_verdict_evidence "$pending_dir" "$sw_safe" 2>/dev/null) || _sat_ev_rc=$?
+        if (( _sat_ev_rc == 1 )); then
+            echo "ng wrap-up: --skeptic-satisfied refused — NO skeptic ledger exists for '$source_window'." >&2
+            echo "  No verdict was ever recorded against this window through \`ng wrap-up --skeptic-role\`." >&2
+            echo "  A verdict filed with \`ng request file --kind wrap-up\` reaches the orchestrator" >&2
+            echo "  but records NOTHING this gate can check. The skeptic records it, with no GitHub" >&2
+            echo "  write, as:" >&2
+            echo "    ng wrap-up --reply-to <its spawn request id> <its report> --skeptic-role \\" >&2
+            echo "        --skeptic-verdict <v> --skeptic-target $source_window --skeptic-subject <the report it read>" >&2
+            echo "  or the orchestrator settles it on the record: ng skeptic resolve $source_window --reason \"...\"." >&2
+            echo "  Nothing was recorded." >&2
+            return 1
+        elif (( _sat_ev_rc != 0 )); then
+            echo "ng wrap-up: --skeptic-satisfied could not READ the ledger for '$source_window' (rc $_sat_ev_rc)." >&2
             echo "  That is a failure to look, not a finding. Nothing was recorded." >&2
             return 1
         fi
@@ -6316,6 +6781,12 @@ _wrapup_skeptic_step() {
             echo "ng wrap-up: --skeptic-satisfied refused — a verdict exists, but NONE of them names" >&2
             echo "  the artefact you cited (sha $_sat_sha)." >&2
             echo "  Cite the artefact the reviewer actually discharged. Nothing was recorded." >&2
+            local _sat_named
+            _sat_named=$(_skeptic_verdict_named_shas "$pending_dir" "$sw_safe" 2>/dev/null) || _sat_named=""
+            if [[ -n "$_sat_named" ]]; then
+                echo "  Artefact(s) a verdict on the ledger names:" >&2
+                printf '%s\n' "$_sat_named" | sed 's/^/    /' >&2
+            fi
             return 1
         fi
         # A `resolved` row closes EVERY outstanding arm, not just the cited one
@@ -6433,7 +6904,7 @@ _wrapup_skeptic_step() {
     fi
 
     # Resolve the effective decision from spawn mode + worker decision.
-    local effective=""
+    local effective="" _SK_SATISFIED_EVIDENCE=""
     case "$mode" in
         deny)
             if [[ "$f_decision" == "require" ]]; then
@@ -6443,6 +6914,12 @@ _wrapup_skeptic_step() {
             fi
             ;;
         require)
+            if [[ "$f_decision" == "satisfied" ]]; then
+                echo "ng wrap-up: --skeptic-decision satisfied is the AUTO-mode value. This worker was" >&2
+                echo "  spawned --skeptic require, whose met requirement is recorded with" >&2
+                echo "  --skeptic-satisfied --skeptic-satisfied-by <report-path|sha256> (#1132)." >&2
+                return 1
+            fi
             if [[ "$f_decision" == "deny" ]]; then
                 echo "ng wrap-up: this worker was spawned with --skeptic require; a skeptic is" >&2
                 echo "  mandatory and you cannot waive it with --skeptic-decision deny. Proceed:" >&2
@@ -6457,14 +6934,15 @@ _wrapup_skeptic_step() {
             ;;
         auto|*)
             case "$f_decision" in
-                require) effective=required ;;
-                deny)    effective=denied-auto ;;
-                "")      effective=undecided ;;
-                *) echo "ng wrap-up: --skeptic-decision must be require|deny, got '$f_decision'" >&2; return 1 ;;
+                require)   effective=required ;;
+                deny)      effective=denied-auto ;;
+                satisfied) effective=satisfied-auto ;;
+                "")        effective=undecided ;;
+                *) echo "ng wrap-up: --skeptic-decision must be require|deny|satisfied, got '$f_decision'" >&2; return 1 ;;
             esac
             # Auto decisions must carry a rationale (the responsible
             # choice must be articulated and recorded).
-            if [[ "$effective" == "required" || "$effective" == "denied-auto" ]] && [[ -z "$f_rationale" ]]; then
+            if [[ "$effective" == "required" || "$effective" == "denied-auto" || "$effective" == "satisfied-auto" ]] && [[ -z "$f_rationale" ]]; then
                 echo "ng wrap-up: an auto-mode skeptic decision requires --skeptic-rationale <text>" >&2
                 echo "  (record WHY a skeptic is/ isn't warranted — see the heuristic below)." >&2
                 _skeptic_print_heuristic >&2
@@ -6472,6 +6950,100 @@ _wrapup_skeptic_step() {
             fi
             ;;
     esac
+
+    # ── SATISFIED, AUTO MODE: A REVIEW ALREADY HAPPENED (#1889 item 8) ────────
+    #
+    # An `auto` window that already HAD a real review had no truthful decision:
+    # `require` re-arms a completed review (`rearm-after-close`), and `deny`
+    # records "no review warranted". Measured 2026-10-19 on a sync worker whose
+    # CREDIBLE verdict landed `unmatched-subject` and was released with
+    # `ng skeptic resolve`: it had to be recorded as `deny`.
+    #
+    # `satisfied` is that third value, and like `--skeptic-satisfied` (#1132)
+    # it is CHECKED, not asserted. It is accepted only when this window's ledger
+    # is readable and classifiable, holds at least one verdict or resolution,
+    # has no arm outstanding, and no pending marker is live. Every doubt
+    # REFUSES: this value releases nothing, but it is a claim that a review is
+    # ON THE RECORD, and an unchecked one is the waiver it replaces.
+    if [[ "$effective" == "satisfied-auto" ]]; then
+        local _sa_ev="" _sa_rc=0 _sa_class _sa_v _sa_r _sa_open
+        if [[ -z "$sw_safe" ]]; then
+            echo "ng wrap-up: --skeptic-decision satisfied needs a resolvable window key; none was found." >&2
+            return 1
+        fi
+        _sa_ev=$(_skeptic_verdict_evidence "$pending_dir" "$sw_safe" 2>/dev/null) || _sa_rc=$?
+        if (( _sa_rc == 1 )); then
+            echo "ng wrap-up: --skeptic-decision satisfied refused — there is NO skeptic ledger for" >&2
+            echo "  '$source_window', so no review is on the record. If none happened, decide" >&2
+            echo "  require or deny. Nothing was recorded." >&2
+            return 1
+        elif (( _sa_rc != 0 )); then
+            echo "ng wrap-up: --skeptic-decision satisfied could not READ the ledger for '$source_window'" >&2
+            echo "  (rc $_sa_rc). That is a failure to look, not a finding. Nothing was recorded." >&2
+            return 1
+        fi
+        _sa_class=$(printf '%s' "$_sa_ev" | sed -n '1s/.*\(^\|[[:space:]]\)evidence=\([^[:space:]]*\).*/\2/p')
+        _sa_v=$(printf '%s' "$_sa_ev" | sed -n '1s/.*[[:space:]]verdicts=\([0-9]*\).*/\1/p')
+        _sa_r=$(printf '%s' "$_sa_ev" | sed -n '1s/.*[[:space:]]resolutions=\([0-9]*\).*/\1/p')
+        _sa_open=$(printf '%s' "$_sa_ev" | sed -n '1s/.*[[:space:]]open=\([0-9]*\).*/\1/p')
+        if [[ -z "$_sa_class" || "$_sa_class" == "?" ]] \
+           || ! [[ "$_sa_v" =~ ^[0-9]+$ && "$_sa_r" =~ ^[0-9]+$ && "$_sa_open" =~ ^[0-9]+$ ]]; then
+            echo "ng wrap-up: --skeptic-decision satisfied refused — the ledger for '$source_window'" >&2
+            echo "  classifies as '${_sa_class:-<empty>}', which asserts NOTHING. Nothing was recorded." >&2
+            return 1
+        fi
+        # OUTSTANDING is checked first: a round that is armed and unanswered is
+        # the more specific truth than "no verdict yet", and it names the remedy.
+        if (( _sa_open > 0 )) || [[ -e "$pending_dir/${sw_safe}" ]]; then
+            echo "ng wrap-up: --skeptic-decision satisfied refused — a review is still OUTSTANDING on" >&2
+            echo "  '$source_window' (open arms: $_sa_open; pending marker: $([[ -e "$pending_dir/${sw_safe}" ]] && echo live || echo absent))." >&2
+            echo "  A review on the record does not cover one that is owed. Land it, or have the" >&2
+            echo "  orchestrator resolve it. Nothing was recorded." >&2
+            return 1
+        fi
+        if (( _sa_v == 0 && _sa_r == 0 )); then
+            echo "ng wrap-up: --skeptic-decision satisfied refused — the ledger for '$source_window'" >&2
+            echo "  holds no verdict and no resolution (evidence=$_sa_class). \`satisfied\` means a" >&2
+            echo "  review HAPPENED; if none did, decide require or deny. Nothing was recorded." >&2
+            return 1
+        fi
+        # THE REVIEW MUST BE OF THIS TASK, AND IT MUST HAVE PASSED (#1893 S1).
+        # The counts above are about the WINDOW. Measured by the #1891 skeptic:
+        # a `refuted` verdict on issue 77 satisfied a wrap-up of issue 99 on
+        # the same window, rc 0, and the banner never printed `refuted`. So
+        # the last event that settled a review of THIS issue decides, and only
+        # a passing verdict (`credible`, `check`) or an operator resolution of
+        # an arm for this issue is accepted. Every other answer refuses.
+        local _sa_is="" _sa_is_rc=0 _sa_st _sa_sv _sa_sby
+        # A channel-only wrap-up has no issue: its rows carry `-` (#1968).
+        _sa_is=$(_skeptic_issue_settlement "$pending_dir" "$sw_safe" "${issue:--}" 2>/dev/null) || _sa_is_rc=$?
+        _sa_st=$(printf '%s' "$_sa_is" | sed -n '1s/^settled=\([^[:space:]]*\).*/\1/p')
+        _sa_sv=$(printf '%s' "$_sa_is" | sed -n '1s/.*[[:space:]]verdict=\([^[:space:]]*\).*/\1/p')
+        _sa_sby=$(printf '%s' "$_sa_is" | sed -n '1s/.*[[:space:]]by=\([^[:space:]]*\).*/\1/p')
+        case "$_sa_st:$_sa_sv" in
+            verdict:credible|verdict:check|resolution:-) ;;
+            *)
+                echo "ng wrap-up: --skeptic-decision satisfied refused — no PASSING review of issue" >&2
+                echo "  ${issue:-<none>} is on the record for '$source_window'." >&2
+                case "$_sa_st" in
+                    verdict)
+                        echo "  The last verdict on this issue is \`$_sa_sv\` (by ${_sa_sby:--}). Only credible or" >&2
+                        echo "  check satisfies; a doubting verdict needs a new review or an orchestrator" >&2
+                        echo "  \`ng skeptic resolve\` of an arm for this issue." >&2 ;;
+                    none)
+                        echo "  The ledger's verdicts and resolutions are about OTHER issues. A review of" >&2
+                        echo "  another task does not cover this one: decide require or deny." >&2 ;;
+                    cross-issue)
+                        echo "  The arm for this issue was closed by a verdict filed on a DIFFERENT issue" >&2
+                        echo "  (\`$_sa_sv\` by ${_sa_sby:--}), so which task it judged cannot be established." >&2 ;;
+                    *)
+                        echo "  Settlement: '${_sa_is:-<unreadable, rc $_sa_is_rc>}', which asserts nothing." >&2 ;;
+                esac
+                echo "  Nothing was recorded." >&2
+                return 1 ;;
+        esac
+        _SK_SATISFIED_EVIDENCE="evidence=$_sa_class verdicts=$_sa_v resolutions=$_sa_r issue=$issue settled_by=$_sa_st verdict=$_sa_sv by=${_sa_sby:--}"
+    fi
 
     # ── A RESOLUTION RECORDED THAT A DELTA REVIEW IS OWED (#1573 instance 5) ──
     #
@@ -6492,7 +7064,7 @@ _wrapup_skeptic_step() {
         if [[ -e "$_sk_delta_file" ]]; then
             _sk_delta_owed=1
             _sk_delta_what=$(sed -n 's/^what=//p' "$_sk_delta_file" 2>/dev/null | sed -n 1p)
-            printf '\n=== A DELTA REVIEW IS OWED ON THIS WINDOW — ARMING (recorded by the orchestrator) ===\n'
+            printf '\n=== A DELTA REVIEW IS OWED ON THIS WINDOW — ARMING (recorded by the orchestrator or a skeptic verdict) ===\n'
             printf 'what it must cover: %s\n' "${_sk_delta_what:-<unreadable record: $_sk_delta_file>}"
             if [[ "$effective" != "required" && "$effective" != "required-escalated" ]]; then
                 printf 'Your decision resolved to `%s`; the recorded obligation overrides it.\n' "$effective"
@@ -7066,6 +7638,24 @@ _wrapup_skeptic_step() {
                     && { _delib=1; _reasons="${_reasons:+$_reasons,}worker-contradiction"; }
                 _SK_SPAWN_DELIBERATE=$_delib
                 _SK_SPAWN_REASONS="$_reasons"
+                # your-org/nexus-code#2039 — PUSHBACK against a pinned skeptic asks
+                # for the skeptic OF that skeptic (it reviews the skeptic's work in
+                # light of this one), not a fresh reviewer of this window.
+                if [[ -n "$f_contradicted" && "${_LIVE_SKEPTIC_VERDICT:-}" == yes \
+                      && -n "${_LIVE_SKEPTIC_NAME:-}" ]]; then
+                    local _adj_d _adj_max
+                    _adj_d=$(_skeptic_provenance "$_LIVE_SKEPTIC_NAME" | cut -f2)
+                    [[ "$_adj_d" =~ ^[0-9]+$ ]] && (( _adj_d > 0 )) || _adj_d=1
+                    _adj_max=$(_skeptic_cfg_int monitor.skeptic.max_depth MONITOR_SKEPTIC_MAX_DEPTH 3)
+                    if (( _adj_d < _adj_max )); then
+                        _SK_SPAWN_TARGET="$_LIVE_SKEPTIC_NAME"
+                        _SK_SPAWN_ORIG="$source_window"
+                        _SK_SPAWN_DEPTH=$((_adj_d + 1))
+                        _SK_SPAWN_REASONS="${_SK_SPAWN_REASONS:+$_SK_SPAWN_REASONS,}adjudicate-skeptic"
+                    else
+                        _SK_SPAWN_REASONS="${_SK_SPAWN_REASONS:+$_SK_SPAWN_REASONS,}at-cap-orchestrator-decides"
+                    fi
+                fi
             fi
             printf '\n=== SKEPTIC REQUIRED (skills/nexus.skeptic) ===\n'
             if [[ "$effective" == "required-escalated" ]]; then
@@ -7086,7 +7676,14 @@ _wrapup_skeptic_step() {
                 printf 'nothing gates a retirement); the task is still NOT complete until a\n'
             fi
             printf 'skeptic returns a verdict. The orchestrator should spawn:\n\n'
-            _skeptic_spawn_cmd "$source_window" "$next"
+            if [[ -n "${_SK_SPAWN_ORIG:-}" ]]; then
+                printf '(you pushed back on %s: its adjudicator, your-org/nexus-code#2039)\n' "$_SK_SPAWN_TARGET"
+                _skeptic_spawn_cmd "$_SK_SPAWN_TARGET" "$_SK_SPAWN_DEPTH" "$_SK_SPAWN_ORIG"
+            else
+                [[ "${_SK_SPAWN_REASONS:-}" == *at-cap-orchestrator-decides* ]] \
+                    && printf '(%s is at the depth cap: the ORCHESTRATOR decides who settles your pushback)\n' "$_LIVE_SKEPTIC_NAME"
+                _skeptic_spawn_cmd "$source_window" "$next"
+            fi
             printf '\nWhile the skeptic reviews, DO NOT go idle — enter the await loop\n'
             printf 'so its requests reach you (and so the watcher sees you as\n'
             printf 'parked-awaiting-skeptic, not idle):\n'
@@ -7211,6 +7808,20 @@ _wrapup_skeptic_step() {
             fi
             printf '(recorded; proceeding without a skeptic pass)\n'
             ;;
+        satisfied-auto)
+            ( cmd_log_action monitor --event skeptic-decision \
+                "${winx[@]}" \
+                --extra "decision=satisfied" \
+                --extra "reason=auto-review-on-record" \
+                --extra "ledger=${_SK_SATISFIED_EVIDENCE:-?}" \
+                --extra "rationale=$f_rationale" \
+                --extra "issue=$issue" ) 2>/dev/null || true
+            printf '\n=== SKEPTIC: SATISFIED (auto mode — a review is already on the record) ===\n'
+            printf 'ledger: %s\n' "${_SK_SATISFIED_EVIDENCE:-?}"
+            printf 'rationale: %s\n' "$f_rationale"
+            printf 'CONSEQUENCE: nothing is armed and nothing is released; the decision records\n'
+            printf 'that the review this window needed already happened (#1889).\n'
+            ;;
         undecided)
             ( cmd_log_action monitor --event skeptic-decision \
                 "${winx[@]}" \
@@ -7223,8 +7834,10 @@ _wrapup_skeptic_step() {
             printf 'This worker was spawned in `auto` skeptic mode: YOU must make the\n'
             printf 'responsible call on whether your result warrants an independent\n'
             printf 'skeptic pass, and record it. Re-run wrap-up with ONE of:\n'
-            printf '    --skeptic-decision require --skeptic-rationale "<why>"\n'
-            printf '    --skeptic-decision deny    --skeptic-rationale "<why>"\n\n'
+            printf '    --skeptic-decision require   --skeptic-rationale "<why>"\n'
+            printf '    --skeptic-decision deny      --skeptic-rationale "<why>"\n'
+            printf '    --skeptic-decision satisfied --skeptic-rationale "<why>"  (a review is already on\n'
+            printf '                                 this window'"'"'s ledger, verdict or resolution; checked)\n\n'
             _skeptic_print_heuristic
             local enforce
             enforce=$("$_cfg" monitor.skeptic.enforce_auto_decision true 2>/dev/null || echo true)
@@ -7897,7 +8510,7 @@ _skeptic_stated_disposition() {
             # MEASURED INCIDENCE, so the cost is known rather than assumed:
             # re-parsing every corpus report that mentions the word, exactly ONE
             # real file changes verdict —
-            # `reports/nexuscode-568watch-skeptic_2026-07-30_163146_…` at L167.
+            # `reports/example-skeptic_2026-01-01_000000_…` at L167.
             # Named here so that whoever hits a NO-GO on that report can tell a
             # DECLARED behaviour from an accident, which is the whole reason
             # this is written down instead of quietly narrowed.
@@ -7966,6 +8579,127 @@ _skeptic_stated_disposition() {
     (( _pn )) && { printf 'no-further-pass prose inferred'; return 0; }
     (( _ps )) && { printf 'second-pass prose inferred';     return 0; }
     printf 'absent none no-disposition-stated'; return 0
+}
+
+# _skeptic_window_matches <window> <reports-dir> <errfile> <report>... — print
+# every given report whose FRONTMATTER `window:` names <window>, one path per
+# line. Exit: awk's own rc (non-zero = part of the corpus could not be read,
+# stderr in <errfile>), which the caller maps to "could not look".
+#
+# WHY AN INDEX (your-org/nexus-code#1917). This used to be one awk over the
+# WHOLE corpus on every call, and that is ~1,200 OPENS of files on the filer.
+# An open is not free there: close-to-open consistency makes every one a
+# GETATTR round trip, and a round trip is what the filer is slow at. Measured
+# 2026-10-22 at load ~120 (36 cores, 60 of 8,529 tasks runnable — the load
+# was NFS waits, not CPU): 12-31 s wall for 0.6 s of CPU and 2,000-4,000
+# blocking waits; at the afternoon's load ~250 the same probe passed 600 s and
+# retire-preflight refused finished windows all afternoon. Listing the
+# directory WITH attributes costs ~0.1 s (READDIRPLUS fills the attribute
+# cache), so the expensive part is exactly the opens.
+#
+# So the `window:` value of each report is cached in `<reports-dir>/
+# .skeptic-window-index.tsv`, keyed on (inode, size, mtime, ctime) at
+# microsecond resolution, and only a report whose key changed is opened.
+# ctime is the load-bearing field: the kernel sets it on every content or
+# metadata change and no userspace call can set it back, so `touch -d` cannot
+# forge a hit. Anything the index cannot vouch for is RE-READ: a missing or
+# corrupt index, a line that does not parse, a file whose stat failed, a new
+# file. Doubt costs time, never an answer.
+#
+# THE ONE STALENESS THIS ADMITS, stated so it can be checked: attributes come
+# from the NFS attribute cache, and for a file modified by ANOTHER NFS client
+# that cache can be up to `acregmax` (60 s default) old, so a report edited on
+# a different host within the last minute could match on its old key. The
+# same bound already governs the directory listing this function starts from
+# (a brand-new report on another host can be absent from it), so the index
+# adds no new class. Every writer of reports/ is an agent on this host, and
+# local writes update the local cache immediately. The reports that MATCH are
+# still opened fresh by the disposition parser, so a cached `window:` can
+# only decide WHICH reports are read, never what they say.
+#
+# Best-effort WRITE, never a gate: a read-only or full filesystem leaves the
+# old index (or none) and the answer is unchanged. `NG_SKEPTIC_WINDOW_INDEX=0`
+# scans everything and neither reads nor writes the index.
+_skeptic_window_matches() {
+    local window="$1" reports_dir="$2" errf="$3"; shift 3
+    local idx="$reports_dir/.skeptic-window-index.tsv" use_idx=1
+    [[ "${NG_SKEPTIC_WINDOW_INDEX:-1}" == 0 ]] && use_idx=0
+    local -A cur_key=() old_key=() old_tag=() tag_of=()
+    local -a miss=()
+    local f k ino sz mt ct tag path m
+    if (( use_idx )); then
+        # ONE stat for the whole population. A file that vanished or cannot be
+        # stat'd simply has no line, so it is treated as a miss and handed to
+        # awk, which fails on it LOUDLY — the same "could not look" as before.
+        # Captured first, then parsed from a here-string: bash `read`s a PIPE one
+        # byte at a time (~160k read calls for this corpus), a file in chunks.
+        local st_out
+        st_out=$(stat -L --printf '%i\t%s\t%.9Y\t%.9Z\t%n\n' -- "$@" 2>/dev/null)
+        while IFS=$'\t' read -r ino sz mt ct path; do
+            [[ -n "$path" ]] && cur_key[$path]="$ino:$sz:$mt:$ct"
+        done <<<"$st_out"
+        if [[ -r "$idx" ]]; then
+            while IFS=$'\t' read -r k tag path; do
+                [[ -n "$path" && -n "$k" && -n "$tag" ]] || continue
+                old_key[$path]="$k"; old_tag[$path]="$tag"
+            done < "$idx" 2>/dev/null
+        fi
+    fi
+    for f in "$@"; do
+        if (( use_idx )) && [[ -n "${cur_key[$f]:-}" && "${old_key[$f]:-}" == "${cur_key[$f]}" ]]; then
+            tag_of[$f]="${old_tag[$f]}"
+        else
+            miss+=("$f")
+        fi
+    done
+    local scan="" rc=0
+    if (( ${#miss[@]} > 0 )); then
+        # Same frontmatter rule as the corpus scan this replaces, now reporting
+        # EVERY file's value: W<value>, N (no `window:` in frontmatter), or X
+        # (a value the TSV cannot hold, never cached). An empty file emits no
+        # record, so it is never cached and never matches, as before.
+        scan=$(awk '
+            function flush() {
+                if (cur == "") return
+                t = "N"
+                if (got) t = (index(v, "\t") ? "X" : "W" v)
+                print t "\t" cur
+            }
+            FNR == 1 { flush(); cur = FILENAME; got = 0; v = ""
+                       infm = ($0 ~ /^---[[:space:]]*$/); next }
+            !infm { next }
+            /^---[[:space:]]*$/ { infm = 0; next }
+            {
+                if (index($0, "window:") == 1) {
+                    v = substr($0, 8)
+                    sub(/^[[:space:]]+/, "", v)
+                    sub(/[[:space:]]+$/, "", v)
+                    got = 1; infm = 0
+                }
+            }
+            END { flush() }
+        ' "${miss[@]}" 2>"$errf") || rc=$?
+        (( rc == 0 )) || return "$rc"
+        while IFS=$'\t' read -r tag path; do
+            [[ -n "$path" ]] && tag_of[$path]="$tag"
+        done <<<"$scan"
+    fi
+    for f in "$@"; do
+        [[ "${tag_of[$f]:-}" == "W$window" ]] && printf '%s\n' "$f"
+    done
+    # Rewrite only when something was re-read; the rewrite also drops entries
+    # for reports that left the directory (archived by reports-roll).
+    if (( use_idx && ${#miss[@]} > 0 )); then
+        local tmp="$idx.tmp.$$"
+        {
+            for f in "$@"; do
+                [[ -n "${cur_key[$f]:-}" && -n "${tag_of[$f]:-}" && "${tag_of[$f]}" != X ]] || continue
+                printf '%s\t%s\t%s\n' "${cur_key[$f]}" "${tag_of[$f]}" "$f"
+            done > "$tmp"
+        } 2>/dev/null && mv -f "$tmp" "$idx" 2>/dev/null
+        rm -f "$tmp" 2>/dev/null
+    fi
+    return 0
 }
 
 # The NEWEST report in the corpus whose FRONTMATTER `window:` field names
@@ -8045,20 +8779,7 @@ _skeptic_window_reports() {
     # family is about.
     local matches awk_rc _awk_err
     _awk_err=$(mktemp "${TMPDIR:-/tmp}/skeptic-scan.XXXXXX") || _awk_err=/dev/null
-    matches=$(awk -v w="$window" '
-        FNR == 1 { infm = ($0 ~ /^---[[:space:]]*$/); next }
-        !infm { next }
-        /^---[[:space:]]*$/ { infm = 0; next }
-        {
-            if (index($0, "window:") == 1) {
-                v = substr($0, 8)
-                sub(/^[[:space:]]+/, "", v)
-                sub(/[[:space:]]+$/, "", v)
-                if (v == w) print FILENAME
-                infm = 0
-            }
-        }
-    ' "${candidates[@]}" 2>"$_awk_err"); awk_rc=$?
+    matches=$(_skeptic_window_matches "$window" "$reports_dir" "$_awk_err" "${candidates[@]}"); awk_rc=$?
     # awk exits non-zero when it could not read part of the corpus (or died).
     # That is "I could not look", not "I looked and found none" — the whole
     # distinction this helper exists to preserve. Report it as such.
@@ -8340,7 +9061,7 @@ _skeptic_arm_open_round() {
         fi
     fi
     if [[ ! -e "$marker" ]]; then
-        if printf '%s' "$depth" > "$marker" 2>/dev/null; then
+        if nexus_ro_retry --label skeptic-marker "${marker%/*}" _ng_write_raw "$marker" "$depth" 2>/dev/null; then
             printf 'ng skeptic-arm: opened the round for %s — wrote the skeptic-pending marker (depth %s) that `await` and retire-preflight check 1b read.\n' \
                 "$window" "$depth" >&2
         else
@@ -10209,6 +10930,47 @@ except OSError:
 print(n)
 PY
 }
+# --declare-exception "<kind>: <why>" (#2098 Q6). The fanout, async and
+# disposition refusals are declarable: a declared kind proceeds with a WARNING,
+# a "Declared exceptions" block in the link comment and one row in
+# $STATE_DIR/declared-exceptions/<window>.tsv (kind, ts, why, detail).
+# retire-preflight refuses the window until `ng exception clear` removes it.
+_WU_DECL=()              # "kind<TAB>why", filled by the arg loop
+_WU_DECLARED_BLOCK=""    # markdown lines for the link comment
+_wu_declare() {   # <kind> <detail> <window> ; rc 0 = declared + recorded, rc 1 = not declared OR not recorded (refusal stands)
+    local kind="$1" detail="${2//[$'\t\n']/ }" window="$3" d why="" f t=""
+    for d in ${_WU_DECL[@]+"${_WU_DECL[@]}"}; do
+        [[ "${d%%$'\t'*}" == "$kind" ]] && why="${d#*$'\t'}"
+    done
+    [[ -n "$why" ]] || return 1
+    if (( ${dry_run:-0} == 0 )) && [[ -n "$window" ]]; then
+        # Fail closed: an exception nobody can see at retire time must not waive the refusal.
+        f="$STATE_DIR/declared-exceptions/$(wk_encode "$window").tsv"
+        if ! { mkdir -p "${f%/*}" && t=$(mktemp "$f.XXXXXX") \
+               && { { [[ ! -f "$f" ]] || awk -F'\t' -v k="$kind" '$1 != k' "$f"; } \
+                    && printf '%s\t%s\t%s\t%s\n' "$kind" "$(date -Is)" "${why//[$'\t\n']/ }" "${detail:0:400}"; } > "$t" \
+               && mv -f "$t" "$f" && awk -F'\t' -v k="$kind" '$1 == k { f=1 } END { exit !f }' "$f"; } 2>/dev/null; then
+            [[ -n "$t" ]] && rm -f "$t"
+            printf 'ng wrap-up: declared exception (%s) could not be recorded in %s; the refusal stands.\n' "$kind" "${f%/*}" >&2
+            return 1
+        fi
+    fi
+    printf 'ng wrap-up: WARNING — declared exception (%s): %s\n' "$kind" "$why" >&2
+    _WU_DECLARED_BLOCK+="- **${kind}**: ${why}"$'\n'
+    return 0
+}
+_wu_declarable() {   # <kind> <window> <preflight-fn> [args] ; a refusal of a declared kind becomes a recorded exception
+    local kind="$1" window="$2" err rc; shift 2
+    err=$(mktemp "${TMPDIR:-/tmp}/wu-decl.XXXXXX") || { "$@"; return; }
+    "$@" 2>"$err"; rc=$?
+    if (( rc != 0 )) && _wu_declare "$kind" "$(cat "$err")" "$window"; then
+        sed 's/^ng wrap-up: REFUSED/ng wrap-up: would have refused (declared)/' "$err" >&2; rc=0
+    else
+        cat "$err" >&2
+    fi
+    rm -f "$err"
+    return "$rc"
+}
 _WU_FANOUT_LINE=""
 _wu_fanout_preflight() {   # <report> ; sets _WU_FANOUT_LINE; rc 1 = refuse
     local report="$1" sid transcript spawned declared d_spawned d_returned d_used
@@ -10277,22 +11039,10 @@ _wu_fanout_preflight() {   # <report> ; sets _WU_FANOUT_LINE; rc 1 = refuse
 # run by nobody at wrap-up time. This runs the SELECTOR and names each
 # selected guard the report never mentions — advisory by default,
 # `--strict-guards` refuses. It is EXPENSIVE (the selector asks every
-# declaring guard for its population; ~80 s measured), so it runs on its own
-# only for a wrap-up that describes nexus-code work: cwd inside a repository
-# carrying monitor/guards-for-diff.sh AND the report under the primary's
-# reports corpus. Test harnesses drive wrap-up on fixture reports elsewhere
-# and never pay it; `--guards` forces it, `--no-guards-preflight` /
-# NG_WRAPUP_GUARDS_PREFLIGHT=0 skip it.
-_wu_guards_applicable() {   # <report> -> rc 0 iff the automatic arm applies
-    local top corpus rp
-    top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-    [[ -f "$top/monitor/guards-for-diff.sh" ]] || return 1
-    corpus=$(_report_reports_dir 2>/dev/null) || return 1
-    [[ -n "$corpus" ]] || return 1
-    rp=$(realpath -m "$1" 2>/dev/null) || rp="$1"
-    corpus=$(realpath -m "$corpus" 2>/dev/null) || true
-    [[ "$rp" == "$corpus"/* ]]
-}
+# declaring guard for its population; 80-600 s measured) and advisory (CI
+# and the local test jobs run the suites), so it is OPT-IN: `--guards` (or
+# `--strict-guards`, which implies it) runs it; NG_WRAPUP_GUARDS_PREFLIGHT=0
+# skips it even then; `--no-guards-preflight` is accepted as a no-op.
 _wu_guards_preflight() {   # <report> <strict:0|1> ; rc 1 only when strict and something is unreported OR the selector could not answer (#1588)
     local report="$1" strict="${2:-0}" top bin selected rc line suite base missing=0 n_sel=0
     top=$(git rev-parse --show-toplevel 2>/dev/null) || top="."
@@ -10380,7 +11130,8 @@ _wrapup_print_published_body() {
     printf -- '------------------------------\n'
 }
 
-# _wrapup_dry_run_print <report> <no_comment> <body_file> <channel_mode> <answer_file> <issue> <reply_to>
+# _wrapup_dry_run_print <report> <no_comment> <body_file> <channel_mode> <answer_file> <issue> <reply_to> <no_upload>
+#                       <target-repo> <trigger-comment> <trigger-repo>
 # your-org/nexus-code#1608. Composes BOTH bodies with the SAME composers the
 # publishing path uses — `_wrapup_report_summary` for the GitHub link comment
 # (roughly the first sentence, capped) and `_wrapup_report_section_summary`
@@ -10388,10 +11139,23 @@ _wrapup_print_published_body() {
 # drift from what travels. The asset URL does not exist yet (nothing was
 # uploaded), so it is shown as a placeholder. Writes nothing.
 _wrapup_dry_run_print() {
-    local rp="$1" nc="$2" bf="$3" cm="$4" af="$5" iss="$6" rt="$7"
+    local rp="$1" nc="$2" bf="$3" cm="$4" af="$5" iss="$6" rt="$7" nu="${8:-0}"
+    local tgt="${9:-}" tc="${10:-}" ttgt="${11:-}"
     local url="<asset-url: assigned at upload>" title summary src=0 body=""
     printf '=== DRY RUN (--dry-run): nothing uploaded, posted, rocketed, armed or logged ===\n'
     printf 'report: %s\n' "$rp"
+    # THE UPLOAD IS A GITHUB WRITE TOO (your-org/nexus-code#1975). The preview
+    # used to list only the comment, so `--no-comment` previewed as "no write"
+    # and then committed the full report to the asset repo. The decision below
+    # is the publishing path's own: no issue, or --no-upload, skips it.
+    if [[ -z "$iss" ]]; then
+        printf '\n[asset upload] none — channel-only wrap-up (no issue)\n'
+    elif (( nu == 1 )); then
+        printf '\n[asset upload] none — --no-upload (the report stays internal)\n'
+    else
+        printf '\n[asset upload] WOULD upload %s to the asset repo under assets/%s/%s\n' "$rp" "$iss" \
+            "$( (( nc == 1 )) && printf ' (--no-comment does NOT skip this; --no-upload does)')"
+    fi
     if [[ -z "$iss" ]]; then
         printf '\n[GitHub link comment] none — channel-only wrap-up (no issue)\n'
     elif (( nc == 1 )); then
@@ -10418,6 +11182,35 @@ _wrapup_dry_run_print() {
     # your-org/nexus-code#1856: the same Artifact-only warning the live path
     # gives, so a preview cannot pass silently over what the post will warn on.
     [[ -n "$body" ]] && _alc_warn "${body//"$url"/}" "ng wrap-up's link comment on #$iss"
+    # EVERY OTHER GITHUB WRITE THE REAL RUN MAKES (#1975, skeptic F1): the
+    # `## Dispositions` comments it posts on OTHER issues, and the rocket on
+    # the trigger comment. Same conditions as the publishing path: dispositions
+    # need an uploaded asset, an issue and no --no-comment/--no-upload; the
+    # rocket needs a trigger comment (it publishes no report content, so
+    # neither flag suppresses it).
+    if grep -qE '^## Dispositions[[:space:]]*$' "$rp" 2>/dev/null; then
+        local _pd_ref _pd_kind _pd_text _pd_n=0
+        if [[ -z "$iss" ]]; then
+            printf '\n[dispositions] none — channel-only wrap-up (no issue)\n'
+        elif (( nu == 1 )); then
+            printf '\n[dispositions] none — --no-upload suppresses the `## Dispositions` comments\n'
+        elif (( nc == 1 )); then
+            printf '\n[dispositions] none — --no-comment suppresses the `## Dispositions` comments\n'
+        else
+            printf '\n[dispositions] WOULD comment on each bullet'"'"'s issue (unless already in this report'"'"'s disposition ledger):\n' 
+            while IFS=$'\t' read -r _pd_ref _pd_kind _pd_text; do
+                [[ -n "$_pd_ref" && "$_pd_kind" != MALFORMED ]] || continue
+                _pd_n=$(( _pd_n + 1 ))
+                local _pd_num="${_pd_ref##*#}" _pd_repo="${_pd_ref%#*}"
+                [[ -n "$_pd_repo" ]] || _pd_repo="$tgt"
+                printf '  | %s#%s  %s\n' "$_pd_repo" "$_pd_num" "$_pd_kind"
+            done < <(_wrapup_dispositions "$rp")
+            (( _pd_n > 0 )) || printf '  | (no parseable bullet)\n'
+        fi
+    fi
+    if [[ -n "$tc" && "$tc" != 0 ]]; then
+        printf '\n[rocket] WOULD react on trigger comment %s (%s), unless the link comment is refused as carrying no claim\n' "$tc" "${ttgt:-$tgt}"
+    fi
     if (( cm == 1 )); then
         printf '\n[--reply-to %s channel body]' "$rt"
         if [[ -n "$af" ]]; then
@@ -10461,7 +11254,7 @@ cmd_wrap_up() {
     local issue="" report_path=""
     local -a positionals=()
     local answer_file="" issue_flag=""
-    local trigger_comment="" repo_arg="" trigger_repo_arg="" body_file="" no_comment=0 allow_stub=0
+    local trigger_comment="" repo_arg="" trigger_repo_arg="" body_file="" no_comment=0 no_upload=0 allow_stub=0
     local dry_run=0   # your-org/nexus-code#1608 — compose and SHOW, write nothing
     local guards_mode="" guards_strict=0
     local retain_reason="" no_retain=0
@@ -10473,6 +11266,7 @@ cmd_wrap_up() {
     local sk_satisfied=0 sk_satisfied_by=""
     local sk_subject=""
     local sk_not_verdict=""
+    _WU_DECL=(); _WU_DECLARED_BLOCK=""
     _argloop_prev_12=-1; while (( $# > 0 )); do (( $# != _argloop_prev_12 )) || _argloop_stuck "$1"; _argloop_prev_12=$#
         case "$1" in
             --trigger-comment)  _need_val --trigger-comment "$#" "${2:-}"; trigger_comment="$2";   shift 2 ;;
@@ -10480,13 +11274,18 @@ cmd_wrap_up() {
             --trigger-repo)     _need_val --trigger-repo "$#" "${2:-}"; trigger_repo_arg="$2";  shift 2 ;;
             --comment-body-file) _need_val --comment-body-file "$#" "${2:-}"; body_file="$2";        shift 2 ;;
             --no-comment)       no_comment=1;               shift   ;;
+            --no-upload)        no_upload=1;                shift   ;;   # #1975: no asset write at all
             --dry-run)          dry_run=1; _WU_DRY_CONFIRMED=1; shift ;;   # #1608: tells the recording wrapper
             --allow-stub)       allow_stub=1;               shift   ;;
             --guards)            guards_mode=force;          shift   ;;
-            --no-guards-preflight) guards_mode=skip;         shift   ;;
-            --strict-guards)     guards_strict=1;            shift   ;;
+            --no-guards-preflight) shift ;;   # no-op: the pre-flight is opt-in now
+            --strict-guards)     guards_strict=1; guards_mode=force; shift ;;
             --retain)           _need_val --retain "$#" "${2:-}"; retain_reason="$2";     shift 2 ;;
             --no-retain)        no_retain=1;                shift   ;;
+            --declare-exception) _need_val --declare-exception "$#" "${2:-}"
+                [[ "$2" =~ ^(fanout|async|disposition):[[:space:]]*([^[:space:]].*)$ ]] \
+                    || die "wrap-up: --declare-exception wants \"<fanout|async|disposition>: <why>\" (got: $(_arg_excerpt "$2"))"
+                _WU_DECL+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"); shift 2 ;;
             --skeptic-decision)  _need_val --skeptic-decision "$#" "${2:-}"; sk_decision="$2";      shift 2 ;;
             --skeptic-rationale) _need_val --skeptic-rationale "$#" "${2:-}"; sk_rationale="$2";     shift 2 ;;
             --skeptic-waive)     _need_val --skeptic-waive "$#" "${2:-}"; sk_waive="$2";         shift 2 ;;
@@ -10654,6 +11453,15 @@ EOF
     if (( no_comment == 1 )) && [[ -n "$body_file" ]]; then
         die "wrap-up: --no-comment and --comment-body-file are mutually exclusive"
     fi
+    # --no-upload (your-org/nexus-code#1975): NO asset write. `--no-comment`
+    # alone still uploads the report (a worker replies with the link itself),
+    # and a worker that used it to keep a report internal had the full report
+    # committed to the asset repo. With no asset there is nothing to link, so
+    # --no-upload implies --no-comment, and a body file has no URL to carry.
+    if (( no_upload == 1 )); then
+        [[ -z "$body_file" ]] || die "wrap-up: --no-upload and --comment-body-file are mutually exclusive (with no upload there is no report URL to link)"
+        no_comment=1
+    fi
     if [[ -n "$body_file" && ! -f "$body_file" ]]; then
         die "wrap-up: --comment-body-file not found: $body_file"
     fi
@@ -10738,7 +11546,8 @@ EOF
     # No upload, no comment, no rocket, no request, no log, no marker.
     if (( dry_run == 1 )); then
         _wrapup_dry_run_print "$report_path" "$no_comment" "$body_file" \
-            "$channel_mode" "$answer_file" "$issue" "$reply_to"
+            "$channel_mode" "$answer_file" "$issue" "$reply_to" "$no_upload" \
+            "$target" "$trigger_comment" "$trigger_target"
         return 0
     fi
 
@@ -10784,9 +11593,36 @@ EOF
     local source_window
     source_window=$(_report_tmux_window)
 
+    local _sk_step_done=0
+    # Step 0b-early (#2098 weak-points item 3): a MISSING skeptic decision is
+    # decidable from flags + spawn mode alone, so refuse it before any slow or
+    # network step. Same predicate, same text, same rc: it calls the skeptic
+    # step itself, and only when that step would refuse an undecided `auto`
+    # worker (enforce on); every other case is left to the later call.
+    if [[ -z "$sk_decision" && -z "$sk_waive" && -z "$sk_verdict" && -z "$sk_not_verdict" ]] \
+       && (( sk_role == 0 && sk_satisfied == 0 )); then
+        local _sk_pv _sk_pm _sk_pd _sk_pr _sk_enf
+        _sk_pv=$(_skeptic_provenance "$source_window")
+        IFS=$'\t' read -r _sk_pm _sk_pd _sk_pr _ _ <<<"$_sk_pv"
+        _sk_enf=$("$_cfg" monitor.skeptic.enforce_auto_decision true 2>/dev/null || echo true)
+        [[ -n "${MONITOR_SKEPTIC_ENFORCE_AUTO_DECISION:-}" ]] && _sk_enf="$MONITOR_SKEPTIC_ENFORCE_AUTO_DECISION"
+        if [[ "$_sk_pm" != deny && "$_sk_pm" != require && "$_sk_pr" != true ]] \
+           && [[ "$_sk_enf" =~ ^(1|true|yes|on)$ ]]; then
+            _SK_REPORT_PATH="$report_path"; _SK_SUBJECT_ARG="$sk_subject"
+            _wrapup_skeptic_step \
+                "$issue" "$source_window" "$target" \
+                "$sk_role" "$sk_decision" "$sk_rationale" "$sk_waive" \
+                "$sk_verdict" "$sk_target" "$sk_depth" "$sk_findings" "$sk_orig" \
+                "$sk_contradicted" "$sk_rearm" "$sk_not_verdict" \
+                "$sk_satisfied" "$sk_satisfied_by" \
+                || return $?
+            _sk_step_done=1   # why: the step ran; never run it (and its arms) twice
+        fi
+    fi
+
     # Step 0c (your-org/nexus-code#1181): unsettled async waits. BEFORE Step
     # 0b, because 0b ARMS; a refusal here must leave nothing behind.
-    _wrapup_async_preflight "$source_window" || return 1
+    _wu_declarable async "$source_window" _wrapup_async_preflight "$source_window" || return 1
 
     # Step 0d (your-org/nexus-code#1363): `disposition: no-further-pass` against
     # a live or about-to-be-armed skeptic gate. `report-check` (Step 0) already
@@ -10798,7 +11634,8 @@ EOF
     # the reason report-check was told to skip it above.
     if [[ -z "$sk_waive" ]] && (( sk_satisfied == 0 )); then
         local _wu_conflict
-        if ! _wu_conflict=$(_disposition_gate_conflict "$report_path" "$source_window"                                 "$sk_decision" "$sk_role" "$sk_not_verdict"); then
+        if ! _wu_conflict=$(_disposition_gate_conflict "$report_path" "$source_window"                                 "$sk_decision" "$sk_role" "$sk_not_verdict") \
+           && ! _wu_declare disposition "$_wu_conflict" "$source_window"; then
             {
                 printf 'ng wrap-up: REFUSED — the report states `disposition: no-further-pass`, and a skeptic
 '
@@ -10924,13 +11761,12 @@ EOF
     # Step 0e (your-org/nexus-code#1140): fan-out completeness — see the
     # helper block above cmd_wrap_up. Refuses an undeclared fan-out; carries a
     # declared-short one into the link comment.
-    _wu_fanout_preflight "$report_path" || return 1
+    _wu_declarable fanout "$source_window" _wu_fanout_preflight "$report_path" || return 1
 
     # Step 0f (your-org/nexus-code#1459): guards-for-diff against the report.
-    if [[ "$guards_mode" != skip && "${NG_WRAPUP_GUARDS_PREFLIGHT:-1}" != 0 ]]; then
-        if [[ "$guards_mode" == force ]] || _wu_guards_applicable "$report_path"; then
-            _wu_guards_preflight "$report_path" "$guards_strict" || return 1
-        fi
+    # Opt-in (--guards / --strict-guards): advisory and slow, see the helper.
+    if [[ "$guards_mode" == force && "${NG_WRAPUP_GUARDS_PREFLIGHT:-1}" != 0 ]]; then
+        _wu_guards_preflight "$report_path" "$guards_strict" || return 1
     fi
 
     _SK_SPAWN_REQ=0
@@ -10951,6 +11787,7 @@ EOF
     # every one of them. Unset means "the reviewer asserted nothing", which is
     # the pre-flag behaviour exactly.
     _SK_SUBJECT_ARG="$sk_subject"
+    if (( _sk_step_done == 0 )); then
     _wrapup_skeptic_step \
         "$issue" "$source_window" "$target" \
         "$sk_role" "$sk_decision" "$sk_rationale" "$sk_waive" \
@@ -10958,6 +11795,7 @@ EOF
         "$sk_contradicted" "$sk_rearm" "$sk_not_verdict" \
         "$sk_satisfied" "$sk_satisfied_by" \
         || return $?
+    fi
 
     # Step 1: upload the report. Stdout = URL; stderr = progress + errors.
     # Skipped entirely in channel-only mode (no issue ⇒ no asset thread).
@@ -10966,6 +11804,8 @@ EOF
     # cites keeps resolving to the bytes it cited (#1637).
     if [[ -z "$issue" ]]; then
         : # upload_st already `skipped`
+    elif (( no_upload == 1 )); then
+        upload_st=skipped   # #1975: --no-upload, the report stays internal
     elif asset_url=$("$_script_dir/upload-asset.sh" "$report_path" --issue "$issue" --replace 2>"$err_buf"); then
         # Trim trailing newline (`$()` already strips it, but be explicit).
         asset_url="${asset_url%$'\n'}"
@@ -11025,6 +11865,9 @@ EOF
         # comment a reader will actually see, never only on wrap-up's stderr.
         if [[ -n "${_WU_FANOUT_LINE:-}" && "$comment_st" != degenerate-teaser ]]; then
             body="${body}"$'\n\n'"${_WU_FANOUT_LINE}"
+        fi
+        if [[ -n "$_WU_DECLARED_BLOCK" && "$comment_st" != degenerate-teaser ]]; then
+            body="${body}"$'\n\n'"**Declared exceptions** (wrap-up proceeded; the window stays open until each is cleared, \`ng exception clear\`):"$'\n'"${_WU_DECLARED_BLOCK}"
         fi
         # your-org/nexus-code#1856: the link comment always carries the REPORT's
         # asset URL, so the check runs on the body WITHOUT it — an Artifact named
@@ -11243,7 +12086,14 @@ EOF
     # worker that dispositions five issues and comments on two has published
     # 40% of its result.
     local disp_st=skipped disp_ok="" disp_fail="" disp_ledger=""
-    if [[ "$upload_st" == ok && -n "$issue" ]] && grep -qE '^## Dispositions[[:space:]]*$' "$report_path" 2>/dev/null; then
+    # --no-comment and --no-upload SUPPRESS the disposition comments
+    # (#1975, skeptic F1, orchestrator ruling): a lane that asks for no comment
+    # gets none, on this issue or on any other, and the run says so.
+    if (( no_comment == 1 )) && [[ -n "$issue" ]] && grep -qE '^## Dispositions[[:space:]]*$' "$report_path" 2>/dev/null; then
+        printf 'dispositions: NOT published (%s suppresses the disposition comments; post them yourself if they are wanted)\n' \
+            "$( (( no_upload == 1 )) && printf -- '--no-upload' || printf -- '--no-comment')"
+    fi
+    if (( no_comment == 0 )) && [[ "$upload_st" == ok && -n "$issue" ]] && grep -qE '^## Dispositions[[:space:]]*$' "$report_path" 2>/dev/null; then
         disp_st=ok
         mkdir -p "$STATE_DIR/dispositions" 2>/dev/null || true
         disp_ledger="$STATE_DIR/dispositions/${basename}.tsv"
@@ -11427,6 +12277,8 @@ EOF
     # Summary line per step (stdout — machine-readable, predictable order).
     if [[ "$upload_st" == ok ]]; then
         printf 'uploaded: %s\n' "$asset_url"
+    elif [[ "$upload_st" == skipped ]] && (( no_upload == 1 )) && [[ -n "$issue" ]]; then
+        printf 'uploaded: SKIPPED (--no-upload — the report stays internal; no asset write)\n'
     elif [[ "$upload_st" == skipped ]]; then
         printf 'uploaded: SKIPPED (channel-only wrap-up — no GitHub issue)\n'
     else
@@ -11782,47 +12634,61 @@ _disposition_gate_conflict() {
         if [[ "$_dg_state" != "resolved" ]]; then
             printf 'window %s was spawned with --skeptic require (window record skeptic_mode: require): a skeptic pass is mandatory, and the gate is NOT settled (%s: %s)\n' \
                 "$window" "$_dg_state" "$_dg_detail"
-            # NAME THE LEDGER AND PRINT THE CANDIDATE SHA.
+            # NAME THE LEDGER AND PRINT THE CITATION `ng wrap-up` WILL ACCEPT.
             #
-            # The settlement below discharges a specific sha — the worker's OWN
-            # report AS IT STOOD AT ARMING TIME — and that sha exists in exactly
-            # one place: `skeptic/pending/.<window>.ledger`. Meanwhile the
-            # append-only convention says keep amending the report, so its
-            # content sha moves constantly. A worker that has followed every
-            # convention correctly could not derive the citation from anything
-            # it held, and the refusal named the ledger ZERO times: the one
-            # instance on record was solved by reading the ledger on a hunch.
-            # A message is the cheapest possible place to fix that.
-            local _dg_led _dg_open _dg_n
+            # The settlement is checked by `_skeptic_artefact_discharged`: the
+            # cited sha must be one a VERDICT names on the ledger. That sha exists
+            # in exactly one place, `skeptic/pending/.<window>.ledger`, and the
+            # append-only convention keeps the report's own content sha moving,
+            # so the refusal must print it rather than leave it to be derived.
+            #
+            # IT IS NOT THE OUTSTANDING ARM. This block used to print
+            # `_skeptic_open_arms` as the citation, and wrap-up refused every
+            # one: an attributed verdict deletes its arm from the open set, so
+            # an arm still open is by construction one no verdict names. When
+            # the reviewer asserted different bytes (`asserted-not-armed`, arm B
+            # open, verdict on A) the two tools named B and A respectively, and
+            # a worker following either was refused by the other. The open-arm
+            # COUNT still matters — wrap-up refuses a settlement while more than
+            # one arm is open — so it is read first, and the citation comes from
+            # `_skeptic_verdict_named_shas`, the set wrap-up accepts.
+            local _dg_led _dg_open _dg_n _dg_named _dg_nn
             _dg_led=$(_skeptic_ledger_file "$STATE_DIR/skeptic/pending" "$key")
             printf '  the pass HAPPENED? settle it on the record, do not restate the disposition:\n'
-            # ASK FOR OUTSTANDING ARMS, not for "the last thing armed".
-            # `_skeptic_current_arm_sha` returns the most recent `armed` row
-            # WHETHER OR NOT it was discharged, so naming its output "the
-            # outstanding arm" would be a claim the helper does not establish —
-            # this file's own defect class, in a message written to fix a
-            # discoverability problem. `_skeptic_open_arms` applies the
-            # discharge and supersede rules, and the count decides what can
-            # honestly be said.
             _dg_open=$(_skeptic_open_arms "$STATE_DIR/skeptic/pending" "$key" 2>/dev/null) || _dg_open=""
             _dg_n=$(printf '%s' "$_dg_open" | grep -c . ) || _dg_n=0
             [[ "$_dg_n" =~ ^[0-9]+$ ]] || _dg_n=0
-            if (( _dg_n == 1 )); then
-                printf '    ng wrap-up ... --skeptic-satisfied --skeptic-satisfied-by %s\n' "$_dg_open"
-                printf '  (that sha is the ONE OUTSTANDING ARM on %s — the frozen bytes the\n' "$_dg_led"
-                printf '   reviewer was handed, NOT the report as it stands now, which the\n'
-                printf '   append-only convention keeps moving.)\n'
-            elif (( _dg_n > 1 )); then
-                printf '    ng wrap-up ... --skeptic-satisfied --skeptic-satisfied-by <one of these>\n'
+            _dg_named=$(_skeptic_verdict_named_shas "$STATE_DIR/skeptic/pending" "$key" 2>/dev/null) || _dg_named=""
+            _dg_nn=$(printf '%s' "$_dg_named" | grep -c . ) || _dg_nn=0
+            [[ "$_dg_nn" =~ ^[0-9]+$ ]] || _dg_nn=0
+            if (( _dg_n > 1 )); then
+                printf '  (%d arms are OUTSTANDING on %s. A settlement closes them ALL, so\n' "$_dg_n" "$_dg_led"
+                printf '   `--skeptic-satisfied` is refused while more than one is open — land the\n'
+                printf '   other rounds first, or `ng skeptic resolve` and say so on the record.)\n'
                 printf '%s\n' "$_dg_open" | sed 's/^/      /'
-                printf '  (%d arms are OUTSTANDING on %s. A settlement closes them ALL, so it will\n' "$_dg_n" "$_dg_led"
-                printf '   be refused while more than one is open — land the other rounds first, or\n'
-                printf '   `ng skeptic resolve` and say so on the record.)\n'
+            elif (( _dg_nn == 1 )); then
+                printf '    ng wrap-up ... --skeptic-satisfied --skeptic-satisfied-by %s\n' "$_dg_named"
+                printf '  (that sha is the artefact the VERDICT on %s names — the one\n' "$_dg_led"
+                printf '   `--skeptic-satisfied` checks. Not the report as it stands now, which the\n'
+                printf '   append-only convention keeps moving.)\n'
+                if (( _dg_n == 1 )) && [[ "$_dg_open" != "$_dg_named" ]]; then
+                    printf '  (the ONE OUTSTANDING ARM is %s — a DIFFERENT artefact.\n' "$_dg_open"
+                    printf '   Citing the arm is refused: no verdict names it.)\n'
+                fi
+            elif (( _dg_nn > 1 )); then
+                printf '    ng wrap-up ... --skeptic-satisfied --skeptic-satisfied-by <one of these>\n'
+                printf '%s\n' "$_dg_named" | sed 's/^/      /'
+                printf '  (each is an artefact a verdict on %s names; cite the one this\n' "$_dg_led"
+                printf '   round reviewed.)\n'
+            elif (( _dg_n == 1 )); then
+                printf '  NO verdict on %s names an artefact, so there is nothing to cite:\n' "$_dg_led"
+                printf '  `--skeptic-satisfied-by` naming the ONE OUTSTANDING ARM (%s)\n' "$_dg_open"
+                printf '  is refused, because no verdict names it. The reviewer records its verdict\n'
+                printf '  with `--skeptic-subject %s`, or the orchestrator runs `ng skeptic resolve`.\n' "$_dg_open"
             else
-                printf '    ng wrap-up ... --skeptic-satisfied --skeptic-satisfied-by <sha-of-the-reviewed-bytes>\n'
-                printf '  (the artefact list lives in %s; NO outstanding arm could be read from it\n' "$_dg_led"
-                printf '   just now — which is itself worth looking at before citing anything, since\n'
-                printf '   it means either nothing was ever armed here or the ledger is unreadable.)\n'
+                printf '  NO verdict on %s names an artefact and NO outstanding arm could be\n' "$_dg_led"
+                printf '  read from it — which is itself worth looking at before citing anything,\n'
+                printf '  since it means either nothing was ever armed here or the ledger is unreadable.\n'
             fi
             conflict=1
         fi
@@ -11874,12 +12740,57 @@ _wrapup_async_preflight() {
     # read only the TSV was aimed at a population that is empty at the
     # moment it runs. The heartbeat's `external_waits` is the record the
     # launch hook WRITES and `declare-no-wait` LIFTS; it is not dropped on
-    # busy. Read both, union the tokens.
-    local tsv="$STATE_DIR/orphan-async-state.tsv" row waits="" tok
-    local hb="$STATE_DIR/heartbeat/$window.json" hb_waits="" sources=""
+    # busy. Read both.
+    #
+    # THE HEARTBEAT IS THE AUTHORITY WHEN IT PARSES; THE TSV IS A LAGGING,
+    # TRUNCATED SNAPSHOT OF IT (your-org/nexus-code#1921). Unioning the two
+    # as equals refused in two measured ways:
+    #   * LAG — the TSV is rewritten only by the watcher's
+    #     `_orphan_async_scan_panes`, every 60 s at best and never while the
+    #     watcher is down, and `declare-no-wait` edits ONLY the heartbeat. A
+    #     wait lifted seconds before `wrap-up` was therefore refused BY NAME,
+    #     as if the lift had not happened (the fixture repro lifts all four
+    #     waits at rc 0 and is refused on every one);
+    #   * TRUNCATION — the TSV `waits` column is pane-state's DISPLAY string,
+    #     capped at 80 characters with `…` appended (`pane-state.sh`
+    #     `local cap=80`; `_orphan_async.sh` documents the same trap under
+    #     your-org/nexus-code#1101 and reads the heartbeat instead). The
+    #     refusal printed a fragment such as `asyn…` that NO verb accepts
+    #     (`declare-no-wait` rejects it at rc 2), and the waits past the cap
+    #     were not named at all — 18 of 42 live heartbeats carrying waits
+    #     exceeded the cap when this was measured.
+    # So when the heartbeat parses, a TSV token is DROPPED only on POSITIVE
+    # evidence that the heartbeat already accounts for it:
+    #   (1) it is in the heartbeat's `dismissed_waits` — the record
+    #       `declare-no-wait <kind> <id>` writes when it lifts a wait — and
+    #       NOT also in `external_waits` (a live entry always refuses);
+    #   (2) it is a truncated FRAGMENT (`…`, or no `kind:id` shape) and some
+    #       id the heartbeat lists, live or lifted, begins with its prefix.
+    #       The heartbeat's live ids are refused on their own, by FULL id, so
+    #       dropping the fragment loses nothing the heartbeat knows about.
+    # EVERYTHING ELSE STILL REFUSES: a TSV token the heartbeat has never heard
+    # of (neither live nor lifted) is a wait this cannot vouch for, and with
+    # no heartbeat, or one that does not parse, nothing is dropped and the
+    # behaviour is exactly the pre-#1921 union. Error direction: a dropped
+    # token is one the heartbeat has positively recorded, so the drop can be
+    # wrong only where the heartbeat itself is wrong; every doubt (unparseable
+    # dismissed_waits, an uncovered fragment, an unknown id) lands on REFUSE.
+    #
+    # THE PATH IS THE RAW WINDOW NAME, DELIBERATELY. Every WRITER of this file
+    # — the launch hook (`hooks/async-launch-detect.sh`), `worker-heartbeat.sh`,
+    # `declare-wait.sh` and `declare-no-wait.sh` — writes
+    # `heartbeat/$window.json`, and `_bookkeeping.sh` declares `heartbeat/{w}`
+    # part of the RAW `{w}` subtree. `_orphan_async.sh` reads it through
+    # `wk_encode`, which agrees only inside the pass-through alphabet; there,
+    # the WATCHER is the one reading a file nobody writes. Encoding here would
+    # copy that divergence, and for a name outside the alphabet would find no
+    # heartbeat and fall back to the bare TSV (your-org/nexus-code#1921).
+    local tsv="$STATE_DIR/orphan-async-state.tsv" row tsv_waits="" waits="" tok
+    local hb="$STATE_DIR/heartbeat/$window.json" hb_waits="" hb_dismissed="" sources=""
+    local hb_auth=0
     if [[ -f "$tsv" ]]; then
         row=$(awk -F'\t' -v w="$window" '$1 == w { print; exit }' "$tsv" 2>/dev/null) || row=""
-        if [[ -n "$row" ]]; then waits=$(printf '%s' "$row" | cut -f2); sources="$tsv"; fi
+        if [[ -n "$row" ]]; then tsv_waits=$(printf '%s' "$row" | cut -f2); sources="$tsv"; fi
     fi
     if [[ -f "$hb" ]]; then
         if ! command -v jq >/dev/null 2>&1; then
@@ -11890,14 +12801,71 @@ _wrapup_async_preflight() {
             printf 'ng wrap-up: REFUSED — %s exists but does not parse; nothing was cleared (your-org/nexus-code#1181, same fail-closed rule as declare-no-wait rc 5).\n' "$hb" >&2
             return 1
         fi
-        if [[ -n "$hb_waits" ]]; then waits="${waits:+$waits,}$hb_waits"; sources="${sources:+$sources, }$hb"; fi
+        # The lifted record. Read SEPARATELY, so a malformed dismissed_waits
+        # costs only the authority (hb_auth stays 0, the TSV is taken whole,
+        # as before #1921) and never turns a pass into a refusal or back.
+        if hb_dismissed=$(jq -r '(.dismissed_waits // []) | map("\(.kind):\(.id)") | join(",")' "$hb" 2>/dev/null); then
+            hb_auth=1
+        else
+            hb_dismissed=""
+        fi
+        if [[ -n "$hb_waits" ]]; then waits="$hb_waits"; sources="${sources:+$sources, }$hb"; fi
+    fi
+    if [[ -n "$tsv_waits" ]]; then
+        if (( hb_auth )); then
+            local -a _aw_tsv=() _aw_live=() _aw_lifted=()
+            local _aw_in _aw_pfx _aw_k _aw_cov _aw_kept=0
+            IFS=, read -r -a _aw_tsv <<< "$tsv_waits"
+            IFS=, read -r -a _aw_live <<< "$hb_waits"
+            IFS=, read -r -a _aw_lifted <<< "$hb_dismissed"
+            for tok in ${_aw_tsv[@]+"${_aw_tsv[@]}"}; do
+                [[ -n "$tok" ]] || continue
+                # (1) positively lifted, and not live again.
+                _aw_in=0
+                for _aw_k in ${_aw_lifted[@]+"${_aw_lifted[@]}"}; do
+                    [[ "$_aw_k" == "$tok" ]] && { _aw_in=1; break; }
+                done
+                if (( _aw_in )); then
+                    for _aw_k in ${_aw_live[@]+"${_aw_live[@]}"}; do
+                        [[ "$_aw_k" == "$tok" ]] && { _aw_in=0; break; }
+                    done
+                fi
+                (( _aw_in )) && continue
+                # (2) a fragment whose prefix begins an id the heartbeat
+                #     lists, live or lifted.
+                if [[ "$tok" != *:* || "$tok" == *"…"* ]]; then
+                    _aw_pfx="${tok%%…*}"
+                    _aw_cov=0
+                    for _aw_k in ${_aw_live[@]+"${_aw_live[@]}"} ${_aw_lifted[@]+"${_aw_lifted[@]}"}; do
+                        [[ -n "$_aw_k" && "${_aw_k:0:${#_aw_pfx}}" == "$_aw_pfx" ]] && { _aw_cov=1; break; }
+                    done
+                    (( _aw_cov )) && continue
+                fi
+                # No positive evidence: the token stays, and refuses below.
+                waits="${waits:+$waits,}$tok"
+                _aw_kept=1
+            done
+            # Name the TSV as a source only if it still contributes a token.
+            if (( ! _aw_kept )); then sources="${sources#"$tsv"}"; sources="${sources#, }"; fi
+        else
+            waits="${tsv_waits}${waits:+,$waits}"
+        fi
     fi
     [[ -n "$waits" ]] || return 0
     local -a refuse=() warn=() seen=()
+    local _aw_dup _aw_s
     local IFS=,
     for tok in $waits; do
         [[ -n "$tok" ]] || continue
-        case " ${seen[*]:-} " in *" $tok "*) continue;; esac; seen+=("$tok")
+        # Dedup by ELEMENT, not by `${seen[*]}`: under the `local IFS=,`
+        # above, `[*]` joins with a COMMA, so the old `" ${seen[*]} "` match
+        # found a repeat only while `seen` held one entry — a token the TSV
+        # and the heartbeat both carry was counted and printed twice from the
+        # second wait on (your-org/nexus-code#1921, found by its case (ii)).
+        _aw_dup=0
+        for _aw_s in ${seen[@]+"${seen[@]}"}; do [[ "$_aw_s" == "$tok" ]] && { _aw_dup=1; break; }; done
+        (( _aw_dup )) && continue
+        seen+=("$tok")
         if [[ "$tok" != *:* || "$tok" == *"…"* ]]; then refuse+=("$tok (unparseable/truncated — cannot vouch for it)")
         elif [[ "${tok#*:}" == syn-* ]]; then warn+=("$tok")
         else refuse+=("$tok")
@@ -11921,6 +12889,8 @@ _wrapup_async_preflight() {
             printf 'ng wrap-up: REFUSED — %d unsettled async wait(s) with a real handle are on record for window %s:\n' "${#refuse[@]}" "$window"
             for tok in "${refuse[@]}"; do printf '    %s\n' "$tok"; done
             printf '  source: %s\n' "$sources"
+            printf '  The FULL outstanding ids, each with its settle command, are listed by:\n'
+            printf '    monitor/declare-no-wait.sh --outstanding\n'
             printf '  These are ANSWERABLE, and you still have the context to answer them. For each:\n'
             printf '    asyncrun:<id>  ->  monitor/async-run.sh --status-line <id>   (retained rc: terminal/died/running)\n'
             printf '    slurm:<jobid>  ->  sacct -j <jobid> --format=State,ExitCode\n'
@@ -12529,12 +13499,23 @@ _need_val() {
     # it at 1 would replace the two-script split #990 reports with a two-BRANCH
     # split inside one helper, which is harder to see and no more correct.
     [[ -n "${3:-}" ]] || _die_usage "$1 requires a non-empty value"
+    # `--not-a-flag`: a value that is a free-text REASON, recorded as the
+    # justification for an opt-out. `ng pr merge 12 --no-verify-ci --squash`
+    # took `--squash` as the reason and merged unverified (#1893 S5): the
+    # opt-out's audit row then names a flag, not a why. Refuse a value that
+    # starts with `-` or holds no word character.
+    if [[ "${4:-}" == "--not-a-flag" ]]; then
+        [[ "$3" != -* ]] \
+            || _die_usage "$1 needs a REASON, got '$3', which reads as a flag. Quote a sentence: $1 \"<why CI need not be checked>\""
+        [[ "$3" =~ [[:alnum:]] ]] || _die_usage "$1 needs a REASON with words in it, got '$3'"
+    fi
 }
 
 cmd_pr_merge() {
     _help_check "$@"
     local n=""
     local method="squash" delete_branch=0 repo_arg="" pin_sha="" pin_base="" verify_base=0
+    local verify_ci=1 verify_ci_flag=0 no_verify_reason=""
     _argloop_prev_20=-1; while (( $# > 0 )); do (( $# != _argloop_prev_20 )) || _argloop_stuck "$1"; _argloop_prev_20=$#
         case "$1" in
             --squash) method="squash"; shift ;;
@@ -12547,6 +13528,13 @@ cmd_pr_merge() {
             --sha)    _need_val --sha "$#" "${2:-}"; pin_sha="$2"; shift 2 ;;
             --base-sha) _need_val --base-sha "$#" "${2:-}"; pin_base="$2"; shift 2 ;;
             --verify-base) verify_base=1; shift ;;
+            # `--verify-ci` is the DEFAULT since your-org/nexus-code#1889 and is
+            # still accepted, so a caller written for the opt-in form keeps
+            # working. The opt-out takes a REASON and is written to the action
+            # log before the PUT; an opt-out nobody can find later is the
+            # unguarded bare merge #1889 removed, under another name.
+            --verify-ci) verify_ci_flag=1; shift ;;
+            --no-verify-ci) _need_val --no-verify-ci "$#" "${2:-}" --not-a-flag; verify_ci=0; no_verify_reason="$2"; shift 2 ;;
             --delete-branch) delete_branch=1; shift ;;
             --repo)   _need_val --repo "$#" "${2:-}"; repo_arg="$2"; shift 2 ;;
             --*) die "unknown flag: $(_arg_excerpt "$1")" ;;
@@ -12555,12 +13543,49 @@ cmd_pr_merge() {
                 shift ;;
         esac
     done
-    [[ -n "$n" ]] || die "usage: ng pr merge <n> [--repo <owner/name>] [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--delete-branch]"
+    [[ -n "$n" ]] || die "usage: ng pr merge <n> [--repo <owner/name>] [--squash|--merge|--rebase] [--sha <verified-head>] [--base-sha <verified-base>|--verify-base] [--verify-ci|--no-verify-ci <reason>] [--delete-branch]"
     local head_ref head_sha sha target pr_json verify_sha body resp err_txt err_tmp
+    (( verify_ci_flag == 1 && verify_ci == 0 )) \
+        && _die_usage "pr merge: --verify-ci and --no-verify-ci contradict each other; pass one"
     target=$(_resolve_repo write "$repo_arg") || exit $?
     pr_json=$(api "/repos/$target/pulls/$n" 2>/dev/null)
     head_ref=$(jq -r '.head.ref // empty' <<<"$pr_json")
     head_sha=$(jq -r '.head.sha // empty' <<<"$pr_json")
+    # `--verify-ci` (your-org/nexus-code#1885 item 11). `gh pr checks` is NOT a
+    # CI verdict here: after a PR body edit it returned rc 0 on #1883 while the
+    # `tests` run at the same head was still in_progress, because the `edited`
+    # run is fully skipped and newest. So the merge asks the merge-path reader,
+    # `ng ci-attempts <n>`, which reads EVERY run at the head sha, and refuses
+    # on any exit but 0 — still running (3), a missing or unconcluded verdict
+    # (4), a red (5), a replaced red (6), conflicted (7), ungated (8), a stale
+    # or divergent merge ref (9, 10), or could-not-look (2). Re-asked HERE,
+    # just before the PUT, for the same reason `--verify-base` is: a verdict
+    # carried from earlier is a verdict about earlier. A head that moves after
+    # this check still fails the pinned PUT (409).
+    #
+    # THE DEFAULT, NOT AN OPT-IN (your-org/nexus-code#1889 F1). Shipped opt-in,
+    # it protected only the callers who remembered the flag, so a bare
+    # `ng pr merge` was still exposed to the exact #1883 shadow it was built
+    # for. Opting out takes `--no-verify-ci <reason>`, and the reason is written
+    # to the action log BEFORE the PUT: if that write fails the merge is
+    # refused, because the order that fails LOUD is record-then-merge.
+    # NG_CI_ATTEMPTS_CMD is a TEST seam (test-ng-pr.sh) for the script path.
+    if (( verify_ci == 1 )); then
+        local _vc_cmd _vc_out _vc_rc=0
+        _vc_cmd="${NG_CI_ATTEMPTS_CMD:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ci-head-attempts.sh}"
+        [[ -r "$_vc_cmd" ]] || die "pr merge REFUSED: CI verification is the default and $_vc_cmd is missing, so CI could not be checked. Refusing rather than merging on an unchecked head. To merge anyway, pass --no-verify-ci <reason>; it is recorded."
+        _vc_out=$(bash "$_vc_cmd" "$n" --repo "$target" 2>&1) || _vc_rc=$?
+        if (( _vc_rc != 0 )); then
+            die "pr merge REFUSED by --verify-ci (the default): \`ng ci-attempts $n\` exited $_vc_rc — $(grep -m1 -E '^(VERDICT|NO-VERDICT|ci-attempts:)' <<<"$_vc_out" || printf 'no verdict line'). A merge needs every non-skipped run at the head completed \`success\` and the expected bands present; \`gh pr checks\` cannot say that (#1885). Read the whole verdict: ng ci-attempts $n. To merge anyway, pass --no-verify-ci <reason>; it is recorded. A PR to dev runs no CI (base main only, since 2026-11-19): merge it with --no-verify-ci \"<local job id + result>\"."
+        fi
+        echo "ng: --verify-ci CLEARED — \`ng ci-attempts $n\` exited 0" >&2
+    else
+        ( cmd_log_action "${NEXUS_WORKER_WINDOW:-${USER:-unknown}}" --event pr-merge-no-verify-ci \
+            --extra "repo=$target" --extra "pr=$n" --extra "head=${pin_sha:-$head_sha}" \
+            --extra "reason=$no_verify_reason" ) \
+            || die "pr merge REFUSED: --no-verify-ci could not be recorded in $STATE_DIR/action-log.jsonl, and an opt-out nobody can find later is not an audited one. Fix the state dir, or verify CI instead."
+        echo "ng: --no-verify-ci — CI was NOT verified for $target#$n; recorded in the action log with reason: $no_verify_reason" >&2
+    fi
     # `--verify-base` — the sha-free form, and the one to reach for
     # (your-org/nexus-code#880). `--base-sha` makes the CALLER carry a sha from
     # whenever `ci-attempts` last ran; measured, the window between that verdict
@@ -14020,7 +15045,7 @@ cmd_log_action() {
         [[ -n "$k" ]] || continue
         json=$(jq -c --arg k "$k" --arg v "$v" '. + {($k): $v}' <<<"$json")
     done
-    printf '%s\n' "$json" >> "$log_file"
+    nexus_ro_retry --label action-log "${log_file%/*}" _ng_append_line "$log_file" "$json"
 }
 
 # Manual emit-suppression — the orchestrator's backup lever for when the
@@ -15052,7 +16077,7 @@ cmd_nexus_identity() {
 # `ng skeptic <subcommand> ...` — thin delegator to
 # monitor/skeptic-channel.sh (the worker↔skeptic comms channel + nudge).
 # Gives the skeptic protocol a discoverable home on the `ng` surface:
-#   ng skeptic ask          <task> <slug> ...  (skeptic writes a request)
+#   ng skeptic ask          <task> <slug> ...  (any chain member writes a request to <task>)
 #   ng skeptic await        <task>             (WORKER blocks for *.open.md,
 #                                               acks → .ack.md, exits 0;
 #                                               DONE → exit 10; timeout → 4)
@@ -15147,6 +16172,8 @@ _facade() {
 }
 # orchestrator: synchronous go/no-go gate before tmux kill-window
 cmd_retire_preflight() { _facade retire-preflight.sh "$@"; }
+# count scan-rule matches before printing any of a file (#2143)
+cmd_scan_print() { _facade scan-print.sh "$@"; }
 
 # the obligation ledger: who OWES whom (your-org/nexus-code#845)
 #     ng obligation open   --debtor W --creditor W [--kind K] [--round N] [--detail T]
@@ -15156,6 +16183,37 @@ cmd_retire_preflight() { _facade retire-preflight.sh "$@"; }
 # `pairs` is the "who is waiting on whom" view; `gate <window>` is the
 # predicate retire-preflight check 1d consumes.
 cmd_obligation() { _facade obligations.sh "$@"; }
+
+# ng exception clear <window> <kind> --reason "<why>"
+# Clears one --declare-exception row (ng wrap-up) so retire-preflight stops
+# refusing the window on it. The reason is mandatory and goes in the action log.
+cmd_exception() {
+    _help_check "$@"
+    local sub="${1:-}" window="${2:-}" kind="${3:-}" reason="" f t
+    [[ "$sub" == clear && -n "$window" && -n "$kind" ]] || die "usage: ng exception clear <window> <fanout|async|disposition> --reason \"<why>\""
+    shift 3
+    _argloop_prev_ex=-1; while (( $# > 0 )); do (( $# != _argloop_prev_ex )) || _argloop_stuck "$1"; _argloop_prev_ex=$#
+        case "$1" in
+            --reason) _need_val --reason "$#" "${2:-}"; reason="$2"; shift 2 ;;
+            *) die "exception: unknown argument $(_arg_excerpt "$1")" ;;
+        esac
+    done
+    [[ -n "$reason" ]] || die "exception clear: --reason is required"
+    # Orchestrator/operator only, like `ng skeptic resolve`: a worker may declare, never clear.
+    if [[ -n "${NEXUS_WORKER_WINDOW:-}" ]]; then
+        printf 'exception clear: an ORCHESTRATOR/OPERATOR verb, invoked from a worker session (NEXUS_WORKER_WINDOW=%s). A worker may declare an exception but not clear it; ask the orchestrator.\n' "$NEXUS_WORKER_WINDOW" >&2
+        return 1
+    fi
+    f="$STATE_DIR/declared-exceptions/$(wk_encode "$window").tsv"
+    [[ -f "$f" ]] && awk -F'\t' -v k="$kind" '$1 == k { f=1 } END { exit !f }' "$f" \
+        || die "exception clear: no declared '$kind' exception on record for window $window"
+    t=$(mktemp "$f.XXXXXX") || die "exception clear: cannot write $f"
+    awk -F'\t' -v k="$kind" '$1 != k' "$f" > "$t" && mv -f "$t" "$f" || { rm -f "$t"; die "exception clear: update of $f failed"; }
+    [[ -s "$f" ]] || rm -f "$f"
+    local _ex_actor; _ex_actor=$(_report_tmux_window 2>/dev/null) || _ex_actor=""
+    cmd_log_action "${_ex_actor:-operator}" --event exception-cleared --note "$reason" --extra "window=$window" --extra "kind=$kind"
+    printf 'exception clear: %s/%s cleared (%s)\n' "$window" "$kind" "$reason"
+}
 
 # ng retire-window <window> [--reason <text>] [--dry-run] [--keep-window] [--assume-absent]
 #
@@ -15454,14 +16512,23 @@ cmd_retire_window() {
 
     # Step 4 — VERIFY. The point of the verb.
     local leftover; leftover=$(bk_state_refs_window "$STATE_DIR" "$window")
+    # The watcher may append a row for this window while the prune runs and clear
+    # it on its next cycle: look once more after 2 s before reporting it
+    # (your-org/nexus-code#2076).
+    if [[ -n "$leftover" ]]; then sleep 2; leftover=$(bk_state_refs_window "$STATE_DIR" "$window"); fi
     ( cmd_log_action monitor --event window-close \
         --extra "window=$window" \
         --extra "reason=${reason:-retire-window}" ) 2>/dev/null || true
     if [[ -n "$leftover" ]]; then
         echo "ng retire-window: PRUNE INCOMPLETE — these surfaces still reference '$window':" >&2
         printf '%s\n' "$leftover" | sed 's/^/  /' >&2
-        echo "  Each will keep resurfacing the dead window in watcher emits. Fix before" >&2
-        echo "  treating this window as retired." >&2
+        echo "  Each will keep resurfacing the dead window in watcher emits. Still present" >&2
+        echo "  2 s after the prune; a watcher write may be the cause: re-run the verb once." >&2
+        # The same verdict on stdout, where a caller reading only stdout sees
+        # the half-finished teardown (#2084).
+        local _rw_k="not killed"; (( keep == 0 )) && [[ -n "$wid" ]] && _rw_k=KILLED
+        printf 'retire-window: %s %s; prune incomplete: %s; re-run the verb once\n' \
+            "$window" "$_rw_k" "$(printf '%s\n' "$leftover" | sed 's/^[[:space:]]*//' | paste -sd, -)"
         return 1
     fi
     # Step 5 — THE MANIFEST-INDEPENDENT SCAN (your-org/nexus-code#1101, skeptic
@@ -15502,6 +16569,7 @@ cmd_retire_window() {
         local _unman_n; _unman_n=$(printf '%s\n' "$unmanifested" | grep -c .)
         printf 'retire-window: %s retired; %d manifested surface(s) pruned and verified clear; unmanifested=%d (NOT pruned, NOT verified — see stderr).\n' \
             "$window" "${#BK_RETIRE_SURFACES[@]}" "$_unman_n"
+        printf '%s\n' "$unmanifested" | sed 's/^unmanifested\t/  unmanifested: /'   # on stdout too (#2084)
         printf 'retire-window: NOT COVERED BY THIS VERB — %d state reference(s) name '"'"'%s'"'"' and are NOT in\n' \
             "$_unman_n" "$window" >&2
         printf '  BK_RETIRE_SURFACES, so they were neither pruned nor verified:\n' >&2
@@ -15645,7 +16713,7 @@ cmd_decision_ack() {
     local t tomb acked=0
     for t in "${targets[@]}"; do
         tomb="${t%.json}.handled.json"
-        mv -f "$t" "$tomb" 2>/dev/null || true
+        nexus_ro_retry --label decision-ack "${t%/*}" mv -f "$t" "$tomb" 2>/dev/null || true
         if [[ -f "$tomb" && ! -f "$t" ]]; then
             acked=$(( acked + 1 ))
             printf 'decision-ack: %s → %s\n' "$(basename "$t")" "$(basename "$tomb")"
@@ -15729,12 +16797,18 @@ cmd_decision_answer() {
     mkdir -p "$dir/answers" || die "decision-answer: cannot create $dir/answers"
     local ans="$dir/answers/$window.$fp.json" tmp
     tmp="$ans.tmp.$$"
-    jq -n --arg fp "$fp" --arg nonce "$nonce" --arg d "$decision" --arg r "$reason" \
-          --arg bw "${by_window:-unknown}" --arg bs "${CLAUDE_CODE_SESSION_ID:-unknown}" \
-          --arg bp "${TMUX_PANE:-unknown}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-          '{fingerprint:$fp, nonce:$nonce, decision:$d, reason:$r, ts:$ts,
-            answered_by_window:$bw, answered_by_session:$bs, answered_by_pane:$bp}' > "$tmp" \
-        && mv "$tmp" "$ans" || { rm -f "$tmp"; die "decision-answer: FAILED to write $ans"; }
+    # tmp + mv as ONE retried unit (your-org/nexus-code#1905): a blip fails the
+    # create, so nothing half-written is ever renamed into place.
+    _da_write() {
+        jq -n --arg fp "$fp" --arg nonce "$nonce" --arg d "$decision" --arg r "$reason" \
+              --arg bw "${by_window:-unknown}" --arg bs "${CLAUDE_CODE_SESSION_ID:-unknown}" \
+              --arg bp "${TMUX_PANE:-unknown}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{fingerprint:$fp, nonce:$nonce, decision:$d, reason:$r, ts:$ts,
+                answered_by_window:$bw, answered_by_session:$bs, answered_by_pane:$bp}' > "$tmp" \
+            && mv "$tmp" "$ans"
+    }
+    nexus_ro_retry --label decision-answer "$dir/answers" _da_write \
+        || { rm -f "$tmp"; die "decision-answer: FAILED to write $ans"; }
     local left; left=$(( $(jq -r '.deadline_epoch // 0' "$req" 2>/dev/null) - $(date +%s) ))
     printf 'decision-answer: %s written for %s.%s (%ss left before the worker hook denies on timeout). The hook confirms the outcome in dangerous-rm-decisions.tsv.\n' \
         "$decision" "$window" "$fp" "$left"
@@ -15768,6 +16842,15 @@ cmd_write_probe()      { _facade write-probe.sh      "$@"; }
 # operator / orchestrator, after an install or restart: one read-only row per
 # setup check (cc, gh, config, transcripts); UNKNOWN is never PASS (#1722)
 cmd_doctor()           { _facade doctor.sh           "$@"; }
+# worker, BEFORE sbatch: the notice desk's mechanical checklist for one sbatch
+# script; exit 0 only for PASS small=yes, which under DESK-TRIM r1 replaces the
+# desk notice for a small job (#1997). Config: monitor/job-precheck.conf.example.
+cmd_job_precheck()     { _facade job-precheck        "$@"; }
+# worker, WRITING a Slurm job: the standard template (PIPELINE-r1 §1, §3; #509). The
+# generator writes every floor element; the lane writes only its STEPS block; --check
+# re-renders the floor from the script's header and compares bytes. Docs:
+# docs/reference/job-template.md.
+cmd_job_new()          { _facade job-new             "$@"; }
 # any agent, during a read-only/full-disk incident: is the tree writable, per
 # surface, and HOW is it failing (EROFS/ENOSPC/EACCES/HANG/MISSING) (#1724).
 # `status` (#1724 remainder) reads the watcher's degraded status file (kept
@@ -15864,6 +16947,13 @@ Task lifecycle & reports:
                                  exit 1 when any surface is not OK (#1724)
   doctor [--quiet]               read-only setup check: cc / gh / config /
                                  transcripts, PASS|WARN|FAIL|UNKNOWN (#1722)
+  job-precheck <sbatch> [--sbatch-args "…"]  BEFORE sbatch: the desk's mechanical
+                                 checklist; exit 0 = PASS small=yes (no desk notice),
+                                 10 FAIL, 11 PASS small=no, 70 error (#1997)
+  job-new <mode> …               WRITING a Slurm job (modes: new, --check, manifest,
+                                 --check-manifest): the
+                                 standard template; the lane writes STEPS only; --check
+                                 verifies the floor byte for byte; 0 PASS, 10 FAIL (#509)
   degraded status                the watcher's degraded-mode status (kept outside
                                  the tree: its notes, errno, delivery) + a probe
   degraded enter|exit            relocate the delivery ledger + request inbox out
@@ -15880,6 +16970,7 @@ Window & worker ops:
   pane-state <window-index>      classify a worker pane
   paste-followup <window>        canonical follow-up paste into a window
   retire-preflight <window>      synchronous go/no-go gate before kill
+  scan-print <pat> <file> [N[,M]] print a file only at a zero scan-rule count
   retire-window <window>         preflight + kill + prune every state surface + verify
   obligation <sub>               the who-owes-whom ledger: open|settle|list|
                                  state|show|gate|pairs. `pairs` shows every live
@@ -16007,6 +17098,7 @@ main() {
         show)           cmd_show          "$@" ;;
         upload)         cmd_upload        "$@" ;;
         wrap-up)        _cmd_wrap_up_recorded "$@" ;;
+        exception)      cmd_exception     "$@" ;;
         report-init)    cmd_report_init   "$@" ;;
         report-check)   cmd_report_check  "$@" ;;
         report-grep)    cmd_report_grep   "$@" ;;
@@ -16035,6 +17127,7 @@ main() {
         request)               cmd_request               "$@" ;;
         remote)                cmd_remote                "$@" ;;
         retire-preflight)      cmd_retire_preflight      "$@" ;;
+        scan-print)            cmd_scan_print            "$@" ;;
         obligation)            cmd_obligation            "$@" ;;
         retire-window)         cmd_retire_window         "$@" ;;
         decision-ack)          cmd_decision_ack          "$@" ;;
@@ -16048,6 +17141,8 @@ main() {
         write-probe)           cmd_write_probe           "$@" ;;
         degraded)              cmd_degraded              "$@" ;;
         doctor)                cmd_doctor                "$@" ;;
+        job-precheck)          cmd_job_precheck          "$@" ;;
+        job-new)               cmd_job_new               "$@" ;;
         declare-wait)          cmd_declare_wait          "$@" ;;
         declare-no-wait)       cmd_declare_no_wait       "$@" ;;
         paste-followup)        cmd_paste_followup        "$@" ;;

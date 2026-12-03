@@ -121,6 +121,13 @@ REAL_GREP=$(type -P grep) || REAL_GREP=/bin/grep
 SOCK="ps643-test-$$"
 SESSION="t643"
 TT=$(mktemp -d)
+# The real pane-state.sh writes its shadow log under the CONFIGURED state dir
+# (NEXUS_STATE_DIR, else $NEXUS_ROOT/monitor/.state). This suite configures one
+# of its own, so it never reaches the root it inherited: the decoy gate's, or
+# the real nexus (your-org/nexus-code#2150; the writer's path is pinned in
+# test-pane-state-shadow.sh L6-L8).
+PS_STATE=$(mktemp -d)
+export NEXUS_STATE_DIR="$PS_STATE"
 tx() { env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$TT" "$REAL_TMUX" -L "$SOCK" "$@"; }
 
 # A tmux shim pinned to the private socket, front of PATH for pane-state.sh
@@ -136,7 +143,7 @@ chmod +x "$SHIMDIR/tmux"
 cleanup() {
     # Scoped by -L: this can only ever reach the private socket.
     tx kill-server 2>/dev/null
-    rm -rf "$TT" "$SHIMDIR"
+    rm -rf "$TT" "$SHIMDIR" "$PS_STATE"
 }
 trap cleanup EXIT
 
@@ -204,16 +211,29 @@ ps_state_blind() {  # ps_state_blind <blind-dir> <window-index>
 #
 # So: a longer budget, and an explicit line when it is exhausted.
 settle_childless() {  # settle_childless <pane-pid> <label>
-    local pp="$1" label="$2" i
-    for i in $(seq 1 30); do
+    # SETTLED ON STABILITY, NOT ON ONE SAMPLE (your-org/nexus-code#1941). A
+    # freshly created pane's shell that has not yet FORKED its startup children
+    # is childless too, so the first empty `pgrep -P` used to count as settled:
+    # gate 2 logged "settled childless after 0s" and pane-state.sh then saw a
+    # child appear mid-probe and (correctly) refused `absent`. Settled now means
+    # childless in 3 CONSECUTIVE samples 0.5 s apart; any child resets the run.
+    # Same 30 s budget, and a green run pays 1 s more than before.
+    local pp="$1" label="$2" i run=0 need=3
+    for i in $(seq 1 60); do
         if [[ -n "$pp" ]] && [[ -z "$(pgrep -P "$pp" 2>/dev/null)" ]]; then
-            # HOW LONG it took is printed on SUCCESS too (#1317): a settle that
-            # took 27 of its 30 s is one loaded run from a false red, and until
-            # it lapsed nothing said so.
-            printf '  note: %s settled childless after %ds of 30\n' "$label" "$(( i - 1 ))"
-            return 0
+            run=$(( run + 1 ))
+            if (( run >= need )); then
+                # HOW LONG it took is printed on SUCCESS too (#1317): a settle that
+                # took 27 of its 30 s is one loaded run from a false red, and until
+                # it lapsed nothing said so.
+                printf '  note: %s settled childless (%d consecutive samples) after %ss of 30\n' \
+                    "$label" "$need" "$(( (i - 1) / 2 )).$(( (i - 1) % 2 * 5 ))"
+                return 0
+            fi
+        else
+            run=0
         fi
-        sleep 1
+        sleep 0.5
     done
     printf '  NOTE: %s did not settle childless within 30s — a failure just below is the FIXTURE, not the classifier (still alive: %s)\n' \
         "$label" "$(pgrep -P "$pp" 2>/dev/null | tr '\n' ' ')" >&2
@@ -476,7 +496,7 @@ fi
 # `unknown` and a blind one must not say something STRONGER than that.
 
 BLIND=$(mktemp -d)
-trap 'tx kill-server 2>/dev/null; rm -rf "$TT" "$SHIMDIR" "$BLIND"' EXIT
+trap 'tx kill-server 2>/dev/null; rm -rf "$TT" "$SHIMDIR" "$BLIND" "$PS_STATE"' EXIT
 
 echo '=== a blinded process view must not authorise a kill ==='
 tx new-window -d -n blind777 "bash -c 'sleep 300; read -r _'" >/dev/null 2>&1

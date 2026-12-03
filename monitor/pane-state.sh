@@ -1344,7 +1344,8 @@ _dialog_is_login() {
 #
 # ONE HARNESS ROW CARRIES MODEL TEXT IN THAT SHAPE: the live SPINNER, whose
 # verb slot shows the in-progress todo's activeForm in the glyph's colour
-# (`✢ Re-run ENCODE … (5m 48s · ↓ 15.2k tokens)`, busy-encode-win5.ansi). A
+# (`✢ Re-run the batch check … (5m 48s · ↓ 15.2k tokens)`,
+# busy-spinner-todo-shells-synthetic.ansi). A
 # todo titled `Login expired detector fix` would match, so a row carrying the
 # live-spinner suffix — `…` then `(`, a token counter, or `esc to interrupt` —
 # is refused. The retry row is NOT refused by it: its suffix is ` · Retrying`,
@@ -1653,7 +1654,68 @@ _bottom_rows() {
 # #1143 defect this PR is about, and it bit immediately — see the AWK note below.
 # A second definition does not have to DRIFT to be wrong; it only has to be
 # evaluated by a different engine.
-_OVER_LIMIT_BANNER_RE='^[[:space:]]*(● API Error: Request rejected \([0-9]+\)[[:space:]]*·[[:space:]]*)?You.{0,3}ve (hit|reached) your ([[:alnum:]-]+ ){0,2}limit[[:space:]]*(·[[:space:]]*)?resets[[:space:]]+[^[:space:]]'
+#
+# THE 2.1.284+ BLOCK, READ FROM THE PINNED BINARY (your-org/nexus-code#1878).
+# 2.1.302 (sha256 60d7eb7f…) composes the headline as
+# `You've hit your ${noun}${suffix}` and wraps the block in the component
+# that paints the dim `  ⎿ ` prefix (a NBSP or spaces after it; a real 2.1.302
+# capture of the same component shows `  ⎿  `). Two consequences, both measured
+# misses against the regex this replaces:
+#   1. the LEAD-IN may be that glyph: `  ⎿  You've hit your session limit · …`;
+#   2. the spend, org and team-budget forms put clauses between the noun and the
+#      reset: `You've hit your monthly spend limit · your session limit resets
+#      3pm` and `You've hit your team's shared budget · raise it at <url> ·
+#      your session limit resets 3pm`.
+# Both are admitted, and nothing else moves: the glyph must be followed by
+# whitespace only (a tool result that quotes the banner after other text stays
+# rejected), and the long form still ends in `· your <x> limit resets <time>`
+# on the SAME row. A form with no reset at all (`You've reached your Fable
+# limit.`) still does not match: there is no reset to hold until, and the
+# StopFailure stamp route covers it. RESIDUAL, accepted: a tool result whose
+# FIRST line is the exact banner paints the same glyph and the same text, and
+# reads `over-limit`; that direction holds a pane, never kills one.
+#
+# THE REST OF THE BINARY'S OWN SUSPENSION LIST (your-org/nexus-code#1889 F3).
+# 2.1.302 classifies a 429 as a usage suspension when its text STARTS WITH one
+# of twelve prefixes (`G$r` in that build, read from the binary). The pattern
+# above saw only the `You've hit your … resets` members, so three forms that DO
+# carry a reset, and every form without one, read `idle` on a pane without the
+# StopFailure stamp (that stamp keys on `error == "rate_limit"`, which all of
+# them carry, so a pane WITH the hook was already covered). Now admitted:
+#   * a noun of up to THREE words that may hold an apostrophe
+#     (`org's monthly usage limit`, `channel's monthly usage limit`), and a
+#     long form whose reset clause is a bare `· resets X`;
+#   * `You're out of usage credits · resets X`;
+#   * the no-reset suspensions: `Your org is out of usage · …`, `Your seat type
+#     doesn't include [extra ]usage[ credits]`, `You're out of usage credits`
+#     and `… extra usage`, `Your usage allocation has been disabled by your
+#     admin`, `Your group's usage limit is set to $0`, and `You've hit your
+#     team's shared budget` with no reset. These are anchored at END OF ROW
+#     (an optional `· <clause>` allowed), so prose that merely continues after
+#     the phrase is rejected; the hold falls back as `reset_at=unknown` does.
+# Deliberately NOT admitted: the per-MODEL blocks (`<Model> requires usage
+# credits.`, `… /model to switch models.`, `You've reached your Fable limit.`).
+# Switching models continues that session, so holding the pane is a policy
+# call this fix does not make. RESIDUAL: a no-reset form WRAPPED across rows
+# at a narrow width fails the end-of-row anchor and reads as before.
+_OL_LEAD='^[[:space:]]*(⎿([[:space:]]| )*|● API Error: Request rejected \([0-9]+\)[[:space:]]*·[[:space:]]*)?'
+_OL_NOUN="([[:alnum:]'’-]+ ){0,3}limit"
+_OL_HIT="You.{0,3}ve (hit|reached) your (${_OL_NOUN}[[:space:]]*(·[[:space:]]*)?|[^[:cntrl:]]{1,200}·[[:space:]]*(your ${_OL_NOUN}[[:space:]]+)?)resets[[:space:]]+[^[:space:]]"
+_OL_CREDITS='You.{0,3}re out of usage credits[[:space:]]*·[[:space:]]*resets[[:space:]]+[^[:space:]]'
+_OL_NORESET='(Your org is out of usage[[:space:]]*·[[:space:]]*(add funds to continue|contact your admin)|Your seat type doesn.{0,3}t include (extra )?usage( credits)?|You.{0,3}re out of (usage credits|extra usage)|Your usage allocation has been disabled by your admin|Your group.{0,3}s usage limit is set to \$0|You.{0,3}ve hit your team.{0,3}s (shared|pooled group) budget)([[:space:]]*·[[:space:]]*[^[:cntrl:]]{0,200})?[[:space:]]*$'
+# THE RESET-LESS HEADLINE (your-org/nexus-code#1893 S1b). 2.1.303 builds the
+# headline in `function lt(e,r,n,s){let h=s?.progressSavedSuffix?" · progress
+# saved":"";return\`You've hit your ${e}${r}${h}\`}`, and `r` is "" when the 429
+# carries no reset time — so `You've hit your usage limit`, `You've hit your
+# limit` and `You've hit your session limit` reach the pane with nothing after
+# the noun but an optional ` · progress saved`. Every `G$r` prefix starts that
+# way, and the #1891 skeptic measured all three reading `idle` on the text route
+# (idle is kill-allowlisted). Anchored at END OF ROW like `_OL_NORESET`, with the
+# same optional `· <clause>`, so prose that continues after the phrase stays
+# rejected. `hit` only: `lt()` never says `reached`, and `You've reached your
+# Fable limit.` is the per-model block this file deliberately does not hold.
+_OL_HIT_NORESET="You.{0,3}ve hit your ${_OL_NOUN}([[:space:]]*·[[:space:]]*[^[:cntrl:]]{0,200})?[[:space:]]*\$"
+_OVER_LIMIT_BANNER_RE="${_OL_LEAD}(${_OL_HIT}|${_OL_CREDITS}|${_OL_NORESET}|${_OL_HIT_NORESET})"
 
 _detect_over_limit() {
     local plain="$1" bottom
@@ -1788,7 +1850,7 @@ _extract_over_limit_reset() {
 _extract_over_limit_flavour() {
     local plain="$1" bottom raw
     bottom=$(_bottom_rows "$plain" 15)
-    raw=$(grep -oE 'You.{0,3}ve (hit|reached) your ([[:alnum:]-]+ ){0,2}limit' <<<"$bottom" \
+    raw=$(grep -oE "You.{0,3}ve (hit|reached) your ${_OL_NOUN}" <<<"$bottom" \
               | tail -1 \
               | sed -E 's/^You.{0,3}ve (hit|reached) your[[:space:]]*//; s/[[:space:]]*limit$//')
     [[ -n "$raw" ]] || return 1
@@ -2241,7 +2303,7 @@ _pane_retry_attempt() {
         function flush(   l, s) {
             if (head_ok && buf != "") {
                 l = tolower(buf)
-                if (match(l, /retrying in [^\/]*attempt [0-9]+\/[0-9]+/)) {
+                if (match(l, /retrying( in|…|,)[^\/]*attempt [0-9]+\/[0-9]+/)) {
                     s = substr(l, RSTART, RLENGTH)
                     sub(/^.*attempt /, "", s)
                     found = s
@@ -3277,7 +3339,12 @@ _pane_background_shells() {
     # WHAT CAN NEVER BE SKIPPED, because the skip is a KILL-DIRECTION change (a
     # skipped shell cannot hold `working-background`):
     #   * a shell that is a DIRECT child of claude, whatever its session — a
-    #     tool shell, and a genuinely blocked one keeps its WEDGED? flag;
+    #     tool shell, and a genuinely blocked one keeps its WEDGED? flag. The
+    #     ONE exception is a nexus HOOK on its exact argv shape
+    #     (`_pane_cmd_is_nexus_hook`, your-org/nexus-code#1955 item 1, below):
+    #     the harness runs it and bounds it with its own hook timeout, and no
+    #     tool, Monitor or plugin shell in this tree carries that argv (swept
+    #     by the #1957 skeptic);
     #   * a shell under a direct child that LEFT claude's session (a wrapper
     #     that setsid'd) — that is a launched job, not a helper;
     #   * anything at all when this walk has NOT seen claude detach a shell
@@ -3336,6 +3403,27 @@ _pane_background_shells() {
             # #1851: a host helper's shell is skipped WHOLE (header above).
             if [[ "$hf" == m ]] && (( is_shell == 1 && pinbg == 0 && detached_seen == 1 )); then
                 continue
+            fi
+            # #1955 item 1: a nexus HOOK the harness is running right now is
+            # not a background task. It is a direct child of claude and its own
+            # session leader, so it counted as a task-shell ROOT whenever a probe
+            # caught one mid-run, and the slow filer makes them long enough to
+            # catch: a worker window read `bg_cmd=sh:/bin/sh_-c_NEXUS_ROOT/monitor/
+            # worker-heartbeat.sh_user_promp` and was nudged as "waiting on a
+            # background job" (2026-10-24). Skipped WHOLE, like the helper
+            # above, and only on the exact argv shape (_pane_cmd_is_nexus_hook).
+            # KILL DIRECTION, stated: a skipped hook cannot hold
+            # `working-background`. A hook runs inside a turn (the pane reads
+            # busy) or at its end (the worker is idle), and the harness bounds
+            # it with its own hook timeout, so what is lost is at most one
+            # reading during a hook that the harness itself will end.
+            if [[ "$hf" == c ]] && (( is_shell == 1 && pinbg == 0 )); then
+                local _hcmd=""
+                _hcmd=$( { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null | head -c 512)
+                if _pane_cmd_is_nexus_hook "$_hcmd"; then
+                    (( _detached )) && detached_seen=1
+                    continue
+                fi
             fi
             members="${members}${pid}:${starttime:-?} "
             # A background-shell subtree ROOT: a shell directly under claude
@@ -3727,6 +3815,22 @@ _pane_cmd_is_longjob_dispatch() {
 # before or after it (`; make`) refuses, as `_pane_payload_is_pure_wait` does.
 _pane_payload_is_longjob_plugin() {
     local re='^[[:space:]]*bash[[:space:]]+"?[^"[:space:];&|<>()`$]*/longjob-plugin/dispatch\.sh"?[[:space:]]*$'
+    [[ "${1:-}" =~ $re ]]
+}
+
+# _pane_cmd_is_nexus_hook <cmdline> — rc 0 iff the space-joined argv is EXACTLY
+# a nexus hook as Claude Code runs it: `/bin/sh -c $NEXUS_ROOT/monitor/<path>.sh`
+# plus optional plain arguments, the `$NEXUS_ROOT` still LITERAL because the
+# harness hands the settings `command` string to `sh -c` unexpanded. Every hook
+# in monitor/worker-settings.json and monitor/orchestrator-settings.json that
+# runs a script has this shape (measured on the live board: `/bin/sh -c
+# $NEXUS_ROOT/monitor/worker-heartbeat.sh notify`, a direct child of claude,
+# its own session leader — exactly what a detached tool shell looks like).
+# Anything carrying a shell metacharacter, a second command or an expanded
+# path is NOT matched, so a tool shell (`zsh -c source <snapshot> … eval …`)
+# cannot be. your-org/nexus-code#1955 item 1.
+_pane_cmd_is_nexus_hook() {
+    local re='^(/bin/|/usr/bin/)?sh[[:space:]]+-c[[:space:]]+\$NEXUS_ROOT/monitor/[A-Za-z0-9_./-]+\.sh([[:space:]]+[A-Za-z0-9_.=-]+)*[[:space:]]*$'
     [[ "${1:-}" =~ $re ]]
 }
 
@@ -4853,24 +4957,84 @@ else
     # back to the session's active window, returning rc=0 + valid
     # data for the WRONG window. Comparing the resolved index to the
     # requested one catches both modes uniformly.
-    actual_idx=$(tmux display-message -p -t "$win" '#{window_index}' 2>/dev/null)
+    #
+    # ONE display-message for all five fields (your-org/nexus-code#1924): each
+    # tmux call crosses two wrapper scripts, ~1 s apiece at load 85, and these
+    # five were a quarter of a probe's wall time. One call is also one SNAPSHOT,
+    # where five could straddle a window being renamed or a pane exiting. The
+    # delimiter is `|`, never a TAB: in a non-UTF-8 locale with $TMUX unset,
+    # tmux rewrites a tab to `_` (test-tmux-window-resolver.sh F1). The name
+    # goes LAST, so a `|` inside it stays inside it. A reply without all four
+    # delimiters (a failed call, a stub that answers single keys) is discarded
+    # and the five fields are asked one by one, exactly as before. That costs
+    # four more tmux calls, so it is SAID on stderr for a window that does
+    # resolve (skeptic F2 on #1948); an absent window exits 3 as before.
+    #
+    # …AND THE CAPTURE RIDES IN THE SAME CALL (your-org/nexus-code#1953 item 2).
+    # The idle_section profile put 90% of the watcher's sweep in this probe and
+    # about half the probe in its tmux calls, each a full trip through two
+    # wrapper scripts. So the five fields and the capture are ONE tmux
+    # invocation, three commands: the fields behind a per-call nonce, a nonce
+    # END line, the capture. Everything before `<nonce>E` is the field reply —
+    # a name holding `|` or even a newline stays inside it — and everything
+    # after is capture-pane's stdout, byte for byte. The capture keeps its
+    # #788 meaning only because ANY non-zero rc, or a reply this parse does not
+    # recognise, is DISCARDED and the old separate calls run exactly as before:
+    # tmux stops a command list at the first failure, so a combined rc cannot
+    # say WHICH command failed, and the separate calls can.
+    # NEXUS_PS_COMBINED_READ=0 forces the separate calls (the invariance check).
+    actual_idx= win_name= win_active= pane_pid= pane_dead= _ps_dm_ok=0 _ps_cap_done=0
+    _ps_dm=
+    if [[ "${NEXUS_PS_COMBINED_READ:-1}" != 0 ]]; then
+        _ps_nx="NX${RANDOM}${RANDOM}x$$"
+        if _ps_all=$(tmux display-message -p -t "$win" \
+                "${_ps_nx}|#{window_index}|#{window_active}|#{pane_pid}|#{pane_dead}|#{window_name}" \; \
+                display-message -p -t "$win" "${_ps_nx}E" \; \
+                capture-pane -t "$win" -p -e -J -S -25 2>/dev/null); then
+            case "$_ps_all" in
+                "${_ps_nx}|"*$'\n'"${_ps_nx}E"$'\n'*|"${_ps_nx}|"*$'\n'"${_ps_nx}E")
+                    _ps_dm="${_ps_all%%$'\n'"${_ps_nx}E"*}"; _ps_dm="${_ps_dm#"${_ps_nx}|"}"
+                    pane_ansi="${_ps_all#*$'\n'"${_ps_nx}E"}"; pane_ansi="${pane_ansi#$'\n'}"
+                    _ps_cap_done=1 ;;
+            esac
+        fi
+        unset _ps_all _ps_nx
+    fi
+    (( _ps_cap_done )) || _ps_dm=$(tmux display-message -p -t "$win" \
+        '#{window_index}|#{window_active}|#{pane_pid}|#{pane_dead}|#{window_name}' 2>/dev/null) || _ps_dm=
+    if [[ "$_ps_dm" == *'|'*'|'*'|'*'|'* ]]; then
+        actual_idx=${_ps_dm%%|*};  _ps_dm=${_ps_dm#*|}
+        win_active=${_ps_dm%%|*};  _ps_dm=${_ps_dm#*|}
+        pane_pid=${_ps_dm%%|*};    _ps_dm=${_ps_dm#*|}
+        pane_dead=${_ps_dm%%|*};   win_name=${_ps_dm#*|}
+        _ps_dm_ok=1
+    else
+        actual_idx=$(tmux display-message -p -t "$win" '#{window_index}' 2>/dev/null)
+    fi
+    unset _ps_dm
     if [[ -z "$actual_idx" ]] || [[ "$actual_idx" != "$win_index" ]]; then
         echo "pane-state.sh: no such tmux window: ${win_index}" >&2
         exit 3
     fi
-    win_name=$(tmux display-message -p -t "$win" '#{window_name}' 2>/dev/null) || win_name=
-    win_active=$(tmux display-message -p -t "$win" '#{window_active}' 2>/dev/null) || win_active=0
+    if (( ! _ps_dm_ok )); then
+        echo "pane-state.sh: the combined display-message gave no five-field reply for window ${win_index}; reading the fields one by one, the slow path (your-org/nexus-code#1924)" >&2
+        win_name=$(tmux display-message -p -t "$win" '#{window_name}' 2>/dev/null) || win_name=
+        win_active=$(tmux display-message -p -t "$win" '#{window_active}' 2>/dev/null) || win_active=0
+        # Pane pid drives the live-claude check that distinguishes `empty`
+        # from `absent` when no input row matches. `display-message -p -t
+        # <win>` targets the window's active pane.
+        pane_pid=$(tmux display-message -p -t "$win" '#{pane_pid}' 2>/dev/null) || pane_pid=
+        # `#{pane_dead}` is tmux's OWN assertion that the pane process exited
+        # (the pane survives only because `remain-on-exit on`). It is the one
+        # positive, first-party signal of death available here, so the gate
+        # below trusts it ahead of any process-tree inference
+        # (your-org/nexus-code#777).
+        pane_dead=$(tmux display-message -p -t "$win" '#{pane_dead}' 2>/dev/null) || pane_dead=
+    fi
+    # The combined capture stands only beside a PARSED field reply (#1953).
+    _ps_cap_use=0; (( _ps_cap_done && _ps_dm_ok )) && _ps_cap_use=1
+    unset _ps_dm_ok _ps_cap_done
     [[ -z "$win_active" ]] && win_active=0
-    # Pane pid drives the live-claude check that distinguishes `empty`
-    # from `absent` when no input row matches. `display-message -p -t
-    # <win>` targets the window's active pane.
-    pane_pid=$(tmux display-message -p -t "$win" '#{pane_pid}' 2>/dev/null) || pane_pid=
-    # `#{pane_dead}` is tmux's OWN assertion that the pane process exited
-    # (the pane survives only because `remain-on-exit on`). It is the one
-    # positive, first-party signal of death available here, so the gate
-    # below trusts it ahead of any process-tree inference
-    # (your-org/nexus-code#777).
-    pane_dead=$(tmux display-message -p -t "$win" '#{pane_dead}' 2>/dev/null) || pane_dead=
     # -J joins wrapped lines so a multi-line autosuggest renders on one
     # logical row, matching the regexes below.
     #
@@ -4887,12 +5051,15 @@ else
     # One transient failure of one tmux subcommand flipped a healthy worker into
     # the one state that authorises killing it. The rc is now kept so the verdict
     # can say WHICH fact it saw.
-    if pane_ansi=$(tmux capture-pane -t "$win" -p -e -J -S -25 2>/dev/null); then
+    if (( _ps_cap_use )); then
+        pane_capture_ok=1                       # captured by the combined call above
+    elif pane_ansi=$(tmux capture-pane -t "$win" -p -e -J -S -25 2>/dev/null); then
         pane_capture_ok=1
     else
         pane_ansi=
         pane_capture_ok=0
     fi
+    unset _ps_cap_use
 fi
 # Fixture path: no live process to inspect by default, so the pid check
 # is bypassed (callers asserting on `state=empty` against a fixture file
@@ -4907,16 +5074,198 @@ pane_pid="${pane_pid_override:-${pane_pid:-}}"
 # the heartbeat-authoritative busy/blocked fast path (no capture there).
 pane_content_hash=""
 
+# ---- side-by-side log: hook view next to screen view (your-nexus#559) -----
+# Every verdict this script prints is also written, with the state Claude
+# Code's own hook records give (`_hook_view.sh`) and the state the screen
+# gives, to <state-dir>/pane-state-shadow/<YYYY-MM-DD>.tsv. NOTHING here
+# changes stdout, stderr, the exit status or the verdict: it is the evidence
+# for switching the primary source per state
+# (docs/reference/pane-state-sources.md). Read it with
+# monitor/pane-state-shadow-report.sh.
+#
+# COST. The record runs in a DETACHED child (stdio on /dev/null), so no
+# caller waits for it: a probe already costs seconds at load (#1953). On the
+# screen route the screen view is the verdict itself, so nothing is
+# recomputed; only the hook and stamp routes, which printed without reading
+# the screen, run the screen detectors, in that child.
+#
+# Off with NEXUS_PS_SHADOW=0 (run-tests.sh sets it, so suites never write rows
+# into a live state dir). Off in --fixture mode unless NEXUS_PS_SHADOW=1.
+# Every failure (read-only tree, no jq, no state dir) is silent. The shadow
+# dir is created with a plain mkdir, never -p, so a removed state dir is never
+# re-created. Files older than 14 days are pruned when a day's file is started.
+#
+# Columns (tab-separated, no header; the first column names the layout):
+#   v1 epoch window final route hook hook_event hook_age hook_tool
+#      screen input queued agree
+# route : hook (the heartbeat fast path printed it) | stamp (over-limit stamp)
+#         | screen (everything else)
+# screen: blocked | over-limit | busy | idle | typed (operator text in the
+#         box: activity not readable) | noinput | - (no capture / no verdict)
+# agree : 1 | 0 | - (not comparable)
+_ps_route=screen
+if [[ -r "$_PS_SCRIPT_DIR/_hook_view.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "$_PS_SCRIPT_DIR/_hook_view.sh"
+fi
+
+# Prints "<screen> <input> <queued>" from the capture alone (hook and stamp
+# routes only).
+_ps_screen_view() {
+    [[ -n "${pane_ansi:-}" ]] || { echo "- - 0"; return 0; }
+    local plain="${pane_plain:-}" row ln q=0 kind after
+    [[ -n "$plain" ]] || plain=$(printf '%s' "$pane_ansi" | _strip_ansi)
+    if _has_blocked_overlay "$plain"; then echo "blocked - 0"; return 0; fi
+    if _detect_over_limit "$plain"; then
+        after=$(_over_limit_after_banner "$plain")
+        if ! { [[ -n "${after//[[:space:]]/}" ]] \
+               && { _detect_queued_message "$after" \
+                    || _detect_busy "$after" "$(wc -l <<<"$after")"; }; }; then
+            echo "over-limit - 0"; return 0
+        fi
+    fi
+    _detect_queued_message "$plain" && q=1
+    row=$(_find_input_row "$pane_ansi")
+    if [[ -z "$row" ]]; then
+        ln=$(wc -l <<<"$plain")
+        if (( q )) || _detect_busy "$plain" "$ln"; then echo "busy - $q"; else echo "noinput - $q"; fi
+        return 0
+    fi
+    ln=$(grep -nF "❯${NBSP}" <<<"$plain" | tail -1 | cut -d: -f1)
+    [[ -n "$ln" ]] || ln=$(wc -l <<<"$plain")
+    kind=$(_pane_input_kind "$row" "$plain"); [[ -n "$kind" ]] || kind='?'
+    if (( q )) || _detect_busy "$plain" "$ln"; then echo "busy $kind $q"
+    elif [[ "$kind" == typed ]]; then echo "typed $kind $q"
+    else echo "idle $kind $q"; fi
+}
+
+# Prints the state dir the hook records live in; rc 1 when there is none.
+_ps_state_dir() {
+    local sd
+    if [[ -n "${NEXUS_STATE_DIR:-}" ]]; then sd="$NEXUS_STATE_DIR"
+    elif [[ -n "${NEXUS_ROOT:-}" ]]; then sd="$NEXUS_ROOT/monitor/.state"
+    else return 1; fi
+    [[ -d "$sd" ]] || return 1
+    printf '%s' "$sd"
+}
+
+# THE HOOK VIEW OVERRIDES THE SCREEN IN THE SAFE DIRECTION ONLY. A screen read
+# of idle / autosuggest-only (the process is alive: this runs after the
+# liveness gate) while Claude Code's own records say a turn is open is a turn
+# waiting on its first API byte, a stalled request or a reworded spinner
+# (#2067, #2063). Print busy src=hook. Hook-idle never overrides screen-busy:
+# an Esc interrupt costs at most the ~60 s to the idle_prompt Notification.
+# over-limit is not repeated here: the stamp route above already reads the
+# same record, with the TTL and activity yields a second reader would defeat.
+_ps_hook_busy() {
+    local sd now
+    [[ -n "${win_name:-}" ]] && declare -F hook_view >/dev/null 2>&1 || return 1
+    sd=$(_ps_state_dir) || return 1
+    now="${hb_now:-${now_override:-}}"
+    [[ "$now" =~ ^[0-9]+$ ]] || printf -v now '%(%s)T' -1
+    hook_view "$sd" "$win_name" "$now"
+    [[ "$HV_STATE" == busy && "$HV_AGE" =~ ^[0-9]+$ ]] || return 1
+    # A record is keyed by window NAME, so it can outlive its session: bind it
+    # to this pane. Newer than the pane process's start, and no older than
+    # _PS_HOOK_BUSY_MAX_AGE (CHOSEN, equal to the Codex open-turn cap). Unknown
+    # start: no override. Codex has its own open-turn rule and never gets this.
+    [[ "${pane_harness:-}" == codex ]] && return 1
+    (( HV_AGE <= _PS_HOOK_BUSY_MAX_AGE )) || return 1
+    # The pane pid may be a loop SHELL that restarts claude in place
+    # (claude-loop.sh), so the start that counts is the nearest claude's
+    # (BFS down the pane's tree, newest in the first layer that has one).
+    local pid="${pane_pid:-}" stat rest ticks start="" layer next c d
+    local -a _ps_f=()
+    [[ "$pid" =~ ^[0-9]+$ ]] && command -v pgrep >/dev/null 2>&1 || return 1
+    layer="$pid"
+    for d in 0 1 2 3 4 5; do
+        [[ -n "$layer" ]] || break
+        next=""
+        for c in $layer; do
+            if _pid_runs_claude "$c"; then
+                { IFS= read -r stat < "/proc/$c/stat"; } 2>/dev/null || continue
+                read -ra _ps_f <<<"${stat##*) }"
+                ticks=$(_pane_ticks_to_epoch "${_ps_f[19]:-}")
+                [[ "$ticks" =~ ^[0-9]+$ ]] && (( ticks > 0 )) || continue
+                [[ -z "$start" ]] || (( ticks > start )) && start=$ticks
+            fi
+            next+=" $(pgrep -P "$c" 2>/dev/null | tr '\n' ' ')"
+        done
+        [[ -n "$start" ]] && break
+        layer=$next
+    done
+    [[ "$start" =~ ^[0-9]+$ ]] && (( start > 0 )) || return 1
+    (( now - HV_AGE > start ))
+}
+_PS_HOOK_BUSY_MAX_AGE=1800
+
+_ps_shadow_record() {   # <final-state> <emit extra fields>
+    local final="$1" extra="${2:-}"
+    local sd
+    sd=$(_ps_state_dir) || return 0
+    local now="${hb_now:-${now_override:-}}"
+    [[ "$now" =~ ^[0-9]+$ ]] || printf -v now '%(%s)T' -1
+    hook_view "$sd" "$win_name" "$now"
+    local sv_state=- sv_input=- sv_queued=0 agree=-
+    if [[ "$_ps_route" == screen ]]; then
+        case "$final" in
+            busy) [[ " $extra " == *" src=hook "* ]] && sv_state=idle || sv_state=busy ;;
+            idle|autosuggest-only|working-background|working-self-paced|idle-orphan-async) sv_state=idle ;;
+            user-typing) sv_state=typed ;;
+            blocked|over-limit) sv_state="$final" ;;
+            empty) sv_state=noinput ;;
+        esac
+        [[ " $extra " =~ \ input=([^ ]+)\  ]] && sv_input="${BASH_REMATCH[1]}"
+        [[ " $extra " == *" queued=1 "* ]] && sv_queued=1
+    else
+        read -r sv_state sv_input sv_queued <<<"$(_ps_screen_view 2>/dev/null)"
+        : "${sv_state:=-}" "${sv_input:=-}" "${sv_queued:=0}"
+    fi
+    case "$HV_STATE:$sv_state" in
+        none:*|unknown:*|*:-|*:noinput|*:typed) agree=- ;;
+        busy:busy|idle:idle|failed:idle|blocked:blocked|over-limit:over-limit) agree=1 ;;
+        *) agree=0 ;;
+    esac
+    local dir="$sd/pane-state-shadow" day file
+    printf -v day '%(%F)T' "$now"
+    file="$dir/$day.tsv"
+    if [[ ! -e "$file" ]]; then
+        [[ -d "$dir" ]] || mkdir "$dir" 2>/dev/null || return 0
+        find "$dir" -maxdepth 1 -type f -name '*.tsv' -mtime +14 -delete 2>/dev/null
+    fi
+    printf 'v1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$now" "$win_name" "$final" "$_ps_route" "$HV_STATE" "$HV_EVENT" "$HV_AGE" \
+        "$HV_TOOL" "$sv_state" "$sv_input" "$sv_queued" "$agree" \
+        >>"$file" 2>/dev/null
+    return 0
+}
+
+# Starts the record in a detached child. Gated here so a disabled log costs
+# no fork.
+_ps_shadow_start() {   # <final-state> <emit extra fields>
+    [[ "${NEXUS_PS_SHADOW:-}" == 0 ]] && return 0
+    [[ -n "${fixture:-}" && "${NEXUS_PS_SHADOW:-}" != 1 ]] && return 0
+    [[ -n "${win_name:-}" ]] || return 0
+    declare -F hook_view >/dev/null 2>&1 || return 0
+    ( _ps_shadow_record "$@" ) </dev/null >/dev/null 2>&1 &
+    return 0
+}
+
 emit() {
     local state="$1"
     shift
     local extra=""
+    local _ps_src=""
+    if [[ "$state" == idle || "$state" == autosuggest-only ]] && _ps_hook_busy; then
+        state=busy _ps_src=" src=hook"
+    fi
     if (( $# > 0 )); then
         # Caller passes optional extra fields verbatim (e.g.
         # `reset_at=<token>`). Join with single spaces.
         local IFS=' '
         extra=" $*"
     fi
+    extra+="$_ps_src"
     # `auth=<login|expired>` — computed HERE, in the emitter, rather than at the
     # arms that happen to care (your-org/nexus-code#1518). Three reasons, and
     # the third is the load-bearing one:
@@ -5029,6 +5378,7 @@ emit() {
     [[ -n "$pane_content_hash" ]] && extra+=" content_hash=$pane_content_hash"
     printf 'state=%s active=%s window=%s name=%s%s\n' \
         "$state" "$win_active" "$win_index" "$win_name" "$extra"
+    _ps_shadow_start "$state" "$extra" 2>/dev/null || true
 }
 
 # ===========================================================================
@@ -5158,6 +5508,16 @@ _absent_evidence() {
     #     whose process view works, with no claude and nothing else alive
     #     underneath it. THIS is a dead agent.
     printf 'tree-empty-past-grace'; return 0
+}
+
+# _fixture_dialog_hint_last <plain> — rc 0 iff the LAST non-blank row ends in
+# Claude Code's dialog hint `Esc to cancel`, alone or as the final `·` item
+# (`←/→ to adjust · Enter to confirm · … · Esc to cancel`). Used only on the
+# fixture path; see the no-input-row arm.
+_fixture_dialog_hint_last() {
+    local last
+    last=$(_bottom_rows "$1" 1)
+    [[ "$last" =~ (^[[:space:]]*|·[[:space:]]*)Esc\ to\ cancel[[:space:]]*$ ]]
 }
 
 # _emit_absent_or_unknown <site-label>
@@ -5425,6 +5785,7 @@ _emit_over_limit_from_stamp() {
             [[ -n "$v" ]] && flavour="${v:0:40}"
         fi
     fi
+    _ps_route=stamp
     emit over-limit "reset_at=$reset_at" "limit=$flavour"
 }
 
@@ -6104,6 +6465,7 @@ if [[ -n "$win_name" ]] || [[ -n "$hb_file_override" ]]; then
             [[ -n "$hb_input_row" ]] && hb_input_field="input=$(_pane_input_kind "$hb_input_row" "$(printf '%s' "$pane_ansi" | _strip_ansi)")"
         fi
         if (( ${hb_defer:-0} == 0 )); then
+            _ps_route=hook
             emit "$hb_state" ${hb_input_field:+"$hb_input_field"} ${refined_extra:+"$refined_extra"}
             exit 0
         fi
@@ -6325,6 +6687,21 @@ if [[ -z "$input_row" ]]; then
         exit 0
     fi
     if [[ -n "$pane_pid" ]] && _pane_has_live_claude "$pane_pid"; then
+        emit empty
+        exit 0
+    fi
+    # A FIXTURE THAT SHOWS A LIVE DIALOG MODELS A LIVE PANE (#1885 item 8). With
+    # `--fixture` and no `--pane-pid`, the door below answers `absent` by
+    # DECLARATION — the kill-authorising state — for any capture without an
+    # input row. A Claude Code dialog that replaces the REPL (the 2.1.302
+    # `/effort` picker, the /login code-paste step) is painted only by a running
+    # TUI, and on the LIVE pane both read `empty`, measured through
+    # cch_pane_state: the arm just above. So the fixture path answers what the
+    # live path answers, keyed on the dialog's own hint row being the LAST
+    # non-blank row (a quoted hint sits in the transcript, above the box).
+    # Production never reaches this: it always has a pane pid, and there a
+    # stale dialog over a dead process is correctly `absent`.
+    if [[ -n "$fixture" && -z "$pane_pid" ]] && _fixture_dialog_hint_last "$pane_plain"; then
         emit empty
         exit 0
     fi

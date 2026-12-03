@@ -71,6 +71,7 @@ if [[ "\${1:-}" == "--help" ]]; then
     echo "Usage: claude [options]"
     [[ "$2" == "yes" ]] && echo "  -n, --name <name>   Set a display name for this session"
     echo "  --model <model>     Model for the session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 for a in "\$@"; do
@@ -459,6 +460,7 @@ loop_argv() { # <advertise:yes|no> -> the argv the stub claude saw
 if [[ "\${1:-}" == "--help" ]]; then
     echo "Usage: claude [options]"
     [[ "$adv" == "yes" ]] && echo "  -n, --name <name>   Set a display name for this session"
+    echo "  -v, --version       Output the version number"
     exit 0
 fi
 printf '%s\n' "ARGV: \$*" >> "$root/argv.log"

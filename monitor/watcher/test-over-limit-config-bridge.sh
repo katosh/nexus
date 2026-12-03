@@ -143,6 +143,25 @@ gate_open() (
     if _over_limit_orchestrator_paused; then printf 'closed'; else printf 'open'; fi
 )
 
+# gate_active <marker-offset|-> — a fresh sighting (age 10 s, first_seen 10 s ago);
+# the orchestrator activity marker's mtime is <offset> s from now (negative = before
+# the notice). `-` = no marker. #2015.
+gate_active() (
+    local off="$1"
+    STATE_DIR="$WORK/ga.$$.$RANDOM"; mkdir -p "$STATE_DIR"; export STATE_DIR
+    local _FAKE_NOW=1800000000
+    printf '_orchestrator\t%s\n' "$(( _FAKE_NOW - 10 ))" > "$STATE_DIR/over-limit-observed.tsv"
+    printf '_orchestrator\torchestrator\torch\t11pm\t%s\t%s\t0\t0\n' \
+        "$(( _FAKE_NOW + 3600 ))" "$(( _FAKE_NOW - 10 ))" > "$STATE_DIR/over-limit-state.tsv"
+    if [[ "$off" != - ]]; then
+        : > "$STATE_DIR/orchestrator-heartbeat"; touch -d "@$(( _FAKE_NOW - 10 + off ))" "$STATE_DIR/orchestrator-heartbeat"
+    fi
+    date() { if [[ "$1" == "+%s" && $# -eq 1 ]]; then printf '%s\n' "$_FAKE_NOW"; else command date "$@"; fi; }
+    # shellcheck disable=SC1090
+    . "$HELPER" >/dev/null 2>&1
+    if _over_limit_orchestrator_paused; then printf 'closed'; else printf 'open'; fi
+)
+
 # announce <alert> <reminder> <hold-age> <prior-announcement-age|-> — print the
 # `kind` the alert carried (`began` / `continues`), or `silent`.
 # `-` for the fourth argument means no prior announcement stamp exists.
@@ -185,6 +204,9 @@ assert_eq "gate: a 10s-old sighting at staleness 600 keeps the gate CLOSED" \
     "$(gate_open 600 10)" "closed"
 assert_eq "gate: a 5000s-old sighting at staleness 600 OPENS it" \
     "$(gate_open 600 5000)" "open"
+assert_eq "#2015 gate: activity marker newer than the notice OPENS it" "$(gate_active 5)" "open"
+assert_eq "#2015 gate: activity marker older than the notice keeps it CLOSED" "$(gate_active -5)" "closed"
+assert_eq "#2015 gate: no activity marker keeps it CLOSED" "$(gate_active -)" "closed"
 assert_eq "alert: a 120s hold at alert-delay 900 stays SILENT" \
     "$(announce 900 3600 120 -)" "silent"
 assert_eq "alert: a 5000s hold at alert-delay 900 announces (began)" \
@@ -393,7 +415,7 @@ assert_eq "control: a planted unbridged knob IS named by the same comparison" \
 # ---- assertion-count guard ------------------------------------------------
 # The subject here is a value that is silently unreachable; a version of this
 # suite that quietly ran a subset would be the same defect wearing its name.
-EXPECTED_ASSERTIONS=30
+EXPECTED_ASSERTIONS=33
 TOTAL=$(( PASS + FAIL ))
 if (( TOTAL != EXPECTED_ASSERTIONS )); then
     printf '  FAIL: assertion count %d != expected %d — an assertion was silently dropped\n' \

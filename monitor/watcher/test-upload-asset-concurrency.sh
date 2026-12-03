@@ -203,7 +203,7 @@ for i in $(seq 1 "$N"); do
     out="$WORK/outA_$i.url"
     env -u NEXUS_ASSET_REPO -u NEXUS_CONFIG -u NEXUS_ROOT \
         PATH="$STUB_DIR:$PATH" \
-        "$FAKE_NEXUS/monitor/upload-asset.sh" "$payload" --repo-path "conc/figA_$i.png" \
+        "$FAKE_NEXUS/monitor/upload-asset.sh" "$payload" --repo-path "5/conc/figA_$i.png" \
         >"$out" 2>"$WORK/errA_$i.log" &
     PIDS+=("$!"); OUTS+=("$out")
 done
@@ -222,7 +222,7 @@ done
 final_sha=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 present=0
 for i in $(seq 1 "$N"); do
-    "$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_sha}:assets/conc/figA_$i.png" 2>/dev/null \
+    "$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_sha}:assets/5/conc/figA_$i.png" 2>/dev/null \
         && present=$(( present + 1 ))
 done
 assert_eq "all $N files present on final main" "$present" "$N"
@@ -246,7 +246,7 @@ for i in $(seq 1 9); do
     } > "$base.req"
 done
 payload="$WORK/liveB.txt"; printf 'live-B\n' > "$payload"
-run_upload "$payload" --repo-path "batch/liveB.txt"
+run_upload "$payload" --repo-path "5/batch/liveB.txt"
 assert_eq "live upload exit 0" "$rc" "0"
 pcB=$(push_count)
 assert_eq "exactly ONE push drained the whole batch" "$pcB" "1"
@@ -255,7 +255,7 @@ assert_eq "exactly ONE push drained the whole batch" "$pcB" "1"
 # was converted to a result file then cleared.
 final_shaB=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 landed=0
-"$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaB}:assets/batch/liveB.txt" 2>/dev/null \
+"$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaB}:assets/5/batch/liveB.txt" 2>/dev/null \
     && landed=$(( landed + 1 ))
 for i in $(seq 1 9); do
     "$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaB}:assets/batch/preB_$i.txt" 2>/dev/null \
@@ -282,13 +282,13 @@ printf 'orphaned-payload\n' > "$orphan.blob"
 } > "$orphan.req"
 
 payload="$WORK/liveC.txt"; printf 'live-C\n' > "$payload"
-run_upload "$payload" --repo-path "recover/liveC.txt"
+run_upload "$payload" --repo-path "5/recover/liveC.txt"
 assert_eq "recovery upload exit 0" "$rc" "0"
 final_shaC=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 recovered=0
 "$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaC}:assets/recover/orphanC.txt" 2>/dev/null \
     && recovered=$(( recovered + 1 ))
-"$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaC}:assets/recover/liveC.txt" 2>/dev/null \
+"$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaC}:assets/5/recover/liveC.txt" 2>/dev/null \
     && recovered=$(( recovered + 1 ))
 assert_eq "orphaned + live both landed" "$recovered" "2"
 assert_url_resolves "recovery upload URL resolves" "$stdout"
@@ -306,7 +306,7 @@ STAGING="$FAKE_NEXUS/assets.staging"
 # 1. Land 3 requests for real (their content is now on the bare's main).
 for i in $(seq 1 3); do
     p="$WORK/preD_$i.txt"; printf 'pushed-D-%s\n' "$i" > "$p"
-    run_upload "$p" --repo-path "deadmgr/preD_$i.txt"
+    run_upload "$p" --repo-path "5/deadmgr/preD_$i.txt"
     assert_eq "pre-push upload $i exit 0" "$rc" "0"
 done
 # 2. Simulate post-push/pre-result death: re-publish their markers (same
@@ -324,7 +324,7 @@ done
 # 3. Reset the push counter; run a fresh live upload that re-drains the orphans.
 : > "$PUSH_COUNT_FILE"
 payload="$WORK/liveD.txt"; printf 'live-D\n' > "$payload"
-run_upload "$payload" --repo-path "deadmgr/liveD.txt"
+run_upload "$payload" --repo-path "5/deadmgr/liveD.txt"
 assert_eq "recovery upload exit 0" "$rc" "0"
 pcD=$(push_count)
 assert_eq "exactly ONE push (orphans unchanged → not re-pushed)" "$pcD" "1"
@@ -361,7 +361,7 @@ payload="$WORK/liveE.txt"; printf 'live-E\n' > "$payload"
 NEXUS_TEST_INJECT_REQ_SRC="$WORK/lateE.req" \
 NEXUS_TEST_INJECT_REQ_DST="$LATE_BASE.req" \
 NEXUS_TEST_INJECT_SENTINEL="$SENTINEL" \
-    run_upload "$payload" --repo-path "late/liveE.txt"
+    run_upload "$payload" --repo-path "5/late/liveE.txt"
 assert_eq "first upload exit 0 (late marker injected mid-drain)" "$rc" "0"
 assert_eq "injection actually fired" "$([ -f "$SENTINEL" ] && echo 1 || echo 0)" "1"
 # The late marker was NOT in the first manager's snapshot → survives, unprocessed.
@@ -371,7 +371,7 @@ assert_eq "late marker has no result yet" \
     "$([ -f "$LATE_BASE.url" ] && echo 1 || echo 0)" "0"
 # The next election drains it — no marker orphaned, no hang.
 payload2="$WORK/liveE2.txt"; printf 'live-E2\n' > "$payload2"
-run_upload "$payload2" --repo-path "late/liveE2.txt"
+run_upload "$payload2" --repo-path "5/late/liveE2.txt"
 assert_eq "second upload exit 0" "$rc" "0"
 final_shaE=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 assert_eq "late marker drained by next election (file on remote)" \
@@ -393,7 +393,7 @@ _out_tmp=$(mktemp); _err_tmp=$(mktemp)
 env -u NEXUS_ASSET_REPO -u NEXUS_CONFIG -u NEXUS_ROOT \
     NEXUS_TEST_PUSH_FAIL=1 NEXUS_UPLOAD_PUSH_RETRIES=2 \
     PATH="$STUB_DIR:$PATH" \
-    "$FAKE_NEXUS/monitor/upload-asset.sh" "$payload" --repo-path "faults/figF.png" \
+    "$FAKE_NEXUS/monitor/upload-asset.sh" "$payload" --repo-path "5/faults/figF.png" \
     >"$_out_tmp" 2>"$_err_tmp"
 rcF=$?
 stdoutF=$(<"$_out_tmp"); rm -f "$_out_tmp" "$_err_tmp"
@@ -402,7 +402,7 @@ assert_eq "push-failure emits NO URL on stdout" "$stdoutF" ""
 # The file must not be on the remote (nothing landed).
 final_shaF=$("$REAL_GIT" --git-dir="$BARE" rev-parse main)
 assert_eq "nothing landed on remote after push failure" \
-    "$("$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaF}:assets/faults/figF.png" 2>/dev/null && echo 1 || echo 0)" "0"
+    "$("$REAL_GIT" --git-dir="$BARE" cat-file -e "${final_shaF}:assets/5/faults/figF.png" 2>/dev/null && echo 1 || echo 0)" "0"
 # Marker + blob survive for a recovered drain (no result file written).
 assert_eq "marker left staged after push failure" \
     "$(find "$STAGING" -name '*.req' | wc -l | tr -d ' ')" "1"
@@ -423,7 +423,7 @@ _out_tmp=$(mktemp); _err_tmp=$(mktemp)
 env -u NEXUS_ASSET_REPO -u NEXUS_CONFIG -u NEXUS_ROOT \
     NEXUS_TEST_PUSH_SWALLOW=1 \
     PATH="$STUB_DIR:$PATH" \
-    "$FAKE_NEXUS/monitor/upload-asset.sh" "$payload" --repo-path "faults/figG.png" \
+    "$FAKE_NEXUS/monitor/upload-asset.sh" "$payload" --repo-path "5/faults/figG.png" \
     >"$_out_tmp" 2>"$_err_tmp"
 rcG=$?
 stdoutG=$(<"$_out_tmp"); stderrG=$(<"$_err_tmp"); rm -f "$_out_tmp" "$_err_tmp"

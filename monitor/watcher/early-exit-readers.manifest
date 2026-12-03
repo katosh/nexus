@@ -15,6 +15,7 @@ monitor/jupyter-up.sh	head	prod	1
 monitor/labsh-supervised.sh	head	prod	4
 monitor/lit.sh	head	prod	1
 monitor/nexus-root-sensitivity.sh	head	prod	3
+monitor/ng	awk-exit	prod	1
 monitor/ng	head	prod	9
 monitor/node-forensics.sh	head	prod	3
 monitor/remote-up.sh	awk-exit	prod	1
@@ -57,8 +58,6 @@ monitor/watcher/test-bootstrap-venv.sh	head	test	1
 monitor/watcher/test-calibrate-pressure-thresholds.sh	head	test	2
 monitor/watcher/test-cc-auto-update.sh	head	test	4
 monitor/watcher/test-channel-integration.sh	head	test	1
-monitor/watcher/test-claude-md-ancestor-timeline.sh	head	test	2
-monitor/watcher/test-claude-md-count-provenance.sh	head	test	3
 monitor/watcher/test-compose-emit-multibyte.sh	head	test	1
 monitor/watcher/test-emit-gate.sh	head	test	1
 monitor/watcher/test-engage-stress.sh	head	test	1

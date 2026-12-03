@@ -115,7 +115,7 @@ if [ -z "$SNAPSHOT" ]; then
     SNAPSHOT=$(_find_snapshot) || {
         say "grep-delegation-arms: NOT APPLICABLE — no shell snapshot defining a \`grep\` function."
         say "  Looked in: \${CLAUDE_CONFIG_DIR}/shell-snapshots and ~/.claude/shell-snapshots"
-        say "  This host's bare \`grep\` is the system binary, so the CLAUDE.md entries'"
+        say "  This host's bare \`grep\` is the system binary, so the agent-traps.md entries'"
         say "  harness-specific caveats do not apply here. Not a clearance."
         exit 3
     }
@@ -125,7 +125,7 @@ fi
 # above cannot speak for it. Say the same thing about the file we were handed.
 if ! grep -q -e '^function grep {' -- "$SNAPSHOT" 2>/dev/null; then
     say "grep-delegation-arms: NOT APPLICABLE — $SNAPSHOT defines no \`grep\` function."
-    say "  This host's bare \`grep\` is the system binary, so the CLAUDE.md entries'"
+    say "  This host's bare \`grep\` is the system binary, so the agent-traps.md entries'"
     say "  harness-specific caveats do not apply here. Not a clearance."
     exit 3
 fi
@@ -150,7 +150,7 @@ ARMS=$(awk '
 if [ -z "$ARMS" ]; then
     say "grep-delegation-arms: NOT APPLICABLE — $SNAPSHOT defines no \`grep\` delegation \`case\`."
     say "  The function exists but has no argument-delegation loop, so the split the"
-    say "  CLAUDE.md entries describe is not present on this harness. Not a clearance."
+    say "  agent-traps.md entries describe is not present on this harness. Not a clearance."
     exit 3
 fi
 
@@ -213,7 +213,7 @@ while IFS=$'\t' read -r kind a b c; do
             if _is_delegated "$a"; then live=DELEGATES; else live=REACHES; fi
             if [ "$live" != "$kind" ]; then
                 broken=$(( broken + 1 ))
-                err "grep-delegation-arms: BROKEN DEPENDENCY — CLAUDE.md block '$b'"
+                err "grep-delegation-arms: BROKEN DEPENDENCY — docs/reference/agent-traps.md block '$b'"
                 err "  argument  : $a"
                 err "  documented: $kind      (must $( [ "$kind" = DELEGATES ] && echo 'reach command grep' || echo 'reach the embedded ugrep' ))"
                 err "  live      : $live"
@@ -233,7 +233,7 @@ fi
 
 if [ "$broken" -gt 0 ]; then
     err "grep-delegation-arms: $broken of $checked documented dependencies BROKEN on this harness."
-    err "  The named CLAUDE.md blocks describe a split this build no longer has."
+    err "  The named docs/reference/agent-traps.md blocks describe a split this build no longer has."
     exit 1
 fi
 say "  dependencies: $checked checked, all hold"

@@ -1,0 +1,101 @@
+[38;5;246m [39m [38;5;246m⎿[39m [38;5;246m Running[39m [38;5;246min[39m [38;5;246mthe[39m [38;5;246mbackground[39m [38;5;246m(↓[39m [38;5;246mto[39m [38;5;246mmanage)[39m
+
+[38;5;231m●[39m Meanwhile, let me write the second parser check.
+
+  [38;5;246mRead [1m1[0m[38;5;246m[49m file (ctrl+o to expand)[39m
+
+[38;5;114m●[39m [1mBash[0m[39m[49m(cp src/parse_a.py src/parse_b.py && grep -n "LIMIT\|STEP\|table_one\|table_two\|table_thr…)
+[38;5;246m  ⎿  [39m11:  - Defaults: the step size is now read from the config
+     22:  out/table_one.csv     (long: item × run)
+     23:  out/table_two.csv     (per group × batch)
+     [2m… +4 lines (ctrl+o to expand)[0m[39m[49m
+
+  [38;5;246mSearched for [1m1[0m[38;5;246m[49m pattern (ctrl+o to expand)[39m
+
+[38;5;114m●[39m [1mBash[0m[39m[49m(sed -i 's|table_one\.csv|table_one_b.csv|g; s|table_two\.csv|table_two_b.csv|g; s|table_three_…)
+[38;5;246m  ⎿  [39m3
+
+[38;5;211m●[39m [1mUpdate[0m[39m[49m(src/parse_b.py)
+[38;5;246m  ⎿  File must be read first[39m
+
+  [38;5;246mRead [1m1[0m[38;5;246m[49m file (ctrl+o to expand)[39m
+
+[38;5;114m●[39m [1mUpdate[0m[39m[49m(src/parse_b.py)
+[38;5;246m  ⎿  [39mAdded [1m12[0m[39m[49m lines, removed [1m10[0m[39m[49m lines
+     [38;5;167m[48;5;52m  1 -[38;5;231m"""Parser check A, RECOMPUTED on the smoothed input                                                                                                   [39m[49m
+     [38;5;167m[48;5;52m  2 -[38;5;231msignal, per run.                                                                                                                                      [39m[49m
+     [38;5;77m[48;5;22m  1 +[38;5;231m"""Parser check B, smoothed input signal,                                                                                                             [39m[49m
+     [38;5;77m[48;5;22m  2 +[38;5;231mEXACT RANGE bounds (a re-run of check A with exact bounds).                                                                                           [39m[49m
+     [2m[38;5;231m  3 [0m[38;5;231m[49m [39m
+     [38;5;167m[48;5;52m  4 -[38;5;231mReplaces check A's pass: that pass read the merged                                                                                                    [39m[49m
+     [38;5;167m[48;5;52m  5 -[38;5;231minput files (one per group). This check                                                                                                               [39m[49m
+     [38;5;167m[48;5;52m  6 -[38;5;231moperates on the per-run inputs after applying the                                                                                                     [39m[49m
+     [38;5;167m[48;5;52m  7 -[38;5;231msmoothing step — the same scale as the other                                                                                                          [39m[49m
+     [38;5;167m[48;5;52m  8 -[38;5;231mchecks in this module.                                                                                                                                [39m[49m
+     [38;5;77m[48;5;22m  4 +[38;5;231mReplaces check A's fixed window with each record's exact                                                                                              [39m[49m
+     [38;5;77m[48;5;22m  5 +[38;5;231mbounds [start, end] from the config table,                                                                                                            [39m[49m
+     [38;5;77m[48;5;22m  6 +[38;5;231maddressing the window-overlap note on                                                                                                                 [39m[49m
+     [38;5;77m[48;5;22m  7 +[38;5;231mproj-x issue 12.                                                                                                                                      [39m[49m
+     [2m[38;5;231m  8 [0m[38;5;231m[49m [39m
+     [38;5;167m[48;5;52m 10 -[38;5;231mWhat changes vs check A:                                                                                                                              [39m[49m
+     [38;5;167m[48;5;52m 11 -[38;5;231m  - Defaults: the step size is now read from                                                                                                          [39m[49m
+     [38;5;167m[48;5;52m 12 -[38;5;231m    the config (no longer hard-coded).                                                                                                                [39m[49m
+     [38;5;77m[48;5;22m  9 +[38;5;231mWhat changes vs check A:                                                                                                                              [39m[49m
+     [38;5;77m[48;5;22m 10 +[38;5;231m  - fixed window → [start, end] bounds. For short                                                                                                     [39m[49m
+     [38;5;77m[48;5;22m 11 +[38;5;231m    records the step usually means the range                                                                                                          [39m[49m
+     [38;5;77m[48;5;22m 12 +[38;5;231m    falls within a single bucket → the exact range is a                                                                                               [39m[49m
+     [38;5;77m[48;5;22m 13 +[38;5;231m    point sample; the prior window                                                                                                                    [39m[49m
+     [38;5;77m[48;5;22m 14 +[38;5;231m    mean is replaced by this single-bucket sample.                                                                                                    [39m[49m
+     [2m[38;5;231m 15 [0m[38;5;231m[49m   - Run-level summaries: a few runs per group,[39m
+     [2m[38;5;231m 16 [0m[38;5;231m[49m     one baseline run, plus the pooled[39m
+     [2m[38;5;231m 17 [0m[38;5;231m[49m     reference. Per-run deltas are reported,[39m
+
+[38;5;114m●[39m [1mUpdate[0m[39m[49m(src/parse_b.py)
+[38;5;246m  ⎿  [39mAdded [1m5[0m[39m[49m lines, removed [1m3[0m[39m[49m lines
+     [2m[38;5;231m201 [0m[38;5;231m[49m     rows["kind"] = rows["name"].apply(assign_kind)[39m
+     [2m[38;5;231m202 [0m[38;5;231m[49m     ids = set(rows["id"].tolist())[39m
+     [2m[38;5;231m203 [0m[38;5;231m[49m [39m
+     [38;5;167m[48;5;52m204 -[38;5;231m    srt = tbl.sort_values(["key", "anchor"]).reset_index(drop=True)                                                                                   [39m[49m
+     [38;5;167m[48;5;52m205 -[38;5;231m    srt["start"] = (srt["anchor"] - STEP).clip(lower=0)                                                                                               [39m[49m
+     [38;5;167m[48;5;52m206 -[38;5;231m    srt["end"] = srt["anchor"] + STEP                                                                                                                 [39m[49m
+     [38;5;77m[48;5;22m204 +[38;5;231m    # EXACT bounds instead of anchor ± STEP                                                                                                           [39m[49m
+     [38;5;77m[48;5;22m205 +[38;5;231m    srt = tbl.sort_values(["key", "start"]).reset_index(drop=True)                                                                                    [39m[49m
+     [2m[38;5;231m206 [0m[38;5;231m[49m     keys = srt["key"].tolist()[39m
+     [2m[38;5;231m207 [0m[38;5;231m[49m     starts = srt["start"].tolist()[39m
+     [2m[38;5;231m208 [0m[38;5;231m[49m     ends = srt["end"].tolist()[39m
+     [38;5;77m[48;5;22m209 +[38;5;231m    print(f"using EXACT bounds "                                                                                                                      [39m[49m
+     [38;5;77m[48;5;22m210 +[38;5;231m          f"(step from config)")                                                                                                                      [39m[49m
+     [38;5;77m[48;5;22m211 +[38;5;231m          )                                                                                                                                           [39m[49m
+     [2m[38;5;231m212 [0m[38;5;231m[49m     lookup = rows.set_index("id")[39m
+     [2m[38;5;231m213 [0m[38;5;231m[49m [39m
+     [2m[38;5;231m214 [0m[38;5;231m[49m     # Aggregate per run[39m
+
+[38;5;231m●[39m Now check the batch progress and start the check.
+
+[38;5;114m●[39m [1mBash[0m[39m[49m(tail -10 /tmp/run_a.log && echo "---" && pgrep -af "run_batch" | head -3)
+[38;5;246m  ⎿  [39mfiles: 12; records: 3400
+     record size: median 2100; min 10; max 98000
+     short records: median 400; min 300; max 9000
+     [2m… +8 lines (ctrl+o to expand)[0m[39m[49m
+
+[38;5;114m●[39m [1mBash[0m[39m[49m(source .venv/bin/activate && python3 src/parse_b.py 2>&1 | tee /tmp/run_b.log | tail -5)
+[38;5;246m  ⎿  Running in the background (↓ to manage)[39m
+
+[38;5;246m●[39m [1mBash[0m[39m[49m(until [ -f out/batch_b.parquet ] && [ -f out/table_one_b.csv ]; do sleep 30; done && echo "BOTH DONE" && ta…)
+[38;5;246m  ⎿  Running… (49s · timeout 10m)[39m
+     [38;5;246m(ctrl+b ctrl+b (twice) to run in background)[39m
+
+[38;5;174m✢[39m [38;5;174mRe-run the batch check (exact bounds)… [38;5;246m(5m 48s · ↓[39m [38;5;246m15.2k tokens)[39m
+[38;5;246m  ⎿  [38;5;174m◼ [1m[39mRe-run the batch check (exact bounds)[0m[39m[49m
+     ◻ Re-run the second batch check (exact bounds)
+     ◻ Comparison tables + summary figures
+     ◻ Notes update + commit/push + PR + issue comment
+     [38;5;114m✔ [9m[38;5;246mAudit the window[0m[39m[49m
+     [38;5;246m … +1 completed[39m
+
+[38;5;244m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;246m❯ [7m[39m [0m[39m[49m
+[38;5;244m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246m◉ Opus 4.7 (1M context) │ ████▋░░░░▓ 210K/1.0M │ ⚡100% │ $1.00 +120/-30[39m                                  [38;5;211m✗ Auto-update failed · Try [1mclaude doctor[0m[38;5;211m[49m or [1mnpm i -g @anthropic-ai/claude-code[0m[39m[49m
+  [38;5;246m--[39m [38;5;246mINSERT[39m [38;5;246m--[39m [38;5;211m⏵⏵[39m [38;5;211mbypass[39m [38;5;211mpermissions[39m [38;5;211mon[38;5;246m ·[39m [38;5;44m2[39m [38;5;44mshells[39m
+

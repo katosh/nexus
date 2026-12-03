@@ -86,6 +86,8 @@ if [[ "\${1:-}" == restart && -n "\${2:-}" ]]; then
 fi
 # Simulate a successful restart only when the test armed FIXFLAG.
 [[ -f "$FIXFLAG" ]] && touch "$OKFLAG"
+# A case may make svc.sh answer with a specific refusal code (#1938: 77, HELD).
+[[ -f "$WORK/svc-rc" ]] && exit "\$(cat "$WORK/svc-rc")"
 exit 0
 EOF
 chmod +x "$SVC_STUB"
@@ -677,7 +679,10 @@ SUP_PID=""
 #      legitimately needs longer, and an unscaled deadline turns load into a
 #      test failure. Only four files in the suite used the helper; this one
 #      sources it already.
-start_supervisor() { bash "$WD/launch.sh" >/dev/null 2>&1 & SUP_PID=$!; echo "$SUP_PID" > "$PIDFILE"
+# Started IN $WD (a tmp dir), never in the suite's cwd: a sandbox mount repair
+# during the run detaches a cwd inside the project tree, and the module reads a
+# supervisor on a detached cwd as degraded (your-org/nexus-code#1904).
+start_supervisor() { ( cd "$WD" && exec bash "$WD/launch.sh" ) >/dev/null 2>&1 & SUP_PID=$!; echo "$SUP_PID" > "$PIDFILE"
     local d=$(( SECONDS + $(th_deadline 15) )) up=0
     until [[ "$(tr '\0' ' ' < "/proc/$SUP_PID/cmdline" 2>/dev/null)" == *launch.sh* ]]; do
         (( SECONDS >= d )) && break; sleep 0.05
@@ -783,6 +788,36 @@ NEXUS_TEST_NOW=2402 _service_health_check_tick
 assert_eq "status=grace (the health incident owns it)" \
     "$(_sh_field "$SHDIR/myservice.state" status)" "grace"
 assert_no_file "no stray inconsistency counter while DOWN" "$SHDIR/myservice.inconsistent"
+
+echo
+echo "## #2065: a supervisor in ANOTHER pid namespace — healthy is healthy; DOWN is escalated, never restarted"
+reset_incon
+touch "$OKFLAG"; start_supervisor
+printf '%s\nns=pid:[1]\n' "$SUP_PID" > "$PIDFILE"      # a live pid this namespace cannot vouch for
+NEXUS_TEST_NOW=2500 _service_health_check_tick
+NEXUS_TEST_NOW=2501 _service_health_check_tick
+NEXUS_TEST_NOW=2502 _service_health_check_tick
+assert_no_file "foreign-namespace supervisor + healthy check ⇒ no inconsistency incident" "$SHDIR/myservice.state"
+rm -f "$OKFLAG"
+NEXUS_TEST_NOW=2600 _service_health_check_tick
+NEXUS_TEST_NOW=2700 _service_health_check_tick
+assert_eq "foreign-namespace supervisor + failing check, past grace: NO svc.sh restart" \
+    "$(grep -c 'restart myservice' "$SVC_CALLS")" "0"
+assert_eq "…escalated as emit-only instead" "$(_sh_field "$SHDIR/myservice.state" status)" "emit-only"
+stop_supervisor
+
+echo
+echo "## #2037: a harness I/O error on its own stderr file is UNKNOWN, never DOWN"
+reset_state
+rm -f "$PIDFILE" "$OKFLAG"
+printf 'myservice\t%s\t./launch.sh\ttest -f ok\t%s/serve.log\n' "$WD" "$WD" > "$REGISTRY"
+NEXUS_TEST_NOW=2800 _service_health_check_tick 2>/dev/null     # genuinely DOWN: grace opened
+mktemp() { printf '%s' "/nonexistent-dir-2037/.health-err.XXXXXX"; }   # the open of it fails
+_log=$(NEXUS_TEST_NOW=2900 _service_health_check_tick 2>&1)     # past grace: a DOWN here restarts
+unset -f mktemp
+assert_eq "harness I/O error past grace: NO restart" "$(grep -c 'restart myservice' "$SVC_CALLS")" "0"
+assert_eq "…incident state left as it was (grace)" "$(_sh_field "$SHDIR/myservice.state" status)" "grace"
+assert_contains "…and the log names a harness I/O error and the path" "$_log" "harness I/O error: cannot open /nonexistent-dir-2037/"
 
 echo
 echo "## recovered-within-grace no longer CLAIMS a supervisor that is dead"
@@ -1705,5 +1740,46 @@ _SERVICE_HEALTH_OPERATOR_ALERT_FN=_sh_operator_alert_noop
 unset MONITOR_SERVICE_HEALTH_UNKNOWN_ALERT_TICKS
 unset MONITOR_SERVICE_HEALTH_CHECK_TIMEOUT_SECONDS
 set_policy ""
+
+# ===========================================================================
+# An operator HOLD (your-org/nexus-code#1938) under the DEFAULT auto-restart
+# policy: never restarted, escalated past grace exactly as an emit-only row,
+# and the incident's `policy` keeps the registry's value (a hold is not a
+# policy; `ng service-incident` selects on that field). Control: the same
+# incident without the hold IS restarted.
+HOLDF="$SVCPIDDIR/myservice.hold"
+echo
+echo "## HELD (#1938) ⇒ never restarted under auto-restart; escalates; policy field untouched"
+reset_stop; rm -f "$HOLDF" "$WORK/svc-rc"; set_policy ""
+assert_eq "the module's hold path is the layout svc.sh writes" \
+    "$(declare -F _sh_hold_file >/dev/null && _sh_hold_file myservice)" "$HOLDF"
+rm -f "$OKFLAG"
+printf 'at=1\niso=2026-10-23T18:00:00-07:00\nby=w1\nreason=step-12 window\n' > "$HOLDF"
+NEXUS_TEST_NOW=70000 _service_health_check_tick 2>/dev/null     # grace
+NEXUS_TEST_NOW=70060 _service_health_check_tick 2>/dev/null     # past grace (30)
+NEXUS_TEST_NOW=70500 _service_health_check_tick 2>/dev/null     # past cooldown (300)
+assert_eq      "held: svc.sh restart NEVER called, though the policy is auto-restart" "$(grep -c 'restart myservice' "$SVC_CALLS")" "0"
+assert_eq      "held: status is the escalation status (emit-only)" "$(_sh_field "$SHDIR/myservice.state" status)" "emit-only"
+assert_eq      "held: the incident's policy keeps the registry's value" "$(_sh_field "$SHDIR/myservice.state" policy)" "auto-restart"
+assert_contains "held: the note names the hold, who and why" "$(_sh_field "$SHDIR/myservice.state" note)" "HELD by operator (since 2026-10-23T18:00:00-07:00 by w1: step-12 window)"
+assert_contains "events: escalate-held" "$(cat "$SHDIR/myservice.events")" "escalate-held"
+emit=$(_service_health_emit_section "$SHDIR" "$ROOT" 2>/dev/null); erc=$?
+assert_eq      "held: the escalation is surfaced to the orchestrator" "$erc" "0"
+assert_contains "held: the emit names the hold, not an emit-only policy" "$emit" "HELD by operator (since 2026-10-23T18:00:00-07:00 by w1: step-12 window)"
+assert_contains "held: the emit offers release, not a restart svc.sh would refuse" "$emit" "svc.sh release myservice"
+assert_not_contains "held: no 'policy emit-only' claim for an auto-restart row" "$emit" "policy emit-only"
+echo "   control: the same incident without the hold IS restarted"
+reset_stop; rm -f "$HOLDF"; rm -f "$OKFLAG"
+NEXUS_TEST_NOW=71000 _service_health_check_tick 2>/dev/null
+NEXUS_TEST_NOW=71060 _service_health_check_tick 2>/dev/null
+assert_eq      "held control: unheld, svc.sh restart issued once" "$(grep -c 'restart myservice' "$SVC_CALLS")" "1"
+echo "   race: a hold that lands between the tick's check and the call (svc.sh rc 77)"
+reset_stop; rm -f "$HOLDF"; rm -f "$OKFLAG"; echo 77 > "$WORK/svc-rc"
+NEXUS_TEST_NOW=72000 _service_health_check_tick 2>/dev/null
+NEXUS_TEST_NOW=72060 _service_health_check_tick 2>/dev/null
+assert_eq      "rc 77: the refused call is not counted as an attempt" "$(_sh_field "$SHDIR/myservice.state" restart_attempts)" "0"
+assert_eq      "rc 77: status escalates (emit-only), not recovering" "$(_sh_field "$SHDIR/myservice.state" status)" "emit-only"
+assert_contains "rc 77: event restart-refused" "$(cat "$SHDIR/myservice.events")" "rc=77: HELD by operator"
+rm -f "$WORK/svc-rc"; reset_stop
 
 th_summary_and_exit

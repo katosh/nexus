@@ -229,13 +229,16 @@ _drifts() {   # <ng-file> <drift-out> <checked-out> <skipped-out>
 # the same footing: each prints its own usage, naming the one flag it parses.
 # `degraded-relocate.sh` (your-org/nexus-code#1724, `ng degraded enter|exit`)
 # is enrolled at birth on the same footing: its --help is its own header.
+# `scan-print.sh` (your-org/nexus-code#2143, `ng scan-print`) is enrolled at
+# birth: its bare invocation prints the usage naming both flags.
 _WALKED_FACADES='send.sh
 longjob-watch.sh
 codex-run.sh
 degraded-probe.sh
 degraded-status.sh
 degraded-relocate.sh
-doctor.sh'
+doctor.sh
+scan-print.sh'
 
 _delegated_scripts() {
     {   grep -oE '"\$_script_dir/[a-z-]+\.sh"' "$NG_SRC" | sed 's|.*/||; s|"||'

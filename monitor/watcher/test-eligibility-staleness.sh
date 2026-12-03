@@ -238,6 +238,14 @@ assert_not_contains "id=100 dropped (whitespace tolerated)" "$out" "id=100 autho
 assert_not_contains "id=200 dropped"                        "$out" "id=200 author"
 assert_contains     "id=300 passes (no entry)"              "$out" "id=300"
 
+echo '=== _filter_processed_comments unit: a rocketed mention is dropped, a 👀-only one passes ==='
+printf 'comment:700\nrocket:700\ncomment:800\n' > "$STATE_DIR/processed-comments.txt"
+input4=$'mention=o/r kind=pr n=3 id=700 author=alice\n  body: done\nmention=o/r kind=pr n=3 id=800 author=alice\n  body: acked only\nmention=o/r kind=pr n=3 id=7000 author=alice\n  body: substring\n'
+out=$(printf '%s' "$input4" | _filter_processed_comments)
+assert_not_contains "rocket:700 drops mention id=700"          "$out" "id=700 author"
+assert_contains     "comment:800 alone keeps mention id=800"   "$out" "id=800"
+assert_contains     "id=7000 (substring of 700) passes"        "$out" "id=7000"
+
 # ---- _filter_emit_cooldown unit assertions ---------------------------
 
 echo '=== _filter_emit_cooldown: first emit passes + stamps history ==='
@@ -314,6 +322,144 @@ assert_not_contains "suppress: id=2 dropped"  "$out" "id=2 author"
 assert_contains     "id=3 surfaces"           "$out" "id=3 author"
 USER_LOGIN="operator"
 export USER_LOGIN
+
+# ---- #1953 item 6: the meta carries the comment's created_at ----------
+#
+# The meta recorded when a comment was EMITTED, never when it was POSTED, so
+# comment-to-emit latency could not be read from the record. The timestamp
+# arrives in a sidecar the snapshot wrote (`$STATE_DIR/comment-created/<id>`).
+echo '=== #1953: created_at= copied from the sidecar into the meta ==='
+MONITOR_EMIT_COOLDOWN_SECONDS=300
+rm -rf "$HIST_DIR" "$STATE_DIR/comment-created"; mkdir -p "$STATE_DIR/comment-created"
+printf '2026-10-24T20:01:02Z\n' > "$STATE_DIR/comment-created/4242"
+out=$(printf '%s' $'issue=10 id=4242 author=alice\n  body: needs a timestamp\n' | _filter_emit_cooldown)
+assert_contains "the block still surfaces" "$out" "id=4242"
+_meta=$(cat "$HIST_DIR/comment-4242.meta" 2>/dev/null)
+assert_contains "meta carries created_at= from the sidecar" "$_meta" "created_at=2026-10-24T20:01:02Z"
+assert_equal    "…as an EXTRA line after ts= and body_sha=, which keep their place" \
+    "$(sed -n '1s/=.*//p;2s/=.*//p;3s/=.*//p' <<<"$_meta" | paste -sd, -)" "ts,body_sha,created_at"
+assert_equal    "the cooldown still reads ts= from the new meta (repeat dropped)" \
+    "$(printf '%s' $'issue=10 id=4242 author=alice\n  body: needs a timestamp\n' | _filter_emit_cooldown)" ""
+
+echo '=== #1953: no sidecar → the line is OMITTED, never empty ==='
+out=$(printf '%s' $'issue=10 id=4343 author=alice\n  body: no sidecar\n' | _filter_emit_cooldown)
+assert_not_contains "no created_at line at all" "$(cat "$HIST_DIR/comment-4343.meta" 2>/dev/null)" "created_at"
+assert_contains     "…while ts= and body_sha= are still written" "$(cat "$HIST_DIR/comment-4343.meta" 2>/dev/null)" "body_sha="
+
+echo '=== #1953: a malformed sidecar is not copied ==='
+printf 'yesterday\n' > "$STATE_DIR/comment-created/4444"
+out=$(printf '%s' $'issue=10 id=4444 author=alice\n  body: malformed\n' | _filter_emit_cooldown)
+assert_not_contains "malformed sidecar → no created_at line" "$(cat "$HIST_DIR/comment-4444.meta" 2>/dev/null)" "created_at"
+
+echo '=== #1953: a re-emit after the sidecar aged out KEEPS the meta value ==='
+rm -f "$STATE_DIR/comment-created/4242"
+_old_ts=$(( $(date +%s) - 3600 ))
+sed -i "s/^ts=.*/ts=$_old_ts/" "$HIST_DIR/comment-4242.meta"
+out=$(printf '%s' $'issue=10 id=4242 author=alice\n  body: needs a timestamp\n' | _filter_emit_cooldown)
+assert_contains "expired stamp re-emits" "$out" "id=4242"
+assert_contains "created_at survives the rewrite" "$(cat "$HIST_DIR/comment-4242.meta" 2>/dev/null)" "created_at=2026-10-24T20:01:02Z"
+
+echo '=== #1953: an id that is NOT a comment id never reads a sidecar ==='
+# issue_new= carries the issue NUMBER; a src=body mention an issue/PR databaseId.
+printf '2026-10-24T20:09:09Z\n' > "$STATE_DIR/comment-created/77"
+printf '2026-10-24T20:09:09Z\n' > "$STATE_DIR/comment-created/3388812345"
+out=$(printf '%s' $'issue_new=77 id=77 author=alice\n  body: new issue\n' | _filter_emit_cooldown)
+assert_contains     "issue_new block surfaces" "$out" "issue_new=77"
+assert_not_contains "issue_new meta has no created_at" "$(cat "$HIST_DIR/comment-77.meta" 2>/dev/null)" "created_at"
+assert_contains     "…but its meta IS written (the absence above is not vacuous)" "$(cat "$HIST_DIR/comment-77.meta" 2>/dev/null)" "body_sha="
+out=$(printf '%s' $'mention=o/r kind=issue n=1499 id=3388812345 author=alice src=body\n  body: hi\n' | _filter_emit_cooldown)
+assert_not_contains "src=body mention meta has no created_at" "$(cat "$HIST_DIR/comment-3388812345.meta" 2>/dev/null)" "created_at"
+assert_contains     "…but its meta IS written" "$(cat "$HIST_DIR/comment-3388812345.meta" 2>/dev/null)" "body_sha="
+rm -rf "$STATE_DIR/comment-created"
+
+# ---- #1955 item 3: a RE-emit asks GitHub whether it was acked since the snapshot
+#
+# Measured on your-nexus#442 c6392294735: snapshot 19:13:14, a bot 👀 posted
+# with a raw `gh api` (not `ng react`, so processed-comments.txt was NOT
+# written) at 19:15:46, re-emitted at 19:20:08 from the 19:13 snapshot.
+# `fake_gh` is the MONITOR_REEMIT_GH_CMD seam: a FUNCTION, so no network.
+echo '=== #1955: live ack recheck before a RE-emit ==='
+MONITOR_EMIT_COOLDOWN_SECONDS=300
+FAKE_REACTIONS='[]'; FAKE_GH_RC=0; : > "$WORK/gh.calls"
+fake_gh() { printf '%s\n' "$*" >> "$WORK/gh.calls"; (( FAKE_GH_RC == 0 )) || return "$FAKE_GH_RC"; printf '%s' "$FAKE_REACTIONS"; }
+MONITOR_REEMIT_GH_CMD=fake_gh
+MONITOR_EMIT_LIVE_ACK_RECHECK=true
+export MONITOR_EMIT_COOLDOWN_SECONDS MONITOR_REEMIT_GH_CMD MONITOR_EMIT_LIVE_ACK_RECHECK
+_expire() {   # <id> <body-line>: an earlier emit, past the cooldown, same body
+    printf 'ts=%s\nbody_sha=%s\n' "$(( $(date +%s) - 3600 ))" \
+        "$(printf '%s' "$2" | sha256sum | awk '{print $1}')" > "$HIST_DIR/comment-$1.meta"
+}
+_calls() { grep -c . "$WORK/gh.calls"; }
+rm -rf "$HIST_DIR"; mkdir -p "$HIST_DIR"; rm -f "$STATE_DIR/processed-comments.txt"
+B=$'  body: snapshots instead'
+IN=$'issue=442 id=6392294735 author=operator\n  body: snapshots instead\n'
+
+_expire 6392294735 "$B"
+FAKE_REACTIONS='[{"content":"eyes","user":{"login":"your-org-bot[bot]"}}]'
+out=$(printf '%s' "$IN" | _filter_emit_cooldown)
+assert_equal "L1 a bot 👀 posted after the snapshot DROPS the re-emit" "$out" ""
+assert_equal "L1 …after exactly one live read" "$(_calls)" "1"
+assert_contains "L1 …of THIS comment's reactions endpoint" "$(cat "$WORK/gh.calls")" "api repos/your-org/your-nexus/issues/comments/6392294735/reactions"
+assert_contains "L1 …and the ack is cached for _filter_processed_comments" \
+    "$(cat "$STATE_DIR/processed-comments.txt" 2>/dev/null)" "comment:6392294735"
+
+rm -f "$STATE_DIR/processed-comments.txt"; _expire 6392294735 "$B"
+FAKE_REACTIONS='[{"content":"eyes","user":{"login":"operator"}}]'
+out=$(printf '%s' "$IN" | _filter_emit_cooldown)
+assert_contains "L2 the OPERATOR's own 👀 is not an ack: the re-emit goes out" "$out" "id=6392294735"
+assert_equal    "L2 …and nothing is cached" "$(cat "$STATE_DIR/processed-comments.txt" 2>/dev/null)" ""
+
+_expire 6392294735 "$B"
+FAKE_REACTIONS='[{"content":"rocket","user":{"login":"operator"}}]'
+out=$(printf '%s' "$IN" | _filter_emit_cooldown)
+assert_equal "L3 a 🚀 by anyone drops it (the snapshot's own predicate)" "$out" ""
+
+rm -f "$STATE_DIR/processed-comments.txt"; _expire 6392294735 "$B"
+FAKE_REACTIONS='[{"content":"eyes","user":{"login":"your-org-bot[bot]"}}]'; FAKE_GH_RC=1
+out=$(printf '%s' "$IN" | _filter_emit_cooldown)
+assert_contains "L4 a FAILED read re-emits as before (never a false ack)" "$out" "id=6392294735"
+FAKE_GH_RC=0
+_expire 6392294735 "$B"; FAKE_REACTIONS='{"message":"Not Found"}'
+out=$(printf '%s' "$IN" | _filter_emit_cooldown)
+assert_contains "L4b an answer that is not a reactions ARRAY re-emits too" "$out" "id=6392294735"
+
+rm -f "$HIST_DIR/comment-7001.meta"; : > "$WORK/gh.calls"
+FAKE_REACTIONS='[{"content":"eyes","user":{"login":"your-org-bot[bot]"}}]'
+out=$(printf '%s' $'issue=9 id=7001 author=operator\n  body: brand new\n' | _filter_emit_cooldown)
+assert_contains "L5 a FIRST emit surfaces" "$out" "id=7001"
+assert_equal    "L5 …without any network read" "$(_calls)" "0"
+
+_expire 6392294735 "$B"; : > "$WORK/gh.calls"
+out=$(printf '%s' "$IN" | MONITOR_EMIT_LIVE_ACK_RECHECK= _filter_emit_cooldown)
+assert_contains "L6 knob UNSET (a suite that never loaded _config.sh): the re-emit goes out" "$out" "id=6392294735"
+assert_equal    "L6 …and no read is made" "$(_calls)" "0"
+
+_expire 5005 $'  body: inline'; : > "$WORK/gh.calls"
+out=$(printf '%s' $'pr_review=12 id=5005 author=operator\n  body: inline\n' | _filter_emit_cooldown)
+assert_equal    "L7 a pr_review= re-emit is acked too" "$out" ""
+assert_contains "L7 …through the PULLS comments endpoint" "$(cat "$WORK/gh.calls")" "api repos/your-org/your-nexus/pulls/comments/5005/reactions"
+
+_expire 77 $'  body: new issue'; : > "$WORK/gh.calls"
+out=$(printf '%s' $'issue_new=77 id=77 author=operator\n  body: new issue\n' | _filter_emit_cooldown)
+assert_contains "L8 issue_new= is not a comment: re-emitted, never asked" "$out" "issue_new=77"
+assert_equal    "L8 …no read" "$(_calls)" "0"
+# L9: the per-invocation read budget (default 2) — three acked re-emits in ONE
+# pass: two are asked and dropped, the third re-emits unasked. The filter runs
+# under a 30 s cap, so an unbounded loop of 10 s reads could empty the cycle.
+for _i in 8001 8002 8003; do _expire "$_i" $'  body: many'; done
+: > "$WORK/gh.calls"; rm -f "$STATE_DIR/processed-comments.txt"
+out=$(printf '%s' $'issue=1 id=8001 author=operator
+  body: many
+issue=1 id=8002 author=operator
+  body: many
+issue=1 id=8003 author=operator
+  body: many
+' | _filter_emit_cooldown)
+assert_equal    "L9 at most 2 live reads per pass" "$(_calls)" "2"
+assert_equal    "L9 …the third, over budget, re-emits exactly as before" "$out" $'issue=1 id=8003 author=operator
+  body: many'
+unset MONITOR_REEMIT_GH_CMD MONITOR_EMIT_LIVE_ACK_RECHECK
+rm -f "$STATE_DIR/processed-comments.txt"
 
 echo
 echo "=== summary: $PASS passed, $FAIL failed ==="

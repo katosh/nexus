@@ -381,15 +381,31 @@ _nexus_instance_lock_field() {
 #                 up (then it is a live peer); if that host is down/gone
 #                 it may be a stale cross-host lock — unverifiable from
 #                 here, so we refuse conservatively and tell the user.
+#   release-pending  same host and boot, the recorded pid namespace is
+#                 OURS, and the recorded holder pid is DEAD here. Then it is
+#                 not a peer in another sandbox: the flock outlived its
+#                 holder, through an fd the holder leaked to a survivor, or
+#                 an NFS unlock still in flight (the state dir is on the
+#                 filer). Measured 2026-10-24 05:11 (bundle 44): a version
+#                 self-restart's `--replace` reaped group 22462 ("group
+#                 empty"), the relaunch and a revive 15 s later were refused
+#                 as "a cockpit in another sandbox" naming that very pid, and
+#                 the lock read free about a minute later; the watcher stayed
+#                 DOWN until a hand restart. Callers WAIT (bounded) for it.
+#                 A recycled recorded pid that is alive again reads
+#                 live-local: the error stays on the refusing side.
 #   unknown       metadata predates host/boot recording → cannot classify.
 #
-# cur_host/cur_boot_id are injectable so the classifier is a pure
-# function under test; production calls read them live.
+# cur_host/cur_boot_id/cur_pidns and the liveness test are injectable so the
+# classifier is a pure function under test; production calls read them live.
+_nexus_pid_alive_here() { [[ "$1" =~ ^[0-9]+$ && -d "/proc/$1" ]]; }
 _nexus_instance_lock_assess() {
     local text="$1"
     local cur_host="${2:-$(hostname 2>/dev/null || echo unknown)}"
     local cur_boot="${3:-$(_nexus_boot_id)}"
-    local rec_host rec_boot
+    local cur_pidns="${4:-$(readlink /proc/self/ns/pid 2>/dev/null)}"
+    local alive_fn="${5:-_nexus_pid_alive_here}"
+    local rec_host rec_boot rec_pidns rec_pid
     rec_host=$(_nexus_instance_lock_field "$text" host) || rec_host=""
     rec_boot=$(_nexus_instance_lock_field "$text" boot_id) || rec_boot=""
     if [[ -z "$rec_host" ]]; then echo unknown; return 0; fi
@@ -397,7 +413,53 @@ _nexus_instance_lock_assess() {
     if [[ -n "$rec_boot" && -n "$cur_boot" && "$rec_boot" != "$cur_boot" ]]; then
         echo stale-reboot; return 0
     fi
+    rec_pidns=$(_nexus_instance_lock_field "$text" pid_ns) || rec_pidns=""
+    rec_pid=$(_nexus_instance_lock_field "$text" pid) || rec_pid=""
+    if [[ -n "$rec_pidns" && "$rec_pidns" != unknown && "$rec_pidns" == "$cur_pidns" \
+          && "$rec_pid" =~ ^[0-9]+$ ]] && ! "$alive_fn" "$rec_pid"; then
+        echo release-pending; return 0
+    fi
     echo live-local
+}
+
+# _nexus_instance_lock_fd_holders <lockfile>
+#
+# The processes IN THIS PID NAMESPACE that hold <lockfile> open, one
+# "pid=<p> comm=<c> pgrp=<g> sid=<s>" line each (fd links and comm only).
+# Used when a release-pending lock does not release within its bound, so the
+# refusal names the survivor instead of guessing. A holder in another
+# namespace, or an NFS unlock in flight, is invisible here: an empty list is
+# "no LOCAL holder", never "nothing holds it".
+_nexus_instance_lock_fd_holders() {
+    local lf p fd st=()
+    lf=$(readlink -f -- "$1" 2>/dev/null) || return 0
+    for p in /proc/[0-9]*; do
+        for fd in "$p"/fd/*; do
+            [[ "$(readlink "$fd" 2>/dev/null)" == "$lf" ]] || continue
+            { read -r -a st < <(sed 's/^[0-9]* ([^)]*) //' "$p/stat"); } 2>/dev/null
+            printf 'pid=%s comm=%s pgrp=%s sid=%s\n' "${p#/proc/}" \
+                "$(cat "$p/comm" 2>/dev/null)" "${st[2]:-?}" "${st[3]:-?}"
+            break
+        done
+    done 2>/dev/null
+}
+
+# _nexus_instance_lock_await_release <lockfile> <max-seconds>
+#
+# Wait, re-probing once a second, while the lock stays HELD and its verdict
+# stays release-pending. 0 = it was released; 1 = still release-pending at
+# the bound; 2 = the verdict changed (a holder whose recorded pid is alive, or
+# from another namespace, took it): never wait out a live peer. On 1 and 2
+# the holder's metadata is printed for the caller's refusal.
+_nexus_instance_lock_await_release() {
+    local lf="$1" max="$2" t=0 h
+    while :; do
+        h=$(_nexus_instance_lock_live "$lf") || return 0
+        [[ "$(_nexus_instance_lock_assess "$h")" == release-pending ]] || { printf '%s' "$h"; return 2; }
+        (( t >= max )) && { printf '%s' "$h"; return 1; }
+        sleep 1
+        t=$(( t + 1 ))
+    done
 }
 
 # _nexus_instance_lock_refusal <metadata-text> <lockfile> [nexus_root]
@@ -412,7 +474,7 @@ _nexus_instance_lock_assess() {
 # holds it. Caller redirects stdout to its own stderr/log.
 _nexus_instance_lock_refusal() {
     local text="$1" lockfile="$2" nexus_root="${3:-${NEXUS_ROOT:-unknown}}"
-    local cur_host verdict rec_host rec_pid rec_sandbox rec_started rec_tmux
+    local cur_host verdict rec_host rec_pid rec_sandbox rec_started rec_tmux _l
     cur_host=$(hostname 2>/dev/null || echo unknown)
     verdict=$(_nexus_instance_lock_assess "$text")
     rec_host=$(_nexus_instance_lock_field "$text" host) || rec_host="?"
@@ -434,6 +496,18 @@ _nexus_instance_lock_refusal() {
             echo "  Assessment: the lock records host ${rec_host}, but this machine has REBOOTED since"
             echo "    (boot id changed) — the recorded holder (pid ${rec_pid}) cannot still be alive."
             echo "    This is almost certainly a STALE lock the NFS lock manager never reclaimed."
+            ;;
+        release-pending)
+            echo "  Assessment: the recorded holder (pid ${rec_pid}) is DEAD in THIS pid namespace, yet the"
+            echo "    lock is still held: an fd it leaked to a survivor, or an NFS unlock still in flight."
+            echo "    Not a peer in another sandbox. It releases by itself; the wait for it timed out."
+            local _fh; _fh=$(_nexus_instance_lock_fd_holders "$lockfile")
+            if [[ -n "$_fh" ]]; then
+                echo "    Local processes holding the lock open (the survivors to stop):"
+                while IFS= read -r _l; do echo "      $_l"; done <<<"$_fh"
+            else
+                echo "    No process in this pid namespace holds it open: an NFS unlock in flight."
+            fi
             ;;
         live-remote)
             echo "  Assessment: the lock is held by a peer on host ${rec_host} (you are on ${cur_host})."
@@ -897,13 +971,57 @@ _watcher_wedged() {
     if (( page < 999999999 )) && (( page > cutoff )); then
         return 0
     fi
+    # A watcher in its DEGRADED loop runs no compose cycle by design; its
+    # fs-guard stamps an off-tree file every degraded tick (skeptic S2 on
+    # #1913, _fs_guard.sh). While that stamp is FRESH the cycle branch does not
+    # judge it; a stale stamp is ignored, so a dead watcher cannot mask a wedge.
+    if _watcher_degraded_alive_fresh "$sd"; then
+        return 1
+    fi
     if [[ -f "$sd/watcher-cycle" ]]; then
-        local cage ccutoff
+        local cage ccutoff cpid page_inst
         cage=$(_watcher_heartbeat_age "$sd/watcher-cycle")
+        # A PREDECESSOR'S CYCLE RECORD IS NOT THIS INSTANCE'S STALL
+        # (your-org/nexus-code#1907). A successor writes its heartbeat at once
+        # but re-anchors the cycle marker only after config load and its locks;
+        # under load the next 30 s probe saw a fresh heartbeat beside the dead
+        # instance's hours-old cycle file, read WEDGED, and restarted it again,
+        # five times in 2.5 min until the crash-loop guard latched. The record
+        # names its writer: when that is not the live heartbeat pid, the cycle
+        # age is capped at the live instance's own age. An instance that never
+        # completes a cycle is still WEDGED once it has lived past the cutoff.
+        cpid=$(_watcher_heartbeat_field "$sd/watcher-cycle" pid)
+        if [[ "$pgid" =~ ^[0-9]+$ && "$cpid" =~ ^[0-9]+$ && "$cpid" != "$pgid" ]]; then
+            page_inst=$(_watcher_process_age "$pgid")
+            [[ "$page_inst" =~ ^[0-9]+$ ]] && (( page_inst < cage )) && cage=$page_inst
+        fi
         ccutoff=$(_watcher_cycle_cutoff "$interval" "$period")
         (( cage > ccutoff )) && return 0
     fi
     return 1
+}
+
+# _watcher_degraded_alive_fresh <state_dir> — 0 when fs-guard's degraded-alive
+# stamp for this state dir exists and is younger than
+# MONITOR_WATCHER_DEGRADED_FRESH_SECONDS (default 120: eight 15 s degraded polls).
+_watcher_degraded_alive_fresh() {
+    local sd="$1" d f e now fresh="${MONITOR_WATCHER_DEGRADED_FRESH_SECONDS:-120}"
+    [[ "$fresh" =~ ^[0-9]+$ ]] || fresh=120
+    d="${NEXUS_FS_DEGRADED_ALIVE_DIR:-${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/nexus-degraded}"
+    f="$d/$(printf '%s' "$sd" | tr -c 'A-Za-z0-9._-' '_').degraded-alive"
+    [[ -f "$f" ]] || return 1
+    e=$(date +%s -r "$f" 2>/dev/null) || return 1
+    now=$(date +%s)
+    (( now - e <= fresh ))
+}
+
+# _watcher_process_age <pid> — seconds since <pid> started; prints nothing
+# (rc 1) when it cannot tell. Seam: WATCHER_PROCESS_AGE_FN (tests).
+_watcher_process_age() {
+    if [[ -n "${WATCHER_PROCESS_AGE_FN:-}" ]]; then "$WATCHER_PROCESS_AGE_FN" "$1"; return; fi
+    local a; a=$(ps -o etimes= -p "$1" 2>/dev/null | tr -d ' ')
+    [[ "$a" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$a"
 }
 
 # _watcher_alive <state_dir> <interval_seconds> [<dead_cutoff_seconds>]
@@ -1285,7 +1403,13 @@ _watcher_youngest_member_age() {
     [[ "$hz" =~ ^[0-9]+$ ]] && (( hz > 0 )) || hz=100
     now=$(date +%s)
     for d in /proc/[0-9]*; do
-        stat=$(cat "$d/stat" 2>/dev/null) || continue
+        # A builtin read, never `$(cat …)` (your-org/nexus-code#1917): this loop
+        # visits EVERY process on the host, and the fork per pid was 1,196 of
+        # the 1,203 forks of one `svc.sh status` (328 s at load ~190). `-d ''`
+        # reads to EOF like cat did, so a newline inside a comm cannot cut the
+        # line; an unreadable (vanished) pid leaves it empty and is skipped.
+        stat=""
+        { IFS= read -r -d '' stat < "$d/stat"; } 2>/dev/null
         [[ -n "$stat" ]] || continue
         rest="${stat##*) }"
         # rest fields: 1=state 2=ppid 3=pgrp 4=session ... 20=starttime
@@ -1320,11 +1444,46 @@ _watcher_heartbeat_ticker_loop() {
     local tick="${3:-20}" target="${4:-}"
     [[ "$tick" =~ ^[0-9]+$ ]] && (( tick >= 1 )) || tick=20
     local tmp="$hb.tick.$BASHPID"
+    # A SECOND REMOUNT SENTINEL, on the ticker's cadence (your-org/nexus-code#1917).
+    # The main loop's sentinel (_fs_remount_check) looks once per loop, and at
+    # load ~200 a loop took 379-740 s and longer: on 2026-10-22 its last
+    # `fs-remount` row was 16:58:31 while the mount was replaced again at
+    # ~17:34, and every service relaunched at 17:28-17:30 sat detached with
+    # nothing on record. This loop beats every <tick> seconds outside the main
+    # loop, so it holds its own fd on NEXUS_ROOT and records a replacement (the
+    # fd's /proc link stops naming the root) the tick it happens, bracketed by
+    # the previous tick (`last_ok`). Same row and file as the main sentinel,
+    # told apart by `context`. Best-effort: a write lost to the blip itself is
+    # lost, and the main sentinel still records the repair when it next looks.
+    # MONITOR_FS_REMOUNT_SENTINEL=0 disables both.
+    local root="${NEXUS_ROOT:-}" sfd="" sbase="" scur="" prev_ok=0 now_s inc="${hb%/*}/fs-incidents.jsonl"
+    # The ticker is a fresh `setsid bash`; if NEXUS_ROOT was not exported to it,
+    # the heartbeat's own path names the root (<root>/monitor/.state/…).
+    [[ -z "$root" && "$hb" == */monitor/.state/* ]] && root="${hb%%/monitor/.state/*}"
+    _wtk_open() {
+        sfd=""; sbase=""
+        [[ "${MONITOR_FS_REMOUNT_SENTINEL:-1}" != 0 && -n "$root" && -d "$root" ]] || return 0
+        { exec {sfd}<"$root"; } 2>/dev/null || { sfd=""; return 0; }
+        sbase=$(readlink "/proc/$BASHPID/fd/$sfd" 2>/dev/null) || sbase=""
+    }
+    _wtk_open
     while kill -0 "$watch_pid" 2>/dev/null; do
         printf 'pid=%d\nts=%s\ntarget=%s\n' "$watch_pid" "$(date -Is)" "$target" \
             > "$tmp" 2>/dev/null && mv -f "$tmp" "$hb" 2>/dev/null || true
+        printf -v now_s '%(%s)T' -1
+        if [[ -n "$sfd" && -n "$sbase" ]]; then
+            scur=$(readlink "/proc/$BASHPID/fd/$sfd" 2>/dev/null) || scur=""
+            if [[ "$scur" != "$sbase" ]]; then
+                { printf '{"event":"fs-remount","context":"watcher heartbeat ticker","detected":%s,"last_ok":%s,"sentinel_was":"%s","sentinel_now":"%s","host":"%s"}\n' \
+                      "$now_s" "$prev_ok" "${sbase//\"/\\\"}" "${scur//\"/\\\"}" "$(hostname 2>/dev/null || echo unknown)" >> "$inc"; } 2>/dev/null || true
+                { exec {sfd}<&-; } 2>/dev/null
+                _wtk_open
+            fi
+        fi
+        prev_ok=$now_s
         sleep "$tick"
     done
+    [[ -n "$sfd" ]] && { exec {sfd}<&-; } 2>/dev/null
     rm -f "$tmp" 2>/dev/null
     return 0
 }
@@ -1442,6 +1601,17 @@ fi
 
 # Historical name, kept for every existing caller. ONE implementation.
 _nexus_dir_writable() { nexus_dir_writable "$@"; }
+
+# Bounded retry of a state write through a short read-only blip
+# (your-org/nexus-code#1905; monitor/_ro_retry.sh). A partial tree without the
+# helper runs each write once, exactly as before it existed.
+if ! declare -F nexus_ro_retry >/dev/null 2>&1 \
+   && [[ -r "${BASH_SOURCE[0]%/*}/../_ro_retry.sh" ]]; then
+    # shellcheck source=monitor/_ro_retry.sh
+    source "${BASH_SOURCE[0]%/*}/../_ro_retry.sh"
+fi
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
 
 # Where Claude Code transcripts live (your-org/nexus-code#1720). The
 # orchestrator freshness / unresponsiveness probes below look under every
@@ -2098,8 +2268,12 @@ _machine_input_stamp() {
     local _mi_epoch
     _mi_epoch=$(date +%s%6N 2>/dev/null)
     [[ "$_mi_epoch" =~ ^[0-9]{16,}$ ]] || _mi_epoch=$(( $(date +%s) * 1000000 ))
-    printf '%s\t%s\t%s\n' "$window" "$_mi_epoch" "$src" >> "$path" 2>/dev/null || true
+    # Ride out a short read-only blip (#1905): a lost stamp makes the guard
+    # read the paste that follows as operator input.
+    nexus_ro_retry --label machine-input-stamp "${path%/*}" \
+        _machine_input_stamp_row "$path" "$window" "$_mi_epoch" "$src" 2>/dev/null || true
 }
+_machine_input_stamp_row() { printf '%s\t%s\t%s\n' "$2" "$3" "$4" >> "$1"; }
 
 # _classify_diff <diff_file>
 #
@@ -3112,7 +3286,7 @@ _nexus_pid_is_claude() {
 # to dominate it, which is the tell that neither figure was re-measured
 # together. The real width is not a property of this host at all: it depends
 # on whether the launcher runs with a CONTROLLING TTY, and a tmux pane always
-# does. Measured 2026-09-10 on clusterk87, guard invoked inside a real tmux
+# does. Measured 2026-09-10 on node03, guard invoked inside a real tmux
 # pane, 1 rep per cell (`monitor/assert-shims-wrapped.sh`, wall clock):
 #
 #   dev b87192b9   respawn shape  42149 ms   worker shape  44092 ms

@@ -150,19 +150,16 @@ read_existing() {
     fi
 }
 
-write_atomic() {
-    local payload="$1"
-    local tmp="$hb_file.$$.tmp"
-    printf '%s\n' "$payload" > "$tmp" 2>/dev/null || {
-        echo "declare-wait.sh: cannot write $tmp" >&2
-        return 1
-    }
-    mv -f "$tmp" "$hb_file" 2>/dev/null || {
-        rm -f "$tmp"
-        echo "declare-wait.sh: cannot rename $tmp to $hb_file" >&2
-        return 1
-    }
-}
+# Every write goes through the ONE locked read-modify-rename
+# (your-org/nexus-code#1935): the read, the merge and the rename happen under
+# an flock shared with every other writer of this file. Each `_dw_*` update
+# below reads the heartbeat ITSELF, inside the lock, and writes the new
+# content to the path it is given; `hb_rmw` renames it over. A failed write
+# is exit 2 on every path now. The add path used to return 0 after a failed
+# rename, so async-run.sh's "this wait is NOT registered" warning could never
+# fire for the one failure it exists to report.
+# shellcheck source=/dev/null
+. "$_dw_dir/_hb_rmw.sh"
 
 # Seed the minimal field set the classifier needs when this is the
 # first writer to touch the file. The PostToolUse hook will fill in
@@ -179,6 +176,41 @@ seed_skeleton() {
         '{window: $window, last_activity: $now, external_waits: [], dismissed_waits: []}'
 }
 
+_dw_existing() {
+    existing=$(read_existing)
+    if [[ "$existing" == '{}' ]]; then
+        existing=$(seed_skeleton)
+    fi
+}
+
+_dw_clear() {
+    _dw_existing
+    printf '%s' "$existing" | jq -c '.external_waits = []' > "$1" 2>/dev/null || return 2
+}
+
+# Sets `had` (rows matched) and `existing` for the caller's report.
+_dw_remove() {
+    _dw_existing
+    had=$(printf '%s' "$existing" | jq -r \
+        --arg k "$kind" --arg i "$id" \
+        '[(.external_waits // [])[] | select(.kind == $k and .id == $i)] | length')
+    [[ "$had" =~ ^[0-9]+$ ]] || had=0
+    printf '%s' "$existing" | jq -c \
+        --arg k "$kind" --arg i "$id" \
+        '.external_waits = ((.external_waits // []) | map(select(.kind != $k or .id != $i)))' \
+        > "$1" 2>/dev/null || return 2
+}
+
+_dw_add() {
+    _dw_existing
+    printf '%s' "$existing" | jq -c \
+        --arg k "$kind" --arg i "$id" --arg d "$desc" \
+        '.external_waits = (
+            ((.external_waits // []) | map(select(.kind != $k or .id != $i)))
+            + [{kind: $k, id: $i, desc: $d}]
+        )' > "$1" 2>/dev/null || return 2
+}
+
 case "${1:-}" in
     --list)
         existing=$(read_existing)
@@ -186,12 +218,7 @@ case "${1:-}" in
         ;;
 
     --clear)
-        existing=$(read_existing)
-        if [[ "$existing" == '{}' ]]; then
-            existing=$(seed_skeleton)
-        fi
-        updated=$(printf '%s' "$existing" | jq -c '.external_waits = []')
-        write_atomic "$updated"
+        hb_rmw "$hb_file" declare-wait.sh _dw_clear || exit 2
         ;;
 
     --remove)
@@ -202,18 +229,8 @@ case "${1:-}" in
         # NO SHAPE GATE ON THE REMOVE PATH — see the matching comment in
         # `declare-no-wait.sh` (your-org/nexus-code#1373 skeptic finding 2).
         # Gating removal strands a malformed row written by the pre-fix code.
-        existing=$(read_existing)
-        if [[ "$existing" == '{}' ]]; then
-            existing=$(seed_skeleton)
-        fi
-        had=$(printf '%s' "$existing" | jq -r \
-            --arg k "$kind" --arg i "$id" \
-            '[(.external_waits // [])[] | select(.kind == $k and .id == $i)] | length')
-        [[ "$had" =~ ^[0-9]+$ ]] || had=0
-        updated=$(printf '%s' "$existing" | jq -c \
-            --arg k "$kind" --arg i "$id" \
-            '.external_waits = ((.external_waits // []) | map(select(.kind != $k or .id != $i)))')
-        write_atomic "$updated" || exit 2
+        had=0
+        hb_rmw "$hb_file" declare-wait.sh _dw_remove || exit 2
         if (( had == 0 )); then
             printf 'declare-wait.sh: MATCHED NOTHING — (%s, %s) was not in external_waits for window %s.\n' \
                 "$kind" "$id" "$window" >&2
@@ -243,17 +260,7 @@ case "${1:-}" in
         desc="${3:-}"
         [[ -n "$kind" && -n "$id" ]] || usage
         wait_id_check "$kind" "$id" || exit 2
-        existing=$(read_existing)
-        if [[ "$existing" == '{}' ]]; then
-            existing=$(seed_skeleton)
-        fi
-        updated=$(printf '%s' "$existing" | jq -c \
-            --arg k "$kind" --arg i "$id" --arg d "$desc" \
-            '.external_waits = (
-                ((.external_waits // []) | map(select(.kind != $k or .id != $i)))
-                + [{kind: $k, id: $i, desc: $d}]
-            )')
-        write_atomic "$updated"
+        hb_rmw "$hb_file" declare-wait.sh _dw_add || exit 2
         ;;
 esac
 

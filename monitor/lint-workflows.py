@@ -302,7 +302,7 @@ def meta_sensitive_jobs(doc, path):
 def lint_file(path):
     """Return (findings, note). findings is a list of (rule_id, message)."""
     try:
-        with open(path, "r") as fh:
+        with open(path, "rb") as fh:
             doc = yaml.safe_load(fh)
     except Exception as exc:
         raise Refusal("%s: unparseable (%s)" % (path, exc))
@@ -2419,7 +2419,7 @@ def selftest():
                 + "jobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n"
                   "      - run: bash monitor/entry.sh\n")
         try:
-            with open(wf) as fh:
+            with open(wf, "rb") as fh:
                 doc = yaml.safe_load(fh)
             findings, _n = _check_path_filter(doc, wf, "w.yml", repo_root=root)
         except Refusal as exc:

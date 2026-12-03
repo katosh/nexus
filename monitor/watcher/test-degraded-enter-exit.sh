@@ -398,10 +398,29 @@ assert_eq       "I1 ng degraded exit reaches the script (nothing in force: rc 0)
 out=$("$MON/ng" degraded bogus 2>&1); rc=$?
 assert_eq       "I2 an unknown sub-verb is refused with the usage"  "$(( rc != 0 )):$(grep -c 'enter \[--force\]' <<<"$out")" "1:1"
 
+echo '=== J. status lists the incidents the watcher recorded (your-org/nexus-code#1923) ==='
+# A blip that healed before anything probed it leaves only the watcher's row.
+# Status must show it, and must NOT move its exit code (history is not an outage).
+rm -f "$SD/fs-incidents.jsonl"; out=$(bash "$MON/degraded-status.sh" --timeout 5 2>&1); rc_without=$?
+assert_contains "J1 no record at all: says so, never a silent blank" "$out" "no incident record"
+_now=$(date +%s)
+{ printf '{"event":"fs-remount","detected":%s,"last_ok":%s,"sentinel_was":"/data/proj-x","sentinel_now":"/"}\n' $(( _now - 60 )) $(( _now - 500 ))
+  printf '{"event":"fs-readonly-blip","detected":%s}\n' $(( _now - 200000 ))
+  printf 'not json\n'; } > "$SD/fs-incidents.jsonl"
+mkdir -p "$WORK/pend"
+printf '{"event":"fs-remount","detected":%s,"sentinel_was":"/data/proj-x","sentinel_now":"/"}\n' $(( _now - 30 )) > "$WORK/pend/fs-incidents.jsonl"
+out=$(NEXUS_FS_INCIDENT_PENDING_DIR="$WORK/pend" bash "$MON/degraded-status.sh" --timeout 5 2>&1); rc_with=$?
+assert_contains "J2 a recent remount is listed, bracketed by its last good probe" "$out" "fs-remount  since last good probe $(date -d "@$(( _now - 500 ))" +%H:%M:%S)"
+assert_not_contains "J3 a row older than the window is not" "$out" "fs-readonly-blip"
+assert_contains "J4 a row still buffered off-tree is listed and marked" "$out" "(buffered off-tree)"
+assert_contains "J5 an unparseable row is counted, never silently dropped" "$out" "1 unparseable row(s) skipped"
+assert_eq       "J6 the exit code is unchanged by history" "$rc_with" "$rc_without"
+rm -f "$SD/fs-incidents.jsonl"; rm -rf "$WORK/pend"
+
 # EXPECTED-COUNT GUARD (test-summary-honesty-manifest.sh, count=exact): a
 # dropped or added assertion is a FAIL, never a quieter green.
-#   A 8 | B 6 | C 8 | D 11 (or 1 skip) | E 17 | L 5 | F 7 | M 24 | G 1 + (2 + one per surface) | H 5 | I 2
-EXPECTED=$(( 8 + 6 + 8 + _D_RAN + 17 + 5 + 7 + 24 + 1 + _G_RAN + 5 + 2 ))
+#   A 8 | B 6 | C 8 | D 11 (or 1 skip) | E 17 | L 5 | F 7 | M 24 | G 1 + (2 + one per surface) | H 5 | I 2 | J 6
+EXPECTED=$(( 8 + 6 + 8 + _D_RAN + 17 + 5 + 7 + 24 + 1 + _G_RAN + 5 + 2 + 6 ))
 _total=$(( PASS + FAIL ))
 if (( _total != EXPECTED )); then
     printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected.\n' "$_total" "$EXPECTED" >&2

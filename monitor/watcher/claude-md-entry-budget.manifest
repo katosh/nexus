@@ -20,6 +20,14 @@
 # ceiling is one that has already outgrown the section's purpose (a rule, its
 # measurement, its remedy) and belongs in a skill with a one-line row here.
 #
+# ── CENSUS after your-org/nexus-code#1949 (2026-10-24) ──────────────────────
+# CLAUDE.md now holds one-line rules (202 lines); the long form is in
+# docs/reference/agent-traps.md. Bold bullets are counted across the whole
+# file. The file ceiling exists because Anthropic's guidance for CLAUDE.md is
+# under 200 lines ("longer files consume more context and reduce adherence").
+# Raise a ceiling only with a reason on the PR.
+#
 # ── COLUMNS  key=value ─────────────────────────────────────────────────────
-entry_lines_ceiling=120
+entry_lines_ceiling=12
 entries_ceiling=40
+file_lines_ceiling=230

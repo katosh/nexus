@@ -1,0 +1,3235 @@
+#!/usr/bin/env python3
+"""monitor/job-precheck — the notice desk's MECHANICAL checklist, for one sbatch script.
+
+    ng job-precheck <sbatch-script> [--sbatch-args "..."] [--submit-dir DIR]
+                    [--expect-head SHA] [--config PATH] [--deadline S]
+
+WHY. Ruling DESK-TRIM r1 (operator-approved 2026-11-04) lets a SMALL job skip
+the notice desk once a precheck exists: under ~10 CPU-h, no served read, and
+writes only to a fresh own-lane dir. This is that precheck. It automates the
+desk checklist items a machine can verify. It does not replace the desk for
+anything it reports as small=no or FAIL.
+
+WHAT IT CHECKS (item names are the words after `FAIL`):
+  syntax   `bash -n` accepts the script. A python (or other non-bash) launcher is out of
+           scope: `FAIL syntax: not a bash script (out of scope; desk)`.
+  options  the #SBATCH block parses: no inline `#` comment (the sandbox
+           wrapper refuses it), no #SBATCH line after the first command
+           (sbatch silently IGNORES it), no unparseable --array.
+  repo     (1) the script is a TRACKED file in a repository whose root
+           monitor/repo-root.sh calls `root` or `linked-worktree` (never a
+           walk-up to an enclosing repository); tracked files are clean;
+           HEAD matches --expect-head when given. Prints HEAD and the sha256
+           of the script and of every file it names that exists in the repo.
+  exclude  (2) every node of the configured exclude list is excluded, by an
+           #SBATCH line or --sbatch-args (command line wins, as in sbatch).
+  export   (2b) a hand-written job's effective --export is NONE (header or --sbatch-args);
+           a verified template carries it.
+  floor    (0) a `ng job-new` template job (`# NEXUS-JOB-FLOOR` header, #509):
+           `job-new --check` must verify the floor byte for byte. Then the
+           template's lines are exempt from the per-line step checks (a FAIL
+           on a template line is a tool bug); a deny or hard-link hit still
+           counts. An M2 (Chromium) memory form is accepted only this way.
+  time     (3) --time is H:MM:SS or D-HH:MM:SS (a bare "1:00" is MM:SS, ONE
+           MINUTE), and >= sum(timeout N + -k K) over the script + margin.
+           With an OUTER re-exec (`exec timeout -k K T bash <this script>` in
+           an `if`): inner bound + margin <= T and T + K + 180 <= --time; the
+           inner bounds are inside T, never added to it (#509). A timeout in a
+           loop or a function body counts x N inside a `# job-new: repeat N`
+           region, and is small=no without one (a template job: FAIL).
+           Every step runs under `timeout -k`: Slurm here does not enforce
+           --time, so nothing else bounds the job.
+  mem      (4) --mem (or --mem-per-cpu/-gpu) is set AND an in-job guard is
+           present (`ulimit -v N` or a configured guard name such as
+           slurm-mem-guard.sh), and the guard's limit is <= --mem.
+  stdin    (5) the sandbox sbatch wrapper feeds the job BODY on stdin. So:
+           no `exec <...` on the body, no body-level `read`/`mapfile` without
+           a redirect, every child step has its stdin redirected, an END
+           marker is printed after the last step, and the script ends with
+           `exit <rc>` (a trailing echo reports COMPLETED 0:0).
+  outdir   (6) every `mkdir` target does not exist yet, and the script
+           refuses to overwrite (`set -C`, or mkdir without -p whose failure
+           stops the job).
+  small    (7) NOT a failure: requested cpu-h (cpus x time x array) under
+           the ceiling, no --exclusive, every path the script names
+           classified as own-repo or an allowed prefix (none under a barred
+           or served prefix, none unclassifiable), every write target inside
+           a fresh mkdir dir, every named repo file tracked.
+
+OUTPUT. Detail lines start with two spaces. The LAST line is the verdict:
+    JOB-PRECHECK PASS small=yes|no sha=<script sha256> head=<commit> conf=<path> conf_sha=<sha256 of the parsed bytes>
+    JOB-PRECHECK FAIL <item>: <reason>          (one per failure)
+    JOB-PRECHECK ERROR <stage>: <what crashed>  (the precheck itself broke)
+    JOB-PRECHECK ERROR env: <NAME> unset        (NEXUS_ROOT, or SANDBOX_PROJECT_DIR for a template job)
+A FAIL or ERROR prints `conf=… conf_sha=…` as a detail line first. stderr lines start
+`jp-progress:`, never with the verdict's name. The served map may hold SERVEDBYPREFIX rows
+(link_name `<farm>:<rel-dir>/`, link_text and realpath prefixes, absolute dirs ending in `/`
+for the real one); prefix rows may not nest or repeat.
+
+EXIT CODES (1 is never produced on purpose, so a bare crash cannot pose as a
+verdict):
+    0   PASS small=yes        the only code that means "no desk notice"
+    10  FAIL                  one or more items failed
+    11  PASS small=no         mechanically sound, but the desk must see it
+    64  usage
+    70  ERROR                 deadline (--deadline S, default 120 s, whole run: `ERROR
+                              <phase>: deadline <S>s`), internal error, unreadable config or served map, an
+                              unreadable or unparsable /proc/self/mountinfo, or a
+                              filesystem call that outlived its timeout; NOT a verdict
+
+PATH DISCIPLINE. A path is classified TEXTUALLY against the barred list and
+the served-link map before anything stats it (barred-paths.txt: "refuse
+textually BEFORE any stat"). Symlinks are followed by readlink, never
+realpath, and the new path is re-classified textually before the next lstat,
+so a link pointing into a served tree is refused, not followed. Paths in the
+script's repository and in allowed prefixes are resolved this way first; then
+EVERY path that passed is lstat-ed component by component from `/` (the
+inode probe below), including paths outside the repository, so ancestor
+directories of served paths are lstat-ed (metadata only) and nothing under a
+barred or served prefix is. `mkdir` targets are lstat-ed to check that they
+are absent. The ONE directory walk is the job's own repository (tracked,
+untracked and ignored entries; lstat only, nothing opened, symlinked dirs not
+followed, entries under a prefix skipped by text), bounded by the scan
+budgets: beyond them small=no. Every probe/walk lstat or listing runs under a
+timeout (LSTAT_TIMEOUT, chosen 60 s): a hung NFS mount or a stuck automount
+gives ERROR 70, never a PASS.
+
+SERVED INODES (#1997 JP-INO). A served file whose inode has a second name (a
+hard-linked lane twin) is reached by a path no prefix names. So every path that
+passes the textual check is then lstat-ed component by component from `/`
+(each symlink read by readlink and the new path re-checked textually first) and
+its (st_dev, st_ino) compared with the map's SHARELINK / UNRESOLVED-TWIN rows:
+a match is SERVED, whatever the path. The map's dev= is never used (NFS st_dev
+is per host); a row's filesystem is this host's mount (/proc/self/mountinfo)
+holding its realpath, by text. A regular file with 2+ links that matches no row
+is REFUSED (small=no, not read). The one exemption needs ALL of: a system_prefix,
+a block-device filesystem (major != 0), and a filesystem (by mountinfo) that holds
+no barred, served or deny path (a hard link cannot cross a filesystem;
+/usr/bin/python3 is the case). A system_prefix alone is never sufficient. The
+probe lstats each path's own components from `/`, so ancestors of served paths
+are lstat-ed (metadata only); nothing under a prefix is. Files inside the job's repository
+keep their own hard-link refusal, and the repository walk refuses every
+UNTRACKED or IGNORED regular file with 2+ links, and every untracked symlink
+leading to one. A repository DIRECTORY handed to the job (an argument, an
+absolute path, or a relative literal in tracked code) outside its fresh dirs
+gives small=no. A map row of unknown kind, a malformed hard-link row, a
+link_name that is not its realpath_recorded, or a twin slot repeating the
+share path is ERROR (70).
+
+COVERAGE BOUNDARY (what a PASS does not certify):
+  * Paths built at run time (`$(...)`, unknown variables, `${V:-x}`) are
+    UNCLASSIFIABLE and make small=no; bare words without a `/` are never seen
+    as paths at all.
+  * Writes made by a program (python's open()) are invisible; only shell
+    redirections and cp/mv/rsync/ln/install/tee/touch/rm/... targets count.
+  * Timeouts inside loops or function bodies have no knowable bound without a
+    `# job-new: repeat N` region (small=no); functions are analysed where they
+    are defined, and a call after the definition is not itself a step.
+  * A multi-process job still needs an RSS watchdog: a `ulimit -v` guard is
+    per process (slurm-mem-guard.sh header). This precheck cannot see that.
+  * Directory arguments: a repository directory makes small=no (it is not
+    enumerated as an input); a directory under an allowed prefix is unpinned
+    (small=no) and is not walked either.
+  * Relative paths opened by code: only quoted literals in TRACKED code are
+    resolved (against the repo root, the file's dir and the submit dir); a path
+    a program builds at run time is invisible. The repository walk is what
+    catches a hard-linked file reached that way inside the repository; outside
+    it, only the textual deny check applies (`../served/x` is refused, an
+    unprefixed outside file is not judged).
+  * TOCTOU: every verdict is a fact about the SUBMIT host at CHECK time. A file
+    linked, a share added (before the map is re-pinned) or a mount that differs
+    on the compute node after the check is not covered.
+  * nlink 1 after an unlink: a served inode whose other names were all removed
+    reads nlink 1 and, unmapped, is not refused by the hard-link rule; it then
+    rests on the textual prefixes (the map, the barred list, deny_prefix).
+
+CONFIG. `--config PATH`, else $NEXUS_JOB_PRECHECK_CONF, else
+$NEXUS_ROOT/monitor/.state/job-precheck.conf. Format and keys:
+monitor/job-precheck.conf.example. A missing or malformed config, or a
+barred list / served map whose sha256 differs from the pinned one, is ERROR
+(70), never a PASS.
+
+TEST HOOK. NEXUS_JOB_PRECHECK_FAULT=<stage> raises inside that stage, so the
+suite proves a crash anywhere exits 70 and never reaches a PASS line;
+NEXUS_JOB_PRECHECK_FAULT=lstat-hang makes every timed filesystem call hang
+(lstat-hang:probe, :walk or :lit only that site's calls), and
+NEXUS_JOB_PRECHECK_LSTAT_TIMEOUT=<s> lowers the timeout (it can only turn a
+slow answer into ERROR, never into a PASS).
+"""
+
+import hashlib
+import io
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+EXIT_PASS_SMALL = 0
+EXIT_FAIL = 10
+EXIT_PASS_LARGE = 11
+EXIT_USAGE = 64
+EXIT_ERROR = 70
+
+HASH_MAX_BYTES = 256 * 1024 * 1024   # chosen: larger repo files are not hashed (small=no)
+SCAN_FILE_MAX = 32 * 1024 * 1024     # chosen: a larger tracked file is not scanned (small=no)
+SCAN_TOTAL_MAX = 512 * 1024 * 1024   # chosen: repo-scan byte budget (beyond: small=no)
+SCAN_FILES_MAX = 20000               # chosen: repo-scan file budget (beyond: small=no)
+SCAN_DIRS_MAX = 2000                 # chosen: code-directory listing budget (beyond: small=no)
+CODE_EXT = {'.py', '.pyc', '.pyo', '.so', '.R', '.r', '.sh', '.bash', '.pl', '.pm', '.jl', '.js',
+            '.mjs', '.yaml', '.yml', '.json', '.toml', '.cfg', '.ini', '.conf', '.pth'}
+CODE_NAMES = {'Makefile', 'Snakefile', '.Rprofile', '.Renviron', '.env'}
+# a quoted relative path-ish literal in code (F1 ii): no `/` first, no `~`, `%`, `{`, spaces
+REL_LITERAL_RE = re.compile(r'''(["'])([A-Za-z0-9_.][A-Za-z0-9_./+-]{0,254})\1''')
+DYNAMIC_IMPORT_RE = (r'importlib\.import_module\(|__import__\(|sys\.path\.(insert|append|extend)'
+                     r'|runpy\.run_|spec_from_file_location|imp\.load_')
+# search-path variables: every element must be the inherited value or a tracked repo dir
+SEARCH_VARS = {'PYTHONPATH', 'PATH', 'R_LIBS', 'R_LIBS_USER', 'R_LIBS_SITE', 'PERL5LIB', 'PERLLIB',
+               'JULIA_LOAD_PATH', 'JULIA_DEPOT_PATH', 'NODE_PATH', 'LD_LIBRARY_PATH', 'CLASSPATH',
+               'PYTHONUSERBASE'}
+# variables that inject code by themselves: any assignment => small=no
+INJECT_VARS = {'LD_PRELOAD', 'LD_AUDIT', 'PYTHONSTARTUP', 'PYTHONHOME', 'BASH_ENV', 'ENV',
+               'R_PROFILE', 'R_PROFILE_USER', 'R_ENVIRON', 'R_ENVIRON_USER', 'PYTHONINSPECT'}
+GIT_TIMEOUT = 60                     # chosen: seconds per git/bash -n call
+LSTAT_TIMEOUT = 60.0                 # chosen: seconds one probe/walk lstat or listing may take
+
+USAGE = ('usage: job-precheck <sbatch-script> [--sbatch-args "..."] [--submit-dir DIR] '
+         '[--expect-head SHA] [--config PATH] [--deadline S]')
+
+
+class PrecheckError(Exception):
+    """The precheck itself could not run (config, lexer, tool). Exit 70."""
+
+
+class EnvError(PrecheckError):
+    """A variable the verdict needs is unset: `ERROR env: <NAME> unset`, exit 70 (#2099)."""
+
+
+def no_nul(p, where):
+    """Every path built from TEXT (the script, a config line, a tracked file's content) passes
+    here before an os call. os.* raises ValueError on a NUL byte; that was an unnamed
+    `internal ValueError` crash (descent2's measurement, JP-INO r2: a tracked PNG/TTF whose
+    bytes held `/…\0…`). Now it is a NAMED ERROR 70, never a verdict."""
+    if '\0' in p:
+        raise PrecheckError('%s %r contains a NUL byte: no filesystem call can take it, so '
+                            'it cannot be classified (no verdict)' % (where, p[:80]))
+    return p
+
+
+PROGRESS_EVERY = 200                 # chosen: files per stderr progress line of the repo scan
+_T0 = time.monotonic()
+_STAGES = []                         # (stage, monotonic start): the stderr timing summary
+
+
+DEADLINE = 120.0                     # chosen: seconds the whole run may take (--deadline S)
+_DL = {'s': DEADLINE, 'off': False}
+
+
+class DeadlineError(PrecheckError):
+    """The global deadline passed: ERROR <phase>: deadline <S>s, exit 70, never silent."""
+
+
+def check_deadline():
+    if not _DL['off'] and time.monotonic() - _T0 > _DL['s']:
+        _DL['off'] = True        # the summary and the verdict line must still print
+        st = _STAGES[-1][0] if _STAGES else 'config'
+        raise DeadlineError('%s: deadline %gs' % (st, _DL['s']))
+
+
+def progress(msg):
+    """#2075: stderr only (stdout carries the verdict), so a slow run reads as working. stdout is
+    flushed first, so a merged stream keeps the order of events. The prefix `jp-progress` never
+    contains the verdict's name (#2082). Also the deadline check."""
+    sys.stdout.flush()
+    sys.stderr.write('jp-progress: [%7.1fs] %s\n' % (time.monotonic() - _T0, msg))
+    sys.stderr.flush()
+    check_deadline()
+
+
+def conf_line():
+    """The conf identity as a detail line before a FAIL or ERROR verdict (a PASS carries it)."""
+    if _CONF_ID['id']:
+        print('  ' + _CONF_ID['id'])
+
+
+def timing_summary():
+    """Called on every exit path, before the final stdout line; it can never raise past it."""
+    _DL['off'] = True
+    try:
+        end = time.monotonic()
+        marks = _STAGES + [('end', end)]
+        parts = ['%s %.1fs' % (st, marks[k + 1][1] - t) for k, (st, t) in enumerate(marks[:-1])]
+        progress('timing: %s; total %.1fs' % (', '.join(parts) or 'no stage reached', end - _T0))
+    except Exception:          # a diagnostics line never changes the verdict or the exit code
+        pass
+
+
+def fault(stage):
+    _STAGES.append((stage, time.monotonic()))
+    if os.environ.get('NEXUS_JOB_PRECHECK_FAULT') == 'hang:' + stage:
+        time.sleep(3600)         # test only: a main-thread block no check_deadline() can interrupt
+    if os.environ.get('NEXUS_JOB_PRECHECK_FAULT') == stage:
+        raise RuntimeError('injected fault (NEXUS_JOB_PRECHECK_FAULT=%s)' % stage)
+
+
+class ProbeTimeout(Exception):
+    """A filesystem call outlived LSTAT_TIMEOUT: no verdict (exit 70). Not a PrecheckError
+    subclass on purpose: main() must exit with os._exit, because the stuck call's thread
+    cannot be joined."""
+
+
+def lstat_timeout():
+    """LSTAT_TIMEOUT, or $NEXUS_JOB_PRECHECK_LSTAT_TIMEOUT (a positive float). Lowering it
+    can only turn a slow answer into an ERROR, never into a PASS."""
+    v = os.environ.get('NEXUS_JOB_PRECHECK_LSTAT_TIMEOUT')
+    if v is None:
+        return LSTAT_TIMEOUT
+    try:
+        t = float(v)
+    except ValueError:
+        t = 0.0
+    if not t > 0:
+        raise PrecheckError('NEXUS_JOB_PRECHECK_LSTAT_TIMEOUT=%r is not a positive number' % v)
+    return t
+
+
+_WORKER = {}
+
+
+def _worker_loop(q):
+    while True:
+        fn, args, site, box, done = q.get()
+        try:
+            f = os.environ.get('NEXUS_JOB_PRECHECK_FAULT')
+            if f == 'lstat-hang' or f == 'lstat-hang:%s' % site:
+                time.sleep(3600)
+            box['v'] = fn(*args)
+        except BaseException as e:   # handed to the caller
+            box['e'] = e
+        done.set()
+
+
+def timed(fn, *args, **kw):
+    """fn(*args) on ONE persistent daemon worker thread, bounded by lstat_timeout() per call.
+    The probe and the repo walk lstat paths OUTSIDE the walk roots, where a hung NFS mount or
+    an automount can block: such a call raises ProbeTimeout (ERROR 70) instead of hanging
+    the precheck. Errors from fn propagate unchanged. A call stuck in uninterruptible sleep
+    keeps its thread (and so possibly the process exit) waiting, but main() prints and
+    flushes the ERROR line first and leaves by os._exit. kw site= tags the call for the
+    test hook (probe, walk, lit)."""
+    site = kw.pop('site', None)
+    if kw:
+        raise TypeError('timed: unexpected %r' % sorted(kw))
+    if 'q' not in _WORKER:
+        import queue
+        _WORKER['q'] = queue.Queue()
+        t = threading.Thread(target=_worker_loop, args=(_WORKER['q'],))
+        t.daemon = True
+        t.start()
+    box, done = {}, threading.Event()
+    _WORKER['q'].put((fn, args, site, box, done))
+    lim = lstat_timeout()
+    left = _DL['s'] - (time.monotonic() - _T0)
+    if not _DL['off'] and left < lim:
+        if not done.wait(max(left, 0.001)):
+            check_deadline()
+    elif not done.wait(lim):
+        raise ProbeTimeout('%s(%s) did not return within %gs (a hung or slow filesystem): no '
+                           'verdict' % (getattr(fn, '__name__', 'call'),
+                                        ', '.join(map(repr, args))[:120], lim))
+    if 'e' in box:
+        raise box['e']
+    return box['v']
+
+
+# ───────────────────────────── config ─────────────────────────────
+
+CONF_SCALARS = {'small_cpu_hours_max', 'time_margin_seconds', 'barred_paths',
+                'barred_paths_sha256', 'served_map', 'served_map_sha256', 'exclude_nodes'}
+CONF_LISTS = {'deny_prefix', 'allow_prefix', 'scratch_prefix', 'mem_guard_name', 'system_prefix',
+              'mem_exempt_name'}
+CONF_REQUIRED = set(CONF_SCALARS)
+# Optional: the sandbox state dir that holds the real Slurm logs. `ng job-new` requires a
+# template job's `state` to equal it (else $SANDBOX_PROJECT_DIR/.sandbox-state), #509 skeptic F1.
+CONF_SCALARS = CONF_SCALARS | {'sandbox_state_dir'}
+# Optional: the ONE interpreter an M2 template job's watchdog may run under, and its sha256. The
+# checker fixes it, never the lane (#509 skeptic G1: a lane-chosen --python faked the self-test).
+CONF_SCALARS = CONF_SCALARS | {'m2_python', 'm2_python_sha256'}
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_CONF_ID = {'id': None}              # `conf=<path> conf_sha=<sha256 of the parsed bytes>` (#2000)
+
+
+def load_config(path):
+    fault('config')
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+        lines = raw.decode('utf-8').splitlines()
+    except OSError as e:
+        raise PrecheckError('cannot read config %s: %s' % (path, e.strerror or e))
+    except UnicodeDecodeError as e:
+        raise PrecheckError('config %s is not UTF-8: %s' % (path, e))
+    _CONF_ID['id'] = 'conf=%s conf_sha=%s' % (path, hashlib.sha256(raw).hexdigest())  # the parsed bytes
+    conf = {k: [] for k in CONF_LISTS}
+    for n, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if not s or s.startswith('#'):
+            continue
+        if '=' not in s:
+            raise PrecheckError('config %s:%d: expected `key = value`' % (path, n))
+        k, v = (x.strip() for x in s.split('=', 1))
+        if k in CONF_LISTS:
+            conf[k].append(v)
+        elif k in CONF_SCALARS:
+            if k in conf:
+                raise PrecheckError('config %s:%d: %s given twice' % (path, n, k))
+            conf[k] = v
+        else:
+            raise PrecheckError('config %s:%d: unknown key %r' % (path, n, k))
+    missing = sorted(CONF_REQUIRED - set(conf))
+    if missing:
+        raise PrecheckError('config %s: missing key(s) %s' % (path, ', '.join(missing)))
+    try:
+        conf['small_cpu_hours_max'] = float(conf['small_cpu_hours_max'])
+        conf['time_margin_seconds'] = int(conf['time_margin_seconds'])
+    except ValueError as e:
+        raise PrecheckError('config %s: %s' % (path, e))
+    conf['exclude_nodes'] = [x for x in conf['exclude_nodes'].replace(' ', '').split(',') if x]
+    if not conf['exclude_nodes']:
+        raise PrecheckError('config %s: exclude_nodes is empty' % path)
+    if not conf['system_prefix']:
+        conf['system_prefix'] = list(SYSTEM_ROOTS)
+    if not conf['mem_exempt_name']:
+        conf['mem_exempt_name'] = ['slurm-env-assert.sh', 'job-scratch.sh']
+    for k in ('deny_prefix', 'allow_prefix', 'scratch_prefix', 'system_prefix'):
+        for p in conf[k]:
+            if not p.startswith('/'):
+                raise PrecheckError('config %s: %s %r is not absolute' % (path, k, p))
+    conf['path'] = path
+    return conf
+
+
+def pinned_read(path, want_sha, label):
+    """Read a record by EXACT path and refuse it unless its sha256 is the pinned one."""
+    try:
+        got = sha256_file(no_nul(path, 'the %s path' % label))
+    except OSError as e:
+        raise PrecheckError('cannot read %s %s: %s' % (label, path, e.strerror or e))
+    if got != want_sha.strip().lower():
+        raise PrecheckError('%s %s has sha256 %s, config pins %s: the record changed; '
+                            'nothing can be classified until the config is updated'
+                            % (label, path, got[:12], want_sha.strip()[:12]))
+    with open(path, encoding='utf-8') as f:
+        return f.read().splitlines()
+
+
+def load_barred(conf):
+    out = []
+    for n, raw in enumerate(pinned_read(conf['barred_paths'], conf['barred_paths_sha256'],
+                                        'barred list'), 1):
+        s = raw.strip()
+        if not s or s.startswith('#'):
+            continue
+        if not s.startswith('/'):
+            raise PrecheckError('barred list line %d is not an absolute prefix: %r' % (n, s))
+        out.append(('barred', s))
+    if not out:
+        raise PrecheckError('barred list %s has no entries' % conf['barred_paths'])
+    return out
+
+
+SERVED_HEADER = ['section', 'link_name', 'link_text', 'realpath_recorded', 'hop',
+                 'content_sha256', 'content_sha_kind', 'latest_source']
+
+
+# Row kinds (column `section`). An unknown kind is an ERROR, never skipped: a kind this
+# precheck does not know may carry a protective claim it would silently drop (#1997 JP-INO).
+SERVED_PATH_KINDS = {'LINK', 'EVIDENCE', 'SERVEDBYLINK', 'HISTORY'}
+# SERVEDBYPREFIX (#2024): one row stands for every per-file link under a link farm.
+# link_name = `<farm>:<rel-dir>/`, link_text = the link-text prefix, realpath_recorded = the
+# real-path prefix: both prefixes enter the deny list as directories. Rows may not overlap.
+SERVED_PREFIX_KIND = 'SERVEDBYPREFIX'
+# Hard-link rows (map v11): a served SHARE file whose inode has other names. link_name and
+# realpath_recorded are the share path; link_text is a ';'-list of the twins (SHARELINK:
+# absolute paths; UNRESOLVED-TWIN: the token UNRESOLVED, a twin nobody has named).
+SERVED_INODE_KINDS = {'SHARELINK', 'UNRESOLVED-TWIN'}
+SERVED_KINDS = SERVED_PATH_KINDS | SERVED_INODE_KINDS | {SERVED_PREFIX_KIND}
+# dev= is recorded but NOT used: NFS st_dev differs per host (the filesystem is keyed at
+# check time from this host's mount table instead; see MountTable). So any token is
+# accepted there (map v11 r3 records `dev=unrecorded` for rc5's twins).
+HOP_INODE_RE = re.compile(r'^hard link nlink=(\d+) ino=(\d+) dev=(\S+) owner=(\S+)$')
+
+
+def load_served(conf):
+    """-> (paths, inodes). paths: every absolute path the map records (link targets,
+    realpaths, the link files named by EVIDENCE rows, the twins of SHARELINK rows), in any
+    section: a superset of what is served now. inodes: (line, kind, ino, realpath) for every
+    hard-link row. A row of unknown kind, or a malformed hard-link row, is an ERROR."""
+    lines = pinned_read(conf['served_map'], conf['served_map_sha256'], 'served map')
+    rows = [(n, r) for n, r in enumerate(lines, 1) if r and not r.startswith('#')]
+    if not rows or rows[0][1].split('\t') != SERVED_HEADER:
+        raise PrecheckError('served map %s: header is not %s' % (conf['served_map'],
+                                                                 '\\t'.join(SERVED_HEADER)))
+    out, inodes, farms = [], [], []
+    for n, r in rows[1:]:
+        f = r.split('\t')
+        if len(f) != len(SERVED_HEADER):
+            raise PrecheckError('served map %s: row with %d fields: %r'
+                                % (conf['served_map'], len(f), r[:80]))
+        kind = f[0]
+        if kind not in SERVED_KINDS:
+            raise PrecheckError('served map %s line %d: unknown row kind %r (known: %s); a '
+                                'kind this precheck does not understand is never skipped'
+                                % (conf['served_map'], n, kind[:40], ', '.join(sorted(SERVED_KINDS))))
+        if kind == SERVED_PREFIX_KIND:
+            farm, sep, rel = f[1].partition(':')
+            for what, v in (('link_name <farm>:<rel-dir>/', f[1] if sep and farm.startswith('/')
+                             else ''), ('realpath prefix', f[3] if f[3].startswith('/') else '')):
+                if not v.endswith('/') or '\0' in v:
+                    raise PrecheckError('served map %s line %d: SERVEDBYPREFIX %s must be an '
+                                        'absolute directory ending in "/": %r'
+                                        % (conf['served_map'], n, what, v[:80]))
+            key = os.path.normpath(farm + '/' + rel)
+            for m, k in farms:
+                if key == k or under(key, k) or under(k, key):
+                    raise PrecheckError('served map %s line %d: SERVEDBYPREFIX %s overlaps the '
+                                        'row at line %d (%s): prefix rows may not nest or repeat'
+                                        % (conf['served_map'], n, key, m, k))
+            farms.append((n, key))
+            for cell in (f[2], f[3]):
+                if cell.strip().startswith('/'):
+                    out.append(('served', cell.strip()))
+            continue
+        if kind in SERVED_INODE_KINDS:
+            inodes.append(_inode_row(conf['served_map'], n, f))
+            for t in f[2].split(';'):
+                if t.startswith('/'):
+                    out.append(('served', t))
+            out.append(('served', f[3]))
+            continue
+        for cell in (f[2], f[3]):
+            cell = cell.strip()
+            if cell.startswith('link file /'):
+                cell = cell[len('link file '):].strip()
+            if cell.startswith('/'):
+                out.append(('served', cell))
+    if not out:
+        raise PrecheckError('served map %s yielded no paths' % conf['served_map'])
+    return out, inodes
+
+
+def _inode_row(path, n, f):
+    """One SHARELINK / UNRESOLVED-TWIN row, validated whole; any defect is an ERROR."""
+    kind = f[0]
+
+    def bad(why):
+        raise PrecheckError('served map %s line %d: malformed %s row (%s): %r'
+                            % (path, n, kind, why, '\t'.join(f)[:120]))
+    m = HOP_INODE_RE.match(f[4])
+    if not m:
+        bad('hop is not `hard link nlink=N ino=I dev=D owner=O`')
+    nlink, ino = int(m.group(1)), int(m.group(2))
+    if nlink < 2:
+        bad('nlink=%d: a hard-link row needs nlink >= 2' % nlink)
+    if ino <= 0:
+        bad('ino=%d' % ino)
+    for col, v in (('link_name', f[1]), ('realpath_recorded', f[3])):
+        if not v.startswith('/') or os.path.normpath(v) != v:
+            bad('%s %r is not a normalised absolute path' % (col, v[:60]))
+    # the desk's rule (v11, ruling (c)): one slot per OTHER name, each an absolute path
+    # or UNRESOLVED; a SHARELINK names at least one twin, an UNRESOLVED-TWIN names none
+    twins = f[2].split(';')
+    if len(twins) != nlink - 1:
+        bad('link_text has %d slot(s), nlink=%d needs %d' % (len(twins), nlink, nlink - 1))
+    absolute = [t for t in twins if t != 'UNRESOLVED']
+    if not all(t.startswith('/') and os.path.normpath(t) == t for t in absolute):
+        bad('a link_text slot is neither a normalised absolute path nor UNRESOLVED')
+    # F5 (#2003 skeptic): link_name is never added as a served prefix on its own, so it must
+    # BE the share path; a twin slot that repeats the share path names no other name
+    if f[1] != f[3]:
+        bad('link_name %r != realpath_recorded %r: the share path must be both'
+            % (f[1][:60], f[3][:60]))
+    if f[3] in absolute:
+        bad('a link_text slot repeats the share path %r: a twin is ANOTHER name' % f[3][:60])
+    if kind == 'SHARELINK' and not absolute:
+        bad('a SHARELINK names at least one twin path')
+    if kind == 'UNRESOLVED-TWIN' and absolute:
+        bad('an UNRESOLVED-TWIN names no twin path')
+    return (n, kind, ino, f[3])
+
+
+class MountTable(object):
+    """This host's mount table (/proc/self/mountinfo), read once at check time.
+
+    WHY host-local. The map records dev= as measured on the host that built it, and NFS
+    st_dev is per host (the same files read 146 on one node, 165 on another). So the map's
+    dev is never compared. Instead a recorded path is placed on a filesystem TEXTUALLY: its
+    longest mount-point prefix in this table (the path is a realpath, so no symlink moves it),
+    and that mount's major:minor is the st_dev every file of that filesystem shows on THIS
+    host now. A job file matches a served row only if its lstat st_dev equals that and its
+    st_ino equals the row's ino. Within one running kernel a major:minor names one
+    superblock, and an inode number is unique within a superblock, so an equal ino on any
+    other filesystem cannot alias. A bind mount of the same export keeps the same
+    major:minor, so it matches. If the lookup lands on the wrong mount (an autofs point not
+    yet mounted), the row matches nothing. That miss errs towards REFUSAL: every twin has
+    nlink >= 2, and an unmatched nlink >= 2 file is refused."""
+
+    PATH = '/proc/self/mountinfo'
+
+    def __init__(self, path=PATH):
+        try:
+            with open(path, encoding='utf-8', errors='surrogateescape') as f:
+                text = f.read()
+        except OSError as e:
+            raise PrecheckError('cannot read the mount table %s: %s' % (path, e.strerror or e))
+        self.mounts = []      # (mount point, (major, minor))
+        for line in text.splitlines():
+            f = line.split()
+            try:
+                if f.index('-') < 6:          # fields 1-6 precede the separator
+                    raise ValueError(line)
+                ma, mi = f[2].split(':')
+                self.mounts.append((self._unescape(f[4]), (int(ma), int(mi))))
+            except (ValueError, IndexError):
+                raise PrecheckError('cannot parse mount table line %r' % line[:80])
+        if not self.mounts:
+            raise PrecheckError('mount table %s is empty' % path)
+
+    @staticmethod
+    def _unescape(s):
+        return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
+
+    def dev_of(self, p):
+        """(major, minor) of the mount holding absolute path p, by text; None if none.
+        The LAST entry wins among equal mount points (a later mount covers an earlier).
+        #2075: dev_of_linear's answer through an index (it was called once per deny entry,
+        ~10^5 x the mount table). The mount points p is under are p itself and every p[:j]
+        with p[j] == '/' (as for DenyIndex), plus any whose stripped form is '/'; two that
+        are both under p with equal stripped length are the same string, so 'longest, last
+        wins' is: the longest candidate present, and its LAST mount entry."""
+        ix = getattr(self, '_ix', None)
+        if ix is None:
+            ix, root = {}, None
+            for mp, dev in self.mounts:
+                pr = mp.rstrip('/') or '/'
+                if pr == '/':
+                    root = dev
+                else:
+                    ix[pr] = dev
+            self._ix, self._root = ix, root
+        best = ix.get(p)
+        if best is not None:
+            return best
+        j = p.rfind('/')
+        while j > 0:
+            best = ix.get(p[:j])
+            if best is not None:
+                return best
+            j = p.rfind('/', 0, j)
+        return self._root
+
+    def dev_of_linear(self, p):
+        """The REFERENCE semantics (the pre-#2075 loop), kept for the differential tests."""
+        best, blen = None, -1
+        for mp, dev in self.mounts:
+            if under(p, mp) and len(mp.rstrip('/')) >= blen:
+                best, blen = dev, len(mp.rstrip('/'))
+        return best
+
+
+# ───────────────────────────── shell lexer ─────────────────────────────
+
+OPS = ['<<<', '<<-', '&>>', ';;&', ';;', '<<', '>>', '<&', '>&', '&>', '<>', '>|', '&&',
+       '||', '|&', ';&', '<', '>', '|', '&', ';', '(', ')']
+REDIR_OPS = {'<<<', '<<-', '&>>', '<<', '>>', '<&', '>&', '&>', '<>', '>|', '<', '>'}
+SEP_OPS = {';;&', ';;', '&&', '||', '|&', ';&', '|', '&', ';', '(', ')'}
+META = set(' \t\n;&|<>()')
+
+
+class Tok(object):
+    __slots__ = ('kind', 'text', 'line', 'subs')
+
+    def __init__(self, kind, text, line, subs=None):
+        self.kind, self.text, self.line, self.subs = kind, text, line, subs or []
+
+
+class LexError(Exception):
+    pass
+
+
+def _balanced(src, i, open_c, close_c):
+    """src[i] is just past an opening open_c; return index just past its matching close_c."""
+    depth, n = 1, len(src)
+    while i < n:
+        c = src[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == "'":
+            j = src.find("'", i + 1)
+            if j < 0:
+                raise LexError('unclosed single quote')
+            i = j + 1
+            continue
+        if c == '"':
+            i = _dquote_end(src, i + 1)
+            continue
+        if c == open_c:
+            depth += 1
+        elif c == close_c:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise LexError('unclosed %s' % open_c)
+
+
+def _dquote_end(src, i):
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == '"':
+            return i + 1
+        if src.startswith('$(', i):
+            i = _balanced(src, i + 2, '(', ')')
+            continue
+        if c == '`':
+            j = src.find('`', i + 1)
+            if j < 0:
+                raise LexError('unclosed backtick')
+            i = j + 1
+            continue
+        i += 1
+    raise LexError('unclosed double quote')
+
+
+def _read_word(src, i):
+    """Return (text, subs, end). text has quotes removed; expansions are kept raw.
+    subs lists the inner sources of $(...) and `...` for recursive parsing."""
+    out, subs, n = [], [], len(src)
+    while i < n and src[i] not in META:
+        c = src[i]
+        if c == '\\':
+            if i + 1 < n and src[i + 1] == '\n':
+                i += 2
+                continue
+            out.append(src[i + 1] if i + 1 < n else '')
+            i += 2
+        elif c == "'":
+            j = src.find("'", i + 1)
+            if j < 0:
+                raise LexError('unclosed single quote')
+            out.append(src[i + 1:j])
+            i = j + 1
+        elif c == '"':
+            j = _dquote_end(src, i + 1)
+            inner = src[i + 1:j - 1]
+            for m in re.finditer(r'\$\(', inner):
+                if not inner.startswith('$((', m.start()):
+                    e = _balanced(inner, m.end(), '(', ')')
+                    subs.append(inner[m.end():e - 1])
+            out.append(re.sub(r'\\([$`"\\])', r'\1', inner))
+            i = j
+        elif src.startswith('$((', i):
+            j = _balanced(src, i + 3, '(', ')')
+            j = j + 1 if j < n and src[j] == ')' else j
+            out.append(src[i:j])
+            i = j
+        elif src.startswith('$(', i):
+            j = _balanced(src, i + 2, '(', ')')
+            subs.append(src[i + 2:j - 1])
+            out.append(src[i:j])
+            i = j
+        elif src.startswith('${', i):
+            j = _balanced(src, i + 2, '{', '}')
+            out.append(src[i:j])
+            i = j
+        elif c == '`':
+            j = src.find('`', i + 1)
+            if j < 0:
+                raise LexError('unclosed backtick')
+            subs.append(src[i + 1:j])
+            out.append(src[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out), subs, i
+
+
+def lex(src):
+    toks, i, n, line, pending = [], 0, len(src), 1, []
+    while i < n:
+        c = src[i]
+        if c == '\\' and i + 1 < n and src[i + 1] == '\n':
+            i += 2
+            line += 1
+            continue
+        if c == '\n':
+            toks.append(Tok('NL', '\n', line))
+            i += 1
+            line += 1
+            for delim, strip_tabs, htok in pending:
+                body = []
+                while i < n:
+                    j = src.find('\n', i)
+                    j = n if j < 0 else j
+                    l = src[i:j]
+                    i = min(j + 1, n)
+                    line += 1
+                    if (l.lstrip('\t') if strip_tabs else l) == delim:
+                        break
+                    body.append(l)
+                htok.text = '\n'.join(body)
+            pending = []
+            continue
+        if c in ' \t':
+            i += 1
+            continue
+        if c == '#':
+            j = src.find('\n', i)
+            i = n if j < 0 else j
+            continue
+        op = next((o for o in OPS if src.startswith(o, i)), None)
+        if op:
+            toks.append(Tok('OP', op, line))
+            i += len(op)
+            if op in ('<<', '<<-'):
+                while i < n and src[i] in ' \t':
+                    i += 1
+                delim, _, i = _read_word(src, i)
+                if not delim:
+                    raise LexError('heredoc without a delimiter at line %d' % line)
+                htok = Tok('HEREDOC', '', line)
+                toks.append(htok)
+                pending.append((delim, op == '<<-', htok))
+            continue
+        start_line = line
+        text, subs, j = _read_word(src, i)
+        line += src.count('\n', i, j)
+        i = j
+        if (re.match(r'^(\d+|\{[A-Za-z_]\w*\})$', text) and i < n and src[i] in '<>'):
+            toks.append(Tok('FD', text, start_line))
+        else:
+            toks.append(Tok('W', text, start_line, subs))
+    return toks
+
+
+# ───────────────────────────── command parser ─────────────────────────────
+
+RESERVED = {'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'for',
+            'case', 'esac', '{', '}', '!', 'time', 'in', 'function', 'select', '[[', ']]'}
+
+
+class Cmd(object):
+    def __init__(self, line, first_in_pipe, kw, nested, ctx, depth, prev_sep):
+        self.words, self.redirs, self.line = [], [], line
+        self.first_in_pipe, self.kw, self.nested = first_in_pipe, kw, nested
+        self.ctx = ctx            # tuple of open compounds: 'if', 'loop', 'case', 'group'
+        self.dbl = False          # a `[[ ... ]]` command (its words are operands, not a command line)
+        self.cids = ()            # one serial per open compound, so two groups at one depth differ
+        self.depth = depth        # open ( ) depth: subshell, function body, array, <( )
+        self.prev_sep = prev_sep  # the separator before this command (None at start)
+        self.next_sep = None
+        self.heredocs = []
+        self.timed = False
+
+    @property
+    def name(self):
+        return self.words[0] if self.words else None
+
+    @property
+    def top_level(self):
+        """Runs unconditionally, once, in the job's own shell."""
+        return (not self.nested and not self.ctx and self.depth == 0 and self.first_in_pipe
+                and self.prev_sep not in ('&&', '||', '|', '|&'))
+
+
+ASSIGN_RE = re.compile(r'^([A-Za-z_]\w*)=(.*)$', re.S)
+OPENERS = {'if': 'if', 'while': 'loop', 'until': 'loop', 'for': 'loop', 'select': 'loop',
+           'case': 'case', '{': 'group'}
+CLOSERS = {'fi': 'if', 'done': 'loop', 'esac': 'case', '}': 'group'}
+
+
+def parse(src, nested=False, base_line=0, constructs=None):
+    """-> list of Cmd. `constructs` (a set) collects the shell constructs seen, so the
+    caller can refuse small=yes for anything outside the analysed subset."""
+    constructs = set() if constructs is None else constructs
+    toks = lex(src)
+    cmds, cur, first, kw = [], None, True, None
+    stack, ids, depth, prev, serial = [], [], 0, None, 0
+    i = 0
+    want_pat = False       # at a `case` pattern position: words up to the `)` are patterns, not commands
+
+    def flush(sep):
+        nonlocal cur
+        if cur is not None and (cur.words or cur.redirs):
+            cur.next_sep = sep
+            cmds.append(cur)
+        cur = None
+
+    def sub(srcs, line):
+        for x in srcs:
+            cmds.extend(parse(x, True, line + base_line - 1, constructs))
+
+    while i < len(toks):
+        t = toks[i]
+        if want_pat and cur is None and t.kind != 'NL':
+            if t.kind == 'W' and t.text == 'esac':
+                want_pat = False
+            else:                       # pattern words, `|` and a leading `(` up to the closing `)`
+                pd = 0
+                if t.kind == 'OP' and t.text == '(':
+                    i += 1
+                while i < len(toks) and not (toks[i].kind == 'OP' and toks[i].text == ')' and pd == 0):
+                    pd += (toks[i].kind == 'OP' and toks[i].text == '(') - (toks[i].kind == 'OP' and toks[i].text == ')')
+                    i += 1
+                i += 1
+                want_pat, kw, first, prev = False, None, True, ')'
+                continue
+        if t.kind == 'NL' or (t.kind == 'OP' and t.text in SEP_OPS):
+            sep = t.text
+            flush(sep)
+            if sep in (';;', ';&', ';;&') and stack[-1:] == ['case']:
+                want_pat = True
+            if sep == '(':
+                depth += 1
+                constructs.add('( ) subshell/function/array/process substitution')
+            elif sep == ')':
+                depth = max(0, depth - 1)
+            elif sep == '&':
+                constructs.add('& background job')
+            first = sep not in ('|', '|&')
+            prev = sep
+            if sep in ('&&', '||', ';', '\n', '&', ';;', '(', ')'):
+                kw = None
+            i += 1
+            continue
+        if cur is None:
+            cur = Cmd(t.line + base_line, first, kw, nested, tuple(stack), depth, prev)
+            cur.cids = tuple(ids)
+        if t.kind == 'W' and not cur.words and not cur.redirs and t.text == '[[':
+            # `[[ ... ]]` is ONE keyword command: `&&`, `||`, `(`, `|`, `<`, `>` inside it are operands
+            cur.dbl = True
+            if cur.kw is None:
+                cur.kw = kw = '[['
+            i += 1
+            while i < len(toks) and not (toks[i].kind == 'W' and toks[i].text == ']]'):
+                if toks[i].kind in ('W', 'OP', 'FD') and toks[i].kind != 'NL':
+                    cur.words.append(toks[i].text)
+                    if toks[i].kind == 'W':
+                        sub(toks[i].subs, toks[i].line)
+                i += 1
+            if i >= len(toks):
+                raise LexError('unclosed [[ (line %d)' % t.line)
+            cur.words.append(']]')
+            i += 1
+            continue
+        if t.kind == 'W' and not cur.words and not cur.redirs and t.text in RESERVED:
+            w = t.text
+            kw = w
+            cur.kw = kw
+            if w in OPENERS:
+                stack.append(OPENERS[w])
+                serial += 1
+                ids.append(serial)
+                cur.ctx, cur.cids = tuple(stack), tuple(ids)
+                if OPENERS[w] in ('loop', 'case'):
+                    constructs.add('%s (%s)' % (OPENERS[w], w))
+            elif w in CLOSERS:
+                if CLOSERS[w] in stack:
+                    k = len(stack) - 1 - stack[::-1].index(CLOSERS[w])
+                    del stack[k], ids[k]
+                cur.ctx, cur.cids = tuple(stack), tuple(ids)
+            elif w == 'function':
+                constructs.add('function definition')
+            if w in ('for', 'select', 'case'):
+                j = i + 1
+                if j < len(toks) and toks[j].kind == 'W':
+                    cur.words.append('__' + w + '__')
+            if w == 'case':
+                j = i + 1
+                while j < len(toks) and not (toks[j].kind == 'W' and toks[j].text == 'in'):
+                    if toks[j].kind == 'W':
+                        cur.words.append(toks[j].text)
+                        sub(toks[j].subs, toks[j].line)
+                    j += 1
+                if j < len(toks):
+                    cur.words.append('in')
+                    flush('\n')
+                    kw, want_pat, i = None, True, j
+            i += 1
+            continue
+        if t.kind == 'FD' or (t.kind == 'OP' and t.text in REDIR_OPS):
+            fd = None
+            if t.kind == 'FD':
+                fd = t.text
+                i += 1
+                t = toks[i]
+            op = t.text
+            i += 1
+            target = ''
+            if i < len(toks) and toks[i].kind == 'HEREDOC':
+                cur.heredocs.append(toks[i].text)
+                target = '<heredoc>'
+                i += 1
+            elif i < len(toks) and toks[i].kind == 'W':
+                target = toks[i].text
+                sub(toks[i].subs, t.line)
+                i += 1
+            cur.redirs.append((fd, op, target))
+            continue
+        if t.kind == 'W' and re.match(r'^[A-Za-z_]\w*(\[[^]]*\])?\+?=$', t.text) and \
+                i + 1 < len(toks) and toks[i + 1].kind == 'OP' and toks[i + 1].text == '(':
+            # `name=( ... )` is ONE assignment word, its elements are not commands
+            parts, j, pd = [], i + 2, 1
+            while j < len(toks):
+                if toks[j].kind == 'OP' and toks[j].text == '(':
+                    pd += 1
+                elif toks[j].kind == 'OP' and toks[j].text == ')':
+                    pd -= 1
+                    if pd == 0:
+                        break
+                if toks[j].kind != 'NL':
+                    parts.append(toks[j].text)
+                    if toks[j].kind == 'W':
+                        sub(toks[j].subs, toks[j].line)
+                j += 1
+            cur.words.append('%s(%s)' % (t.text, ' '.join(parts)))
+            i = j + 1
+            continue
+        if t.kind == 'W':
+            cur.words.append(t.text)
+            sub(t.subs, t.line)
+        i += 1
+    flush(None)
+    if stack:
+        constructs.add('unclosed compound %s' % ','.join(stack))
+    return cmds
+
+
+def has_stdin_redirect(cmd):
+    return any(fd in (None, '0') and op in ('<', '<<', '<<-', '<<<', '<>', '<&')
+               for fd, op, _ in cmd.redirs)
+
+
+# ───────────────────────────── sbatch options ─────────────────────────────
+
+SHORT = {'-t': 'time', '-c': 'cpus-per-task', '-n': 'ntasks', '-N': 'nodes', '-a': 'array',
+         '-x': 'exclude', '-o': 'output', '-e': 'error', '-D': 'chdir', '-p': 'partition',
+         '-J': 'job-name', '-w': 'nodelist', '-G': 'gpus', '-A': 'account', '-q': 'qos',
+         '-C': 'constraint', '-d': 'dependency', '-i': 'input', '-L': 'licenses',
+         '-M': 'clusters', '-b': 'begin', '-k': 'no-kill', '-B': 'extra-node-info'}
+NOARG = {'exclusive', 'parsable', 'wait', 'hold', 'requeue', 'no-requeue', 'overcommit',
+         'test-only', 'quiet', 'verbose', 'contiguous', 'use-min-nodes', 'spread-job',
+         'oversubscribe', 'ignore-pbs', 'no-kill', 'help', 'usage', 'reboot'}
+NOARG_SHORT = {'-W', '-H', '-Q', '-v', '-O', '-s', '-h', '-k'}
+
+
+def parse_opts(tokens, where, fails):
+    """sbatch option tokens -> dict long-name -> value ('' for flags). Last wins."""
+    opts, i = {}, 0
+    while i < len(tokens):
+        tk = tokens[i]
+        if tk.startswith('--'):
+            body = tk[2:]
+            if '=' in body:
+                k, v = body.split('=', 1)
+            elif body in NOARG:
+                k, v = body, ''
+            elif i + 1 < len(tokens):
+                k, v = body, tokens[i + 1]
+                i += 1
+            else:
+                fails.append(('options', '%s: %s has no value' % (where, tk)))
+                k, v = body, ''
+            opts[k] = v
+        elif tk.startswith('-') and len(tk) >= 2:
+            s = tk[:2]
+            if s in NOARG_SHORT:
+                opts[SHORT.get(s, s)] = ''
+            elif len(tk) > 2:
+                opts[SHORT.get(s, s)] = tk[2:].lstrip('=')
+            elif i + 1 < len(tokens):
+                opts[SHORT.get(s, s)] = tokens[i + 1]
+                i += 1
+            else:
+                fails.append(('options', '%s: %s has no value' % (where, tk)))
+        else:
+            fails.append(('options', '%s: unexpected token %r' % (where, tk)))
+        i += 1
+    return opts
+
+
+def sbatch_block(lines, fails):
+    """The #SBATCH block as sbatch reads it: it stops at the first command line."""
+    toks, in_block = [], True
+    for n, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if n == 1 and s.startswith('#!'):
+            continue
+        is_sb = re.match(r'^#SBATCH(\s|$)', s) is not None
+        if in_block and s and not s.startswith('#'):
+            in_block = False
+        if not is_sb:
+            continue
+        if not in_block:
+            fails.append(('options', 'line %d: #SBATCH after the first command is IGNORED by '
+                                     'sbatch: %s' % (n, s[:80])))
+            continue
+        if raw[:1] in (' ', '\t'):
+            # sbatch reads only a flush-left `#SBATCH`. Measured by the #1997 skeptic with
+            # `sbatch --test-only` (Slurm 26.05.5): an indented line naming a bogus partition
+            # was accepted (ignored), the same line flush-left was refused.
+            fails.append(('options', 'line %d: an INDENTED #SBATCH line is IGNORED by sbatch '
+                                     '(only a flush-left #SBATCH is read): %s' % (n, s[:80])))
+            continue
+        try:
+            parts = shlex.split(s[len('#SBATCH'):], comments=False)
+        except ValueError as e:
+            fails.append(('options', 'line %d: cannot parse #SBATCH line: %s' % (n, e)))
+            continue
+        if any(p.startswith('#') for p in parts):
+            fails.append(('options', 'line %d: inline comment on an #SBATCH line (the sandbox '
+                                     'sbatch wrapper refuses it): %s' % (n, s[:80])))
+            parts = parts[:next(k for k, p in enumerate(parts) if p.startswith('#'))]
+        toks.extend(parts)
+    return toks
+
+
+def expand_hostlist(spec):
+    """`a,b[1-3,7]` -> [a, b1, b2, b3, b7]; zero padding kept. ValueError on junk."""
+    items, depth, cur = [], 0, ''
+    for ch in spec:
+        depth += (ch == '[') - (ch == ']')
+        if ch == ',' and depth == 0:
+            items.append(cur)
+            cur = ''
+        else:
+            cur += ch
+    items.append(cur)
+    out = []
+    for it in items:
+        m = re.match(r'^([^\[]*)\[([^\]]*)\](.*)$', it)
+        if not m:
+            if '[' in it or ']' in it:
+                raise ValueError(it)
+            out.append(it)
+            continue
+        pre, rng, post = m.groups()
+        for part in rng.split(','):
+            if '-' in part:
+                a, b = part.split('-', 1)
+                for k in range(int(a), int(b) + 1):
+                    out.extend(expand_hostlist('%s%0*d%s' % (pre, len(a), k, post)))
+            else:
+                out.extend(expand_hostlist(pre + part + post))
+    return [x for x in out if x]
+
+
+TIME_RE = re.compile(r'^(?:(\d+)-)?(\d+):(\d{2}):(\d{2})$')
+
+
+def parse_sbatch_time(v):
+    m = TIME_RE.match(v)
+    if not m:
+        return None
+    d, h, mi, s = m.groups()
+    if m.group(1) is not None and len(h) > 2:
+        return None
+    return (int(d or 0) * 24 + int(h)) * 3600 + int(mi) * 60 + int(s)
+
+
+def parse_duration(v):
+    m = re.match(r'^(\d+(?:\.\d+)?)([smhd]?)$', v)
+    if not m:
+        return None
+    return float(m.group(1)) * {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}[m.group(2)]
+
+
+def parse_mem_kib(v):
+    m = re.match(r'^(\d+)([KMGT]?)B?$', v.strip(), re.I)
+    if not m:
+        return None
+    return int(m.group(1)) * {'K': 1, '': 1024, 'M': 1024, 'G': 1024 ** 2,
+                              'T': 1024 ** 3}[m.group(2).upper()]
+
+
+def array_count(spec):
+    total = 0
+    for item in spec.split('%')[0].split(','):
+        m = re.match(r'^(\d+)(?:-(\d+)(?::(\d+))?)?$', item.strip())
+        if not m:
+            return None
+        a, b, st = m.groups()
+        if b is None:
+            total += 1
+        else:
+            total += len(range(int(a), int(b) + 1, int(st or 1)))
+    return total
+
+
+# ───────────────────────────── paths ─────────────────────────────
+
+def under(p, prefix):
+    pr = prefix.rstrip('/') or '/'
+    return pr == '/' or p == pr or p.startswith(pr + '/')
+
+
+SLURM_OPAQUE = {'SLURM_JOB_ID', 'SLURM_JOBID', 'SLURM_ARRAY_TASK_ID', 'SLURM_ARRAY_JOB_ID',
+                'SLURM_CPUS_PER_TASK', 'SLURM_NTASKS', 'SLURM_JOB_NAME', 'SLURM_ARRAY_TASK_COUNT'}
+
+
+def expand(text, env):
+    """Expand $NAME / ${NAME} from env; None if anything stays unresolved."""
+    if text is None:
+        return None
+    if '$(' in text or '`' in text:
+        return None
+
+    def rep(m):
+        name = m.group(1) or m.group(2)
+        v = env.get(name)
+        if v is None:
+            raise KeyError(name)
+        return v
+    try:
+        out = re.sub(r'\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)', rep, text)
+    except KeyError:
+        return None
+    return None if '$' in out else out
+
+
+def expand_partial(text, env):
+    """Substitute every KNOWN $NAME / ${NAME}; leave the rest. For the textual backstop:
+    a prefix assembled from variables (`$A$B`) is only visible after expansion."""
+    def rep(m):
+        v = env.get(m.group(1) or m.group(2))
+        return v if v is not None else m.group(0)
+    return re.sub(r'\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)', rep, text)
+
+
+# Commands that open no file named by an argument: an unknown variable passed to
+# them is not a path. Every other command gets the fail-closed reading.
+NO_FILE_ARGS = {'echo', 'printf', 'exit', 'return', 'test', '[', '[[', ']]', 'set', 'export',
+                'readonly', 'local', 'declare', 'typeset', 'unset', 'shift', 'true', 'false',
+                ':', 'ulimit', 'umask'}
+
+
+# Allowed prefixes NOT walked for symlinks: admin-owned system trees.
+SYSTEM_ROOTS = ('/usr', '/bin', '/lib', '/lib64', '/etc', '/dev', '/app', '/opt/conda')
+
+
+class DenyIndex(object):
+    """#2075: Classifier.deny_hit_linear's first-match answer without scanning the list.
+
+    under(p, pre) holds iff pr == '/' or p == pr or p.startswith(pr + '/'), where
+    pr = pre.rstrip('/') or '/'. So the pr that p is under are exactly p itself and every
+    p[:j] with p[j] == '/': `desc` maps each pr to the FIRST index carrying it, `root` is the
+    first index whose pr is '/'.
+    under(pre, p) holds iff pp == '/' or pre == pp or pre.startswith(pp + '/'), where
+    pp = p.rstrip('/') or '/'. So the pp that pre is a descendant-or-self of are exactly
+    pre itself and every pre[:j] with pre[j] == '/': `anc` maps each of them to the FIRST
+    index carrying it; pp == '/' matches every entry (index 0).
+    The linear loop tests the under-check before the ancestor-check of the same entry, so
+    the smaller index wins and a tie is reported as 'under'."""
+
+    def __init__(self, deny):
+        self.deny = list(deny)
+        self.desc, self.anc, self.root = {}, {}, None
+        for i, (_, pre) in enumerate(self.deny):
+            pr = pre.rstrip('/') or '/'
+            if pr == '/':
+                if self.root is None:
+                    self.root = i
+            elif pr not in self.desc:
+                self.desc[pr] = i
+            j = pre.find('/')
+            while j >= 0:
+                k = pre[:j]
+                if k not in self.anc:
+                    self.anc[k] = i
+                j = pre.find('/', j + 1)
+
+    def hit(self, p, ancestors=True):
+        best = self.root
+        d = self.desc
+        i = d.get(p)
+        if i is not None and (best is None or i < best):
+            best = i
+        j = p.find('/')
+        while j >= 0:
+            i = d.get(p[:j])
+            if i is not None and (best is None or i < best):
+                best = i
+            j = p.find('/', j + 1)
+        a = None
+        if ancestors and self.deny:
+            pp = p.rstrip('/') or '/'
+            a = 0 if pp == '/' else self.anc.get(pp)
+        if best is not None and (a is None or best <= a):
+            return 'under %s prefix %s' % self.deny[best]
+        if a is not None:
+            return 'an ancestor of %s prefix %s' % self.deny[a]
+        return None
+
+
+class NeedleIndex(object):
+    """#2075: the textual backstop's answer (text_deny_linear: the first deny entry, in list
+    order, whose needle re.sub('/{2,}', '/', pre).rstrip('/') is a non-empty SUBSTRING of
+    the text) without one substring search per entry and file.
+
+    A needle starting with '/' has no empty component, so it splits into components
+    '/c1', '/c2', ..., '/cn'. It occurs at text position s iff, walking from s, '/c1' ..
+    '/c(n-1)' each equal the text's run from a '/' to just before the next '/', and the
+    text there STARTS with '/cn' (the needle may end mid-word: plain substring semantics).
+    The trie holds c1..c(n-1) as edges and '/cn' as a terminal; every '/' of the text is
+    a start. A needle not starting with '/' keeps the plain `in` test (a short list)."""
+
+    def __init__(self, deny):
+        self.root = [{}, {}, 0]          # kids {comp: node}, terms {last comp: idx}, max len
+        self.other = []                  # (needle, idx) not starting with '/'
+        for i, (_, pre) in enumerate(deny):
+            n = re.sub(r'/{2,}', '/', pre).rstrip('/')
+            if not n:
+                continue                 # empty never matches
+            if not n.startswith('/'):
+                self.other.append((n, i))
+                continue
+            comps = ['/' + c for c in n[1:].split('/')]
+            node = self.root
+            for c in comps[:-1]:
+                node = node[0].setdefault(c, [{}, {}, 0])
+            last = comps[-1]
+            if last not in node[1]:
+                node[1][last] = i
+                node[2] = max(node[2], len(last))
+
+    def first(self, flat):
+        best = None
+        for n, i in self.other:
+            if (best is None or i < best) and n in flat:
+                best = i
+        root = self.root
+        s = flat.find('/')
+        while s >= 0:
+            node, p = root, s
+            while True:
+                q = flat.find('/', p + 1)
+                terms = node[1]
+                if terms:
+                    end = len(flat) if q < 0 else q
+                    for k in range(2, min(node[2], end - p) + 1):
+                        i = terms.get(flat[p:p + k])
+                        if i is not None and (best is None or i < best):
+                            best = i
+                if q < 0:
+                    break
+                node = node[0].get(flat[p:q])
+                if node is None:
+                    break
+                p = q
+            s = flat.find('/', s + 1)
+        return best
+
+
+class Classifier(object):
+    def __init__(self, deny, allow, top, system=SYSTEM_ROOTS, inodes=None):
+        self.deny, self.allow, self.top, self.system = deny, allow, top, list(system)
+        # inodes: a ServedInodes (the map's hard-link rows keyed to this host), or None
+        self.inodes = inodes
+        self._deny_ix, self._deny_memo = None, {}
+
+    def is_system(self, p):
+        return any(under(p, r) for r in self.system)
+
+    def deny_hit(self, p, ancestors=True):
+        """ancestors=False for the submit dir / script path: being the cwd of a job, or
+        a file beside a served root, does not read the served subtree.
+        #2075: the answer is EXACTLY deny_hit_linear's (the first entry of self.deny, in list
+        order, that p is under or, with ancestors, an ancestor of), found through DenyIndex
+        in O(len(p)) dict lookups instead of a pass over every entry (the served map gives
+        ~10^5 of them). Memoised per (p, ancestors): self.deny is never mutated."""
+        key = (p, ancestors)
+        hit = self._deny_memo.get(key, self)
+        if hit is self:
+            if self._deny_ix is None:
+                self._deny_ix = DenyIndex(self.deny)
+            hit = self._deny_memo[key] = self._deny_ix.hit(p, ancestors)
+        return hit
+
+    def deny_hit_linear(self, p, ancestors=True):
+        """The REFERENCE semantics (the pre-#2075 loop), kept for the differential tests."""
+        for kind, pre in self.deny:
+            if under(p, pre):
+                return 'under %s prefix %s' % (kind, pre)
+            if ancestors and under(pre, p):
+                return 'an ancestor of %s prefix %s' % (kind, pre)
+        return None
+
+    def walk_root(self, p):
+        """The root under which p's components may be lstat-ed: the own repository, or an
+        allowed prefix that is not a system root (a symlink in scratch is the A3 class)."""
+        if self.top and under(p, self.top):
+            return self.top
+        for pre in self.allow:
+            if under(p, pre) and not self.is_system(pre):
+                return pre.rstrip('/') or '/'
+        return None
+
+    def resolve(self, p):
+        """Follow symlinks by readlink, lstat-ing ONLY under a walk root, re-classifying
+        textually after every hop. -> (path, via, error): via is the walk root a link was
+        found under (None if no link), error a non-ENOENT failure (then unclassifiable)."""
+        via = None
+        for _ in range(40):
+            root = self.walk_root(p)
+            if root is None or self.deny_hit(p):
+                return p, via, None
+            rel = os.path.relpath(p, root)
+            parts = [] if rel == '.' else rel.split('/')
+            cur = root
+            for k, comp in enumerate(parts):
+                nxt = os.path.join(cur, comp)
+                try:
+                    st = os.lstat(nxt)
+                except FileNotFoundError:
+                    return p, via, None
+                except OSError as e:
+                    return p, via, 'cannot lstat %s: %s' % (nxt, e.strerror or e)
+                if stat.S_ISLNK(st.st_mode):
+                    via = via or root
+                    p = os.path.normpath(os.path.join(cur, os.readlink(nxt), *parts[k + 1:]))
+                    break
+                cur = nxt
+            else:
+                return p, via, None
+        return p, via, 'symlink loop'
+
+    def classify(self, p):
+        """-> (verdict, reason, resolved) with verdict deny|own|allow|unclassified."""
+        no_nul(p, 'the path')        # every resolve/probe lstat below starts from p
+        hit = self.deny_hit(p)
+        if hit:
+            return 'deny', hit, p
+        r, via, err = self.resolve(p)
+        if err:
+            return 'unclassified', err, p
+        if via is not None:
+            hit = self.deny_hit(r)
+            if hit:
+                what = 'a repo symlink' if self.top and via == self.top else \
+                    'a symlink under allowed prefix %s' % via
+                return 'deny', '%s resolving %s' % (what, hit), r
+        iv = self.inode_verdict(r)
+        if iv is not None:
+            return iv
+        if self.top and under(r, self.top):
+            return 'own', 'own repository', r
+        if self.is_system(r):
+            return 'system', 'system prefix', r
+        for pre in self.allow:
+            if under(r, pre):
+                # allowed to WRITE a fresh dir in, but its existing content is not pinned
+                return 'unpinned', 'allowed prefix %s, content not pinned' % pre, r
+        return 'unclassified', 'under no allowed prefix', r
+
+    def probe(self, p):
+        """lstat p's OWN components, from / down, following every symlink by readlink and
+        re-checking the new path TEXTUALLY before the next lstat. So nothing UNDER a
+        barred/served prefix is ever stat-ed, and p itself is never an ancestor of one
+        (deny_hit refuses that first). p's ancestor DIRECTORIES are lstat-ed, and they may
+        be ancestors of served paths (`/`, a lane's work/ parent): one lstat each, metadata
+        only. -> (st, path, deny, error): st None if the path does not exist; deny is set if
+        a symlink leads into a prefix."""
+        for _ in range(40):
+            hit = self.deny_hit(p)
+            if hit:
+                return None, p, 'a symlink resolving %s' % hit, None
+            parts = [x for x in p.split('/') if x]
+            cur, st = '/', None
+            try:
+                st = timed(os.lstat, '/', site='probe')
+                for k, comp in enumerate(parts):
+                    nxt = os.path.join(cur, comp)
+                    st = timed(os.lstat, nxt, site='probe')
+                    if stat.S_ISLNK(st.st_mode):
+                        p = os.path.normpath(os.path.join(cur, os.readlink(nxt), *parts[k + 1:]))
+                        break
+                    cur = nxt
+                else:
+                    return st, p, None, None
+            except (FileNotFoundError, NotADirectoryError):
+                return None, p, None, None
+            except OSError as e:
+                return None, p, None, 'cannot lstat %s: %s' % (p, e.strerror or e)
+        return None, p, None, 'symlink loop'
+
+    def inode_verdict(self, r):
+        """#1997 JP-INO: a served inode reached through a hard-linked twin has a path no
+        prefix names. -> None (no say), or (verdict, reason, path): 'deny' for a served
+        inode, 'hardlink' for a regular file with nlink >= 2 that matches no map row."""
+        if self.inodes is None:
+            return None
+        st, q, hit, err = self.probe(r)
+        if hit:
+            return 'deny', hit, q
+        if err:
+            return 'unclassified', err, r
+        if st is None:
+            return None
+        row = self.inodes.match(st)
+        if row is not None:
+            return 'deny', ('a served inode: ino %d on this host\'s filesystem %d:%d is '
+                            'served-map %s line %d (%s)'
+                            % (st.st_ino, os.major(st.st_dev), os.minor(st.st_dev), row[1],
+                               row[0], row[3])), r
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink < 2:
+            return None
+        if self.top and under(r, self.top) and under(q, self.top):
+            return None     # repository files keep their own nlink refusal (not read)
+        if self.inodes.exempt(st, q, self.is_system(q)):
+            return None
+        return 'hardlink', ('a file with %d hard links whose inode matches no served-map row: '
+                            'refused, it may BE a served inode reached through a twin (not '
+                            'read)' % st.st_nlink), r
+
+
+class ServedInodes(object):
+    """The map's hard-link rows, keyed (this host's major:minor, ino) via MountTable."""
+
+    def __init__(self, rows, deny, mounts):
+        self.keys = {}
+        for n, kind, ino, real in rows:
+            dev = mounts.dev_of(real)
+            if dev is not None:
+                self.keys.setdefault((dev, ino), (n, kind, ino, real))
+        # every filesystem holding a barred/served/denied prefix, by the same textual lookup
+        self.deny_devs = {mounts.dev_of(p) for _, p in deny} | {d for d, _ in self.keys}
+        self.rows = len(rows)
+
+    def match(self, st):
+        return self.keys.get(((os.major(st.st_dev), os.minor(st.st_dev)), st.st_ino))
+
+    def exempt(self, st, path, is_system):
+        """A hard link cannot cross a filesystem. So an nlink >= 2 file is exempt only when
+        it CANNOT be a served inode, and all three conditions are required: under a system
+        prefix, on a block-device filesystem (major != 0: never NFS, autofs or tmpfs, so a
+        mount-table miss is never exempt), and on no filesystem (by mountinfo) that holds a
+        barred, served or deny path or an inode row's realpath. The prefix list ALONE is
+        never sufficient: the nexus monitor/ dir is a system_prefix on the served NFS.
+        /usr/bin/python3 (nlink 2 on the reference host) is the case this exists for."""
+        dev = (os.major(st.st_dev), os.minor(st.st_dev))
+        return is_system and dev[0] != 0 and dev not in self.deny_devs
+
+
+def path_pieces(word):
+    """Candidate path strings inside one shell word (`--out=/x`, `A=/x:/y`, `/x,/y`)."""
+    if re.match(r'^[A-Za-z][\w+.-]*://', word):
+        return []
+    pieces = []
+    for part in word.split('=')[1:] if '=' in word and not word.startswith('/') else [word]:
+        for q in re.split(r'[:,]', part):
+            if '/' in q:
+                pieces.append(re.sub(r'/{2,}', '/', q))   # `//x` is `/x` to the kernel
+    return pieces
+
+
+# A path ends at a control character (\x00-\x1f, \x7f): a C string ends at NUL, and a
+# tracked binary (a PNG, a font) holds `/…\0…` runs that are no path at all (JP-INO r2).
+FREE_PATH_RE = re.compile(r'''(?:^|(?<=[\s='"(<>:,\[]))((?:\$\{?\w+\}?|~|\.\.?)?/[^\s'"`;|&<>()\[\],\x00-\x1f\x7f]+)''')
+
+
+PLAIN_WORD_RE = re.compile(r'^[\w./~${}@%+=:,*?-]+$')
+
+
+def has_glob(word):
+    """A pathname-expansion character, not counting $? $* $# $@ (special parameters)."""
+    return re.search(r'[*?\[]', re.sub(r'\$[?*#@!$-]|\$\{[?*#@]\}', '', word)) is not None
+
+
+def free_text_paths(text):
+    """Paths inside code strings and heredoc bodies (absolute or $VAR/.. rooted)."""
+    out = []
+    for m in FREE_PATH_RE.finditer(text):
+        out.append(re.sub(r'/{2,}', '/', m.group(1)))
+    return out
+
+
+# ───────────────────────────── the checks ─────────────────────────────
+
+STEP_RE = re.compile(r'^(python[\d.]*|Rscript|R|bash|sh|zsh|srun|timeout|apptainer|singularity|'
+                     r'julia|perl|uv|uvx|java|node|make|snakemake|nextflow)$|\.(sh|py|R|pl)$')
+# Commands that neither read stdin nor run long: everything else is a STEP and must
+# run under `timeout -k` with its stdin redirected (an allowlist, so an unknown
+# binary is a step, not a pass).
+QUICK = {'echo', 'printf', 'mkdir', 'cd', 'ulimit', 'set', 'exit', 'true', 'false', 'test',
+         '[', '[[', ']]', 'export', 'readonly', 'local', 'declare', 'typeset', 'unset', 'shift',
+         'return', 'umask', 'date', 'hostname', 'pwd', 'basename', 'dirname', 'touch', 'ln',
+         'rm', 'rmdir', 'chmod', ':', 'continue', 'break'}
+BODY_READERS = {'read', 'mapfile', 'readarray'}
+# Constructs the analysis does not follow: present => small=no.
+REFUSED_CMDS = {'source', '.', 'eval', 'trap', 'pushd', 'popd', 'alias', 'coproc', 'wait',
+                'enable', 'command_not_found_handle',
+                # environment changers: what they put on the search paths is not analysed
+                'module', 'ml', 'conda', 'mamba', 'micromamba', 'spack', 'activate', 'deactivate'}
+URL_RE = re.compile(r'^([A-Za-z][\w+.-]*)://')
+BRACE_RE = re.compile(r'(?<!\$)\{[^{}]*(,|\.\.)[^{}]*\}')
+BARE_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.+-]*$')
+CLEAN_PIECE_RE = re.compile(r'^(?:[A-Za-z0-9_.~/*?]|\$\{?[A-Za-z_])[A-Za-z0-9_./~${}%+@*?\[\]-]*$')
+TIMEOUT_CARRIERS = {'srun', 'nice', 'ionice', 'stdbuf', 'taskset', 'numactl', 'chrt', 'xargs', 'nohup', 'setsid'}
+WRITE_LAST = {'cp', 'mv', 'rsync', 'ln', 'install'}
+WRITE_ALL = {'tee', 'touch', 'rm', 'rmdir', 'chmod', 'chgrp', 'chown', 'truncate'}
+OUT_REDIR = {'>', '>>', '&>', '&>>', '>|', '<>'}
+DEV_OK = {'/dev/null', '/dev/stdout', '/dev/stderr'}
+
+
+def strip_wrappers(words):
+    """Command words without leading env assignments and exec/command/nohup/env/time."""
+    w = list(words)
+    while w:
+        if ASSIGN_RE.match(w[0]):
+            w = w[1:]
+        elif w[0] in ('exec', 'command', 'nohup', 'time', 'builtin'):
+            w = w[1:]
+        elif w[0] == 'env':
+            w = w[1:]
+            while w and (ASSIGN_RE.match(w[0]) or w[0].startswith('-')):
+                w = w[1:]
+        else:
+            break
+    return w
+
+
+WRAPPERS = {'timeout', 'srun', 'nice', 'ionice', 'stdbuf', 'taskset', 'numactl', 'chrt'}
+
+
+def prog_index(sw, guard_names):
+    """Index of the program a step runs, past timeout/srun/guard wrappers and their options."""
+    for k, x in enumerate(sw):
+        b = os.path.basename(x)
+        if b in WRAPPERS or b in guard_names or x == '--' or x.startswith('-'):
+            continue
+        if re.match(r'^\d+(\.\d+)?[smhd]?$', x):
+            continue
+        return k
+    return 0
+
+
+def step_name(sw, guard_names):
+    return os.path.basename(sw[prog_index(sw, guard_names)]) if sw else '?'
+
+
+# ──────────── shared sizing: `ng job-new` and check_time use this SAME code (#509) ────────────
+# PIPELINE-r1 §1: a job that re-execs itself once under an OUTER timeout is sized as
+#   bound = sum (N + K) over every OTHER `timeout -k K N`, times its repeat region
+#   bound + margin (time_margin_seconds, 1069) <= T_OUTER, and T_OUTER + kill-after + 180 <= --time.
+# The inner bounds live INSIDE T_OUTER; adding them on top of it was the double-count (#509).
+FLOOR_CARRIERS = {'capped', 'browser'}    # monitor/job-new's M2 step wrappers
+OUTER_MARGIN_S = 180
+REPEAT_RE = re.compile(r'^\s*#\s*job-new:\s*repeat\s+(\d+)\s*$')
+REPEAT_END_RE = re.compile(r'^\s*#\s*job-new:\s*end\s*$')
+
+
+def timeout_args(line, rest, env):
+    """(line, seconds-or-None, kill (-1.0 = no -k; None = unresolvable), raw) of `timeout <rest>`."""
+    kill, i = 0.0, 0
+    while i < len(rest) and rest[i].startswith('-'):
+        x = rest[i]
+        if x in ('-k', '--kill-after') and i + 1 < len(rest):
+            v = expand(rest[i + 1], env)
+            kill = parse_duration(v) if v else None
+            i += 2
+        elif x.startswith('--kill-after='):
+            v = expand(x.split('=', 1)[1], env)
+            kill = parse_duration(v) if v else None
+            i += 1
+        elif x.startswith('-k') and len(x) > 2:
+            v = expand(x[2:], env)
+            kill = parse_duration(v) if v else None
+            i += 1
+        elif x in ('-s', '--signal') and i + 1 < len(rest):
+            i += 2
+        else:
+            i += 1
+        if kill is None:
+            return (line, None, None, ' '.join(rest[:3]))
+    has_k = any(x in ('-k', '--kill-after') or x.startswith('--kill-after=') or
+                (x.startswith('-k') and len(x) > 2) for x in rest[:i])
+    if i >= len(rest):
+        return (line, None, None, 'timeout with no duration')
+    v = expand(rest[i], env)
+    d = parse_duration(v) if v else None
+    return (line, d, kill if has_k else -1.0, rest[i])
+
+
+def timeout_index(sw, guard_names, env):
+    """Index of the `timeout` that bounds this command (as a program, after `--`, or after a
+    carrier / guard / the template's M2 wrappers), or None. `$TIMEOUT` counts when the
+    variable is a known top-level assignment."""
+    for k, x in enumerate(sw):
+        b = os.path.basename(expand(x, env) or x)
+        if b == 'timeout' and (k == 0 or sw[k - 1] == '--' or
+                               os.path.basename(sw[0]) in TIMEOUT_CARRIERS | FLOOR_CARRIERS | guard_names):
+            return k
+    return None
+
+
+def collect_timeouts(cmds, guard_names=()):
+    """[(line, d, k, raw, cmd)] with top-level assignments expanded (`T=600; timeout -k 60 $T`).
+    Sized: a timeout at command position, or run by a launcher (`bash -c "<script>"`, xargs, nohup, setsid, nice,
+    stdbuf, env). Not sized: a timeout inside a heredoc or run by other means (the outer timeout bounds it), and
+    the elements of a `name=( ... )` array, which are data: the `"${ARR[@]}"` call site is what is judged."""
+    env = {k: '{%s}' % k for k in SLURM_OPAQUE}
+    out = []
+    for c in cmds:
+        w = c.words
+        if w and all(ASSIGN_RE.match(x) for x in w) and not c.redirs:
+            for x in w:
+                k, v = ASSIGN_RE.match(x).groups()
+                env[k] = expand(v, env) if c.top_level else None
+            continue
+        sw = strip_wrappers(w)
+        k = timeout_index(sw, set(guard_names), env)
+        if k is not None:
+            out.append(timeout_args(c.line, sw[k + 1:], env) + (c,))
+        elif sw and os.path.basename(sw[0]) in ('bash', 'sh') and '-c' in sw[1:-1]:
+            # `bash -c "<script>"` runs its string: a timeout at command position inside it is run, so it is sized
+            try:
+                inner = parse(sw[sw.index('-c') + 1], True, c.line - 1)
+            except LexError:
+                inner = []
+            for ic in inner:
+                isw = strip_wrappers(ic.words)
+                ik = timeout_index(isw, set(guard_names), env)
+                if ik is not None:
+                    out.append(timeout_args(c.line, isw[ik + 1:], env) + (c,))
+    return out
+
+
+def repeat_regions(lines):
+    """({line: N}, [(start, end, N)], errors) for `# job-new: repeat N` ... `# job-new: end`."""
+    mult, regions, errs, cur = {}, [], [], None
+    for n, l in enumerate(lines, 1):
+        m = REPEAT_RE.match(l)
+        if m:
+            if cur:
+                errs.append('line %d: a repeat region inside the one opened at line %d' % (n, cur[0]))
+            elif int(m.group(1)) < 1:
+                errs.append('line %d: repeat %s (must be >= 1)' % (n, m.group(1)))
+            else:
+                cur = (n, int(m.group(1)))
+            continue
+        if REPEAT_END_RE.match(l):
+            if not cur:
+                errs.append('line %d: `# job-new: end` with no open repeat region' % n)
+            else:
+                regions.append((cur[0], n, cur[1]))
+                cur = None
+            continue
+        if cur:
+            mult[n] = cur[1]
+    if cur:
+        errs.append('line %d: a repeat region that is never closed' % cur[0])
+    return mult, regions, errs
+
+
+def function_spans(cmds):
+    """[(name, def_line, last_body_line)] of `name() { ... }` definitions. The body is the commands
+    inside the definition's own compound (its `{ }`, or the `( )` subshell), so a later top-level
+    `if ... fi` or group is not part of it."""
+    out = []
+    top = [c for c in cmds if not c.nested]
+    for i, c in enumerate(top):
+        if len(c.words) != 1 or c.next_sep != '(' or c.kw:
+            continue
+        d0, last, gid = len(c.cids), c.line, None
+        for b in top[i + 1:]:
+            if gid is None:
+                if len(b.cids) > d0:
+                    gid = b.cids[d0]
+                elif b.depth > c.depth:
+                    gid = 0
+                else:
+                    break
+            if gid == 0 and b.depth > c.depth:
+                last = b.line
+            elif gid and len(b.cids) > d0 and b.cids[d0] == gid:
+                last = b.line
+            else:
+                break
+        out.append((c.words[0], c.line, last))
+    return out
+
+
+def is_outer_reexec(c, script):
+    """`exec timeout ... <N> /bin/bash <this script> ...` inside an `if`: the outer bound. <this script> is `$0`,
+    a path in `script` (a str or a tuple: the header's and the submitted one) or a sha-equal copy of one."""
+    if not c.words or c.words[0] != 'exec' or 'if' not in c.ctx:
+        return False
+    sw = strip_wrappers(c.words)
+    if not sw or os.path.basename(sw[0]) != 'timeout':
+        return False
+    rest, i = sw[1:], 0
+    while i < len(rest) and rest[i].startswith('-'):
+        i += 2 if rest[i] in ('-k', '--kill-after', '-s', '--signal') else 1
+    prog = rest[i + 1:]
+    if not prog or os.path.basename(prog[0]) not in ('bash', 'sh'):
+        return False
+    args = prog[1:]
+    if args[:1] == ['-p']:          # `bash -p`: the job-new floor's privileged inner shell (sk2022 H3)
+        args = args[1:]
+    if not args:
+        return False
+    names = [x for x in ((script,) if isinstance(script, str) else (script or ())) if x]
+    return args[0] == '$0' or args[0] in names or any(_same_file(args[0], x) for x in names)
+
+
+def _same_file(a, b):
+    """Two existing files with equal sha256 (a run-tree copy of the submitted script)."""
+    try:
+        if not (os.path.isfile(a) and os.path.isfile(b)):
+            return False
+        ha, hb = (hashlib.sha256(open(x, 'rb').read()).hexdigest() for x in (a, b))
+        return ha == hb
+    except (IOError, OSError):
+        return False
+
+
+def size_timeouts(timeouts, src, cmds, script):
+    """{'outer': (line, T, K) or None, 'items': [(line, d, k, mult, raw)], 'errors': [...]}.
+    A timeout inside a loop or a function body needs a repeat region: its bound is not
+    knowable from the text otherwise (the error says so; callers decide FAIL or small=no)."""
+    lines = src.split('\n')
+    mult, regions, errs = repeat_regions(lines)
+    spans = function_spans(cmds)
+    line_ctx = {}
+    for c in cmds:
+        if not c.nested:
+            line_ctx.setdefault(c.line, set()).update(c.ctx)
+    outer, items = None, []
+    for line, d, k, raw, c in timeouts:
+        if is_outer_reexec(c, script):
+            if outer is not None:
+                errs.append('line %d: a second outer re-exec (first at line %d)' % (line, outer[0]))
+            outer = (line, d, k)
+            continue
+        m = mult.get(line)
+        if m is None:
+            m = 1
+            if 'loop' in c.ctx or 'loop' in line_ctx.get(line, ()):
+                errs.append('line %d: a timeout inside a loop with no `# job-new: repeat N` region: '
+                            'its bound is not knowable from the script' % line)
+            elif any(a < line <= b for _, a, b in spans):
+                errs.append('line %d: a timeout inside a function body with no `# job-new: repeat N` '
+                            'region around the definition: it runs once per call' % line)
+        items.append((line, d, k, m, raw))
+    for start, end, n in regions:
+        for name, a, b in spans:
+            if start < a and b < end:
+                calls = [c for c in cmds if not c.nested and c.words[:1] == [name] and
+                         c.next_sep != '(' and not (a <= c.line <= b)]
+                if len(calls) != n or any('loop' in c.ctx for c in calls):
+                    errs.append('line %d: repeat %d around `%s()`, which is called %d time(s)%s'
+                                % (start, n, name, len(calls),
+                                   ' (in a loop)' if any('loop' in c.ctx for c in calls) else ''))
+    return {'outer': outer, 'items': items, 'errors': errs}
+
+
+def run(cmdline, cwd=None):
+    try:
+        p = subprocess.Popen(cmdline, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True)
+        out, err = p.communicate(timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        try:
+            p.communicate(timeout=5)       # a grandchild holding the pipe must not outlive the deadline
+        except subprocess.TimeoutExpired:
+            pass
+        raise PrecheckError('%s timed out after %ds' % (cmdline[0], GIT_TIMEOUT))
+    except OSError as e:
+        raise PrecheckError('cannot run %s: %s' % (cmdline[0], e))
+    return p.returncode, out, err
+
+
+def repo_root_kind(rr, d):
+    rc, out, err = run(['bash', rr, d])
+    fields = {}
+    try:
+        for kv in shlex.split(out.strip()):
+            if '=' in kv:
+                k, v = kv.split('=', 1)
+                fields[k] = v
+    except ValueError:
+        pass
+    return rc, fields
+
+
+class Precheck(object):
+    def __init__(self, args, conf, deny, inodes=None):
+        self.a, self.conf, self.deny, self.inodes = args, conf, deny, inodes
+        self.fails, self.notes, self.details = [], [], []
+        self.head, self.top, self.sha = None, None, None
+        self.floor = None        # monitor/job-new's check result when the floor verified
+
+    def fail(self, item, reason):
+        self.fails.append((item, reason))
+
+    def small_no(self, reason):
+        self.notes.append(reason)
+
+    # — stage: inputs ———————————————————————————————
+    def go(self):
+        a, conf, deny = self.a, self.conf, self.deny
+        self.script = os.path.normpath(os.path.abspath(a.script))
+        self.submit_dir = os.path.normpath(os.path.abspath(a.submit_dir))
+        pre = Classifier(deny, [], None)
+        for label, p in (('script', self.script), ('submit dir', self.submit_dir)):
+            hit = pre.deny_hit(p, ancestors=False)
+            if hit:
+                self.fail('repo', '%s %s is %s: not read' % (label, p, hit))
+                return
+        try:
+            sst = os.lstat(self.script)
+            if not stat.S_ISREG(sst.st_mode) or sst.st_nlink > 1:
+                self.fail('repo', 'the script %s is not a plain file with one link (mode %o, '
+                                  '%d links): not read' % (self.script, sst.st_mode, sst.st_nlink))
+                return
+            with open(self.script, 'rb') as f:
+                raw = f.read()
+        except OSError as e:
+            self.fail('repo', 'cannot read %s: %s' % (self.script, e.strerror or e))
+            return
+        self.sha = hashlib.sha256(raw).hexdigest()
+        src = raw.decode('utf-8', 'surrogateescape')
+        self.src = src
+        if '\0' in src:
+            self.fail('syntax', 'the script has %d NUL byte(s): bash and the precheck read it '
+                                'differently, so it is not analysed' % src.count('\0'))
+            return
+        if '\r' in src:
+            self.fail('syntax', 'the script has CR (\\r) characters (CRLF line endings): bash '
+                                'reads `exit $rc\\r` and `#SBATCH ...\\r` literally')
+            return
+
+        first = src.split('\n', 1)[0]
+        if first.startswith('#!') and not re.search(r'(^|[/ ])(ba)?sh(\s|$)', first[2:]):
+            self.fail('syntax', 'not a bash script (out of scope; desk): interpreter %r'
+                      % first[2:].strip())
+            return
+        fault('syntax')
+        rc, _, err = run(['bash', '-n', self.script])
+        if rc != 0:
+            self.fail('syntax', '`bash -n` rc %d: %s' % (rc, err.strip().splitlines()[-1:] or ''))
+            return
+
+        fault('options')
+        sb = sbatch_block(src.splitlines(), self.fails)
+        opts = parse_opts(sb, '#SBATCH', self.fails)
+        try:
+            cl = shlex.split(a.sbatch_args or '')
+        except ValueError as e:
+            self.fail('options', '--sbatch-args does not parse: %s' % e)
+            cl = []
+        opts.update(parse_opts(cl, '--sbatch-args', self.fails))
+        self.opts = opts
+        self.invoke_dir = self.submit_dir
+        if 'chdir' in opts:
+            d = opts['chdir']
+            self.submit_dir = os.path.normpath(os.path.join(self.submit_dir, d))
+            hit = pre.deny_hit(self.submit_dir, ancestors=False)
+            if hit:
+                self.fail('repo', '--chdir %s is %s' % (self.submit_dir, hit))
+                return
+
+        self.check_repo()
+        self.cls = Classifier(deny, conf['allow_prefix'], self.top, conf['system_prefix'],
+                              self.inodes)
+        if self.inodes is not None and self.inodes.rows:
+            self.details.append('served inodes: %d hard-link row(s), %d keyed to a filesystem '
+                                'of this host\'s mount table (map dev= ignored)'
+                                % (self.inodes.rows, len(self.inodes.keys)))
+
+        try:
+            fault('lex')
+            self.constructs = set()
+            self.cmds = parse(src, constructs=self.constructs)
+        except LexError as e:
+            raise PrecheckError('lexer: %s (bash -n accepted the script, so this is a '
+                                'precheck limitation, not a verdict)' % e)
+        if re.search(r'(?m)^# NEXUS-JOB-FLOOR ', src):
+            self.check_floor()
+        self.walk()
+        self.check_exclude()
+        self.check_export()
+        self.check_time()
+        self.check_mem()
+        self.check_stdin()
+        self.check_outdir()
+        self.check_small()
+
+    # — (0) floor: a `ng job-new` template job (#509) ————————————————
+    def check_floor(self):
+        """The template's lines are tested once, in monitor/job-new's suite; a FAIL on one of
+        them is a tool bug, not a job defect (PIPELINE-r1 §1). So when `job-new --check` verifies
+        the floor BYTE FOR BYTE, its lines are exempt from the per-line step checks (timeout,
+        stdin, unpinned/unclassified path notes, constructs); a deny or hard-link hit on any
+        line still counts. A header that does not verify is a FAIL, and every line is analysed."""
+        fault('floor')
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'job-new')
+        try:
+            import types
+            jn = types.ModuleType('nexus_job_new')
+            jn.__file__ = p
+            with open(p, encoding='utf-8') as f:     # from SOURCE: no .pyc read or written
+                exec(compile(f.read(), p, 'exec'), jn.__dict__)
+        except (OSError, SyntaxError, ImportError) as e:
+            raise PrecheckError('the script has a job-new floor header but %s does not load: %s' % (p, e))
+        # #2075: identity by CONTENT. self_path=False: a byte-identical copy at another path (a minimal
+        # run tree) verifies like the original; every content check (header, render, witness of
+        # this sha in the header's job dir, pins) still runs, and the header's script path, not
+        # this file's location, is the job's identity (the outer re-exec names it: check_time)
+        if jn.state_dir(self.conf) is None:
+            raise EnvError('SANDBOX_PROJECT_DIR unset')     # one ERROR, not a FAIL per template line
+        r = jn.check_text(self.src, self.script, self.conf, pin_check=True, jp=sys.modules[__name__],
+                          self_path=False)
+        if r.fails:
+            for f in r.fails:
+                self.fail('floor', '%s (job-new --check; every line is analysed as hand-written)' % f)
+            return
+        self.floor = r
+        if r.info.get('relocated'):
+            S = r.info['params']['script']
+            self.details.append('floor: this file is %s, a byte-identical stand-in for %s (its header): '
+                                'checked now, %s is a regular one-link file with this sha256, and the outer '
+                                'line re-execs it, never this copy. LIMIT: a change to %s after this check '
+                                '(before submit, or while the job is queued) is not seen here'
+                                % (r.info['relocated'], S, S, S))
+        for path, size in r.info.get('unchecked', ()):       # #2130: a >1 GiB pin is not hashed in a session
+            self.details.append('floor: pins=NOT-CHECKED %s %d (over 1 GiB; the in-job `pin` is the authority)' % (path, size))
+        self.constructs = set()
+        parse('\n'.join(r.info['steps']) + '\n', constructs=self.constructs)
+        self.details.append('floor %s form %s verified by job-new --check (bound %ds, T_OUTER %ds): %d '
+                            'template line(s) exempt from the per-line step checks'
+                            % (r.info['version'], r.info['form'], r.info['bound'], r.info['t_outer'],
+                               len(r.floor_lines)))
+
+    # — (1) repo ———————————————————————————————————
+    def check_repo(self):
+        fault('repo')
+        rr = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'repo-root.sh')
+        if not os.path.isfile(rr):
+            raise PrecheckError('repo-root.sh not found next to the precheck: %s' % rr)
+        d = os.path.dirname(self.script)
+        rc, f = repo_root_kind(rr, d)
+        kind = f.get('kind', '?')
+        if rc == 3 or f.get('verdict') == 'undetermined':
+            self.fail('repo', 'repo-root.sh could not tell for %s (kind=%s reason=%s)'
+                      % (d, kind, f.get('reason', '?')))
+            return
+        if kind in ('root', 'linked-worktree'):
+            top = d
+        elif kind == 'subdir' and f.get('top'):
+            top = f['top']
+            # repo-root.sh's own line settles the common case: a git dir of exactly
+            # <top>/.git is a plain repository root. Anything else asks it again.
+            f2 = {'kind': 'root'} if os.path.normpath(f.get('gitdir', '')) == \
+                os.path.join(os.path.normpath(top), '.git') else repo_root_kind(rr, top)[1]
+            if f2.get('kind') not in ('root', 'linked-worktree'):
+                self.fail('repo', 'toplevel %s is kind=%s, not a repository root'
+                          % (top, f2.get('kind', '?')))
+                return
+        else:
+            self.fail('repo', '%s is not inside a repository (kind=%s reason=%s)'
+                      % (d, kind, f.get('reason', '?')))
+            return
+        top = os.path.normpath(top)
+        rel = os.path.relpath(self.script, top)
+        rc, out, err = run(['git', '-C', top, 'ls-files', '-z'])
+        if rc != 0:
+            self.fail('repo', 'git ls-files failed in %s: %s' % (top, err.strip()))
+            return
+        self.tracked = [f for f in out.split('\0') if f]
+        self.tracked_set = set(self.tracked)
+        if rel not in self.tracked_set:
+            self.fail('repo', 'the script %s is not tracked in %s (a walk-up to an enclosing '
+                              'repository is not "its repo")' % (rel, top))
+            return
+        self.top = top
+        # `git status` re-reads a tracked file's CONTENT when its index entry is racily
+        # clean; a tracked hard link may be a served inode. Refuse before git touches it.
+        for t in self.tracked:
+            try:
+                tst = os.lstat(os.path.join(top, t))
+            except OSError:
+                continue
+            if stat.S_ISREG(tst.st_mode) and tst.st_nlink > 1:
+                self.fail('repo', 'tracked %s has %d hard links (it may BE a served inode): '
+                                  'cleanliness is not checked, because git status could read it'
+                          % (t, tst.st_nlink))
+                return
+        rc, out, err = run(['git', '-C', top, 'rev-parse', 'HEAD'])
+        if rc != 0:
+            self.fail('repo', 'git rev-parse HEAD failed in %s: %s' % (top, err.strip()))
+            return
+        self.head = out.strip()
+        rc, out, err = run(['git', '-C', top, 'status', '--porcelain', '--untracked-files=no'])
+        if rc != 0:
+            self.fail('repo', 'git status failed in %s: %s' % (top, err.strip()))
+        elif out.strip():
+            dirty = out.strip().splitlines()
+            self.fail('repo', '%d tracked file(s) modified in %s, e.g. %s'
+                      % (len(dirty), top, dirty[0].strip()))
+        want = (self.a.expect_head or '').strip().lower()
+        if want and not (len(want) >= 7 and self.head.startswith(want)):
+            self.fail('repo', 'HEAD is %s, expected %s' % (self.head[:12], want))
+        self.details.append('repo=%s head=%s submit-dir=%s' % (top, self.head, self.submit_dir))
+        self.details.append('file sha256=%s tracked=yes path=%s (the sbatch script)'
+                            % (self.sha, rel))
+
+    # — the walk: variables, cwd, paths, writes, steps ——————————
+    def walk(self):
+        fault('walk')
+        env = {k: '{%s}' % k for k in SLURM_OPAQUE}
+        env['SLURM_SUBMIT_DIR'] = self.invoke_dir
+        cwd = self.submit_dir
+        self.paths = []          # (line, raw, abs-or-None)
+        self.writes = []         # (line, raw, abs-or-None, what)
+        self.mkdirs = []         # (line, raw, abs-or-None, has_p, cmd)
+        self.timeouts = []       # (line, seconds-or-None, kill-or-None, raw, cmd)
+        self.steps = []          # cmd
+        self.ulimits = []        # (index, line, kib-or-None, top_level)
+        self.guards = []         # (index, line, name, kib-or-None)
+        self.errexit = self.noclobber = False
+        self.expanded = []       # every word / heredoc after known-variable expansion
+        self.search_dirs = []    # repo-internal search-path elements (listed like code dirs)
+        guard_names = set(self.conf['mem_guard_name'])
+        scratch = self.conf['scratch_prefix']
+
+        def resolve(raw, base):
+            v = expand(raw, env)
+            if v is None or v.startswith('~'):
+                return None
+            if base is None and not v.startswith('/'):
+                return None
+            return os.path.normpath(os.path.join(base, v) if not v.startswith('/') else v)
+
+        def add_piece(line, piece, base):
+            if not CLEAN_PIECE_RE.match(piece):
+                self.paths.append((line, piece, None))      # unclean: unclassifiable
+            else:
+                self.paths.append((line, piece, resolve(piece, base)))
+
+        def scan_word(line, x, base, opens=True):
+            self.expanded.append(expand_partial(x, env))
+            if '$' in x and opens and not ('$(' in x or '`' in x):
+                ex = expand(x, env)
+                if ex is None and re.search(r'\$(\{?[A-Za-z_]|[0-9@*])', x):
+                    # an unknown or computed value handed to a program that opens files
+                    self.paths.append((line, x, None))
+                elif ex:
+                    for tok in ex.split():
+                        if '/' in tok or BARE_RE.match(tok):
+                            if '/' in tok:
+                                add_piece(line, tok, base)
+            m = URL_RE.match(x)
+            if m:
+                self.small_no('line %d: names a URL %r (network or file access)' % (line, x[:80]))
+                if m.group(1).lower() == 'file':
+                    add_piece(line, re.sub(r'/{2,}', '/', x[m.end():]) or '/', base)
+                return
+            if ('$(' in x or '`' in x) and '/' in x:
+                self.paths.append((line, x, None))          # built at run time
+                return
+            if BRACE_RE.search(x):
+                self.small_no('line %d: brace expansion %r' % (line, x[:80]))
+            if PLAIN_WORD_RE.match(x):
+                for piece in path_pieces(x):
+                    add_piece(line, piece, base)
+                if '/' not in x and has_glob(x) and not x.startswith('-'):
+                    add_piece(line, x, base)            # a bare glob, e.g. `cat *`
+                if '/' not in x and BARE_RE.match(x) and base and self.top and \
+                        under(base, self.top):
+                    cand = os.path.join(base, x)
+                    try:
+                        os.lstat(no_nul(cand, 'the word'))   # inside the repository only
+                        self.paths.append((line, x, os.path.normpath(cand)))
+                    except OSError:
+                        pass
+            else:
+                for piece in free_text_paths(x):
+                    add_piece(line, piece, base)
+
+        def search_var(line, x, base):
+            """F2: a search path may point only into TRACKED repo dirs (or keep the
+            inherited value); a code-injecting variable may not be set at all."""
+            k, raw = ASSIGN_RE.match(x).groups()
+            if k in INJECT_VARS:
+                self.small_no('line %d: setting %s injects code into every child' % (line, k))
+                return
+            for el in raw.split(':'):
+                if el in ('$' + k, '${' + k + '}'):
+                    continue                          # the inherited value
+                v = expand(el, env)
+                r = None if v is None or v == '' else os.path.normpath(os.path.join(base or '', v))
+                tracked_dir = False
+                if r is not None and self.top is not None and under(r, self.top):
+                    rel = os.path.relpath(r, self.top)
+                    tracked_dir = rel == '.' or any(t.startswith(rel + '/')
+                                                    for t in getattr(self, 'tracked', []))
+                if not tracked_dir:
+                    self.small_no('line %d: %s element %r is not a tracked repository dir: what '
+                                  'it loads is not pinned' % (line, k, el or '(empty = cwd)'))
+                else:
+                    self.search_dirs.append(r)
+
+        # a call to a function this script defined EARLIER is not a step: its body's commands
+        # are analysed where they are defined (the documented boundary), and the definition
+        # `name() {` itself runs nothing. A call before the definition stays a step (it fails
+        # at run time: command not found).
+        defined = {}
+        for fname, fline, _ in function_spans(self.cmds):
+            defined.setdefault(fname, fline)
+        for idx, c in enumerate(self.cmds):
+            c.index = idx
+            w = c.words
+            for x in w:
+                m = ASSIGN_RE.match(x)
+                if m and (m.group(1) in SEARCH_VARS or m.group(1) in INJECT_VARS):
+                    search_var(c.line, x, cwd)
+            if w and w[0] == 'set' and c.top_level:
+                flags = ''.join(x[1:] for x in w[1:] if x.startswith('-') and not x.startswith('--'))
+                if 'e' in flags or ('-o' in w and 'errexit' in w):
+                    self.errexit = True
+                if 'C' in flags or ('-o' in w and 'noclobber' in w):
+                    self.noclobber = True
+            # assignments (only when the command is ONLY assignments)
+            decl = bool(w) and w[0] in ('export', 'readonly', 'local', 'declare', 'typeset')
+            core = [x for x in w[1:] if not x.startswith('-')] if decl else w
+            if core and all(ASSIGN_RE.match(x) for x in core) and not c.redirs:
+                for x in core:
+                    k, v = ASSIGN_RE.match(x).groups()
+                    # a conditional or nested assignment has no single value
+                    env[k] = expand(v, env) if c.top_level else None
+                    scan_word(c.line, x, cwd, opens=False)
+                continue
+            if w and w[0] == '__for__' and len(w) > 1:
+                env[w[1]] = None
+            if w and w[0] in BODY_READERS:
+                for x in w[1:]:
+                    if re.match(r'^[A-Za-z_]\w*$', x):
+                        env[x] = None
+            sw = strip_wrappers(w)
+            name = os.path.basename(sw[0]) if sw else None
+            opens = name not in NO_FILE_ARGS
+            for x in w:
+                scan_word(c.line, x, cwd, opens)
+            for body in c.heredocs:
+                self.expanded.append(expand_partial(body, env))
+                for piece in free_text_paths(body):
+                    add_piece(c.line, piece, cwd)
+            for fd, op, tgt in c.redirs:
+                if tgt in ('<heredoc>', '') or (op in ('<&', '>&') and re.match(r'^\d*-?$', tgt)):
+                    continue
+                r = resolve(tgt, cwd) if CLEAN_PIECE_RE.match(tgt) or '/' not in tgt else None
+                self.paths.append((c.line, tgt, r))
+                if op in OUT_REDIR | {'>&'} and r not in DEV_OK:
+                    self.writes.append((c.line, tgt, r, 'redirect %s' % op))
+            if not sw:
+                continue
+            args = sw[1:]
+            # a verified template line is exempt (check_floor): the floor's own END re-hash trap (C-V6 r1)
+            if name in REFUSED_CMDS and not (self.floor and c.line in self.floor.floor_lines):
+                self.small_no('line %d: `%s` is outside the analysed shell subset' % (c.line, name))
+            if name == 'cd':
+                tgt = next((x for x in args if not x.startswith('-')), None)
+                r = resolve(tgt, cwd) if tgt and tgt != '-' else None
+                ok = (r is not None and c.top_level and self.top is not None and
+                      (under(r, self.top) or any(under(r, m[2]) for m in self.mkdirs if m[2]) or
+                       any(under(r, p) for p in scratch)))
+                if not ok:
+                    self.small_no('line %d: `cd %s` leaves the repository / fresh dir, or is '
+                                  'conditional' % (c.line, tgt or ''))
+                cwd = r if ok else None
+            if name == 'mkdir':
+                has_p = any(x in ('-p', '--parents') or (re.match(r'^-[a-zA-Z]+$', x) and 'p' in x)
+                            for x in args)
+                skip = False
+                for x in args:
+                    if skip:
+                        skip = False
+                        continue
+                    if x in ('-m', '--mode'):
+                        skip = True
+                        continue
+                    if x.startswith('-'):
+                        continue
+                    self.mkdirs.append((c.line, x, resolve(x, cwd), has_p, c))
+            # writers are judged by the program actually run, past timeout/srun/guards
+            pi = prog_index(sw, guard_names)
+            pname, pargs = os.path.basename(sw[pi]), sw[pi + 1:]
+            if pname == 'mkdir' and pi > 0:
+                self.small_no('line %d: a wrapped `mkdir` is outside the analysed subset' % c.line)
+            targets = []
+            nonopt = [x for x in pargs if not x.startswith('-')]
+            if pname in WRITE_LAST:
+                targets = nonopt[-1:]
+                for j, x in enumerate(pargs):
+                    if x in ('-t', '--target-directory') and j + 1 < len(pargs):
+                        targets = [pargs[j + 1]]
+                    elif x.startswith('--target-directory='):
+                        targets = [x.split('=', 1)[1]]
+            elif pname in WRITE_ALL:
+                targets = nonopt
+            elif pname == 'sed' and any(x == '-i' or x.startswith('-i') or x.startswith('--in-place')
+                                       for x in pargs):
+                targets = nonopt[1:] if not any(x in ('-e', '-f') for x in pargs) else nonopt
+            elif pname == 'dd':
+                targets = [x[3:] for x in pargs if x.startswith('of=')]
+            for x in targets:
+                r = resolve(x, cwd)
+                if r not in DEV_OK:
+                    self.writes.append((c.line, x, r, pname))
+            if name == 'ulimit':
+                flags = ''.join(x[1:] for x in args if x.startswith('-'))
+                vals = [x for x in args if not x.startswith('-')]
+                if 'v' in flags:
+                    v = expand(vals[0], env) if vals else None
+                    self.ulimits.append((idx, c.line, int(v) if v and v.isdigit() else None,
+                                         c.top_level))
+            # a guard counts anywhere in the step's wrapper chain (`timeout … guard -- prog`)
+            gi = next((k for k, x in enumerate(sw[:pi + 1]) if os.path.basename(x) in guard_names),
+                      None)
+            c.guarded = gi is not None
+            c.mem_exempt = os.path.basename(sw[pi]) in set(self.conf['mem_exempt_name'])
+            if c.guarded:
+                kib, gargs = None, sw[gi + 1:]
+                for j, y in enumerate(gargs):
+                    if y == '--':
+                        break
+                    if y.startswith('--mem-kb='):
+                        kib = expand(y.split('=', 1)[1], env)
+                    elif y == '--mem-kb' and j + 1 < len(gargs):
+                        kib = expand(gargs[j + 1], env)
+                self.guards.append((idx, c.line, os.path.basename(sw[gi]),
+                                    int(kib) if kib and kib.isdigit() else None))
+            # loops and function bodies are judged by size_timeouts (check_time): a
+            # `# job-new: repeat N` region gives them a bound, nothing else does
+            k = timeout_index(sw, guard_names, env)
+            c.timed = k is not None
+            if c.timed:
+                self.timeouts.append(self.parse_timeout(c.line, sw[k + 1:], env) + (c,))
+            if (name not in QUICK and name not in BODY_READERS and name not in REFUSED_CMDS
+                    and not (name in defined and defined[name] <= c.line)
+                    and not name.startswith('__') and c.kw not in ('for', 'case')):
+                self.steps.append(c)
+
+    def parse_timeout(self, line, rest, env):
+        return timeout_args(line, rest, env)
+
+    # — (2) exclude ————————————————————————————————
+    def check_exclude(self):
+        fault('exclude')
+        want = self.conf['exclude_nodes']
+        v = self.opts.get('exclude')
+        if v is None:
+            self.fail('exclude', 'no --exclude on #SBATCH or --sbatch-args; required: %s'
+                      % ','.join(want))
+            return
+        if '/' in v:
+            self.fail('exclude', '--exclude=%s names a FILE; give the node list so it can be '
+                                 'checked' % v)
+            return
+        try:
+            have = set(expand_hostlist(v))
+        except ValueError:
+            self.fail('exclude', 'cannot expand --exclude=%s' % v)
+            return
+        missing = [n for n in want if n not in have]
+        if missing:
+            self.fail('exclude', '%d required node(s) not excluded: %s'
+                      % (len(missing), ','.join(missing)))
+
+    def check_export(self):
+        """#1999: a hand-written job runs with the default export, which the sandbox wrapper
+        fills from the session (credential-shaped names). The effective --export must be NONE;
+        a verified template already carries it."""
+        if self.floor is None and self.opts.get('export') != 'NONE':
+            self.fail('export', '#SBATCH --export=NONE is required (effective: %s): without it the '
+                                'job inherits the session environment'
+                      % (self.opts.get('export') or 'unset'))
+
+    # — (3) time —————————————————————————————————————
+    def check_time(self):
+        fault('time')
+        self.time_s = None
+        v = self.opts.get('time')
+        if v is None:
+            self.fail('time', 'no --time on #SBATCH or --sbatch-args')
+        else:
+            t = parse_sbatch_time(v)
+            if t is None:
+                self.fail('time', '--time=%s is not H:MM:SS or D-HH:MM:SS (a bare "1:00" is '
+                                  'MM:SS, ONE MINUTE, and a bare number is minutes)' % v)
+            else:
+                self.time_s = t
+        fl = self.floor.floor_lines if self.floor else set()
+        # #2075 (C): a verified template job's outer re-exec names its HEADER path; sizing by the
+        # file's own location missed it at a relocated copy and added T_OUTER + K to the inner sum
+        ident = self.floor.info['params']['script'] if self.floor else self.script
+        sz = size_timeouts(self.timeouts, self.src, self.cmds, (ident, self.script))
+        for e in sz['errors']:
+            # a template job's sizing must be exact (FAIL); elsewhere the bound is unknown (small=no)
+            if self.floor:
+                self.fail('time', e)
+            else:
+                self.small_no(e)
+        total, ok = 0.0, True
+        for line, d, k, mult, raw in sz['items']:
+            if d is None or k is None:
+                self.fail('time', 'line %d: cannot resolve the timeout duration %r' % (line, raw))
+                ok = False
+                continue
+            if k < 0:
+                self.fail('time', 'line %d: `timeout %s` has no -k (a TERM can be ignored; '
+                                  'use timeout -k 60 N)' % (line, raw))
+                k = 0.0
+            total += (d + k) * mult
+        if not self.timeouts:
+            self.fail('time', 'no `timeout` in the script: Slurm here does not enforce --time, '
+                              'so nothing bounds the job')
+            ok = False
+        for c in self.steps:
+            sw = strip_wrappers(c.words)
+            if not c.timed and c.line not in fl:
+                self.fail('time', 'line %d: step `%s` is not under timeout'
+                          % (c.line, step_name(sw, set(self.conf['mem_guard_name']))))
+        if self.floor and ok:
+            self.cross_check_bound(sz['items'], total)
+        margin = self.conf['time_margin_seconds']
+        outer = sz['outer']
+        if outer is not None:
+            line, T, K = outer
+            if T is None or K is None:
+                self.fail('time', 'line %d: cannot resolve the outer re-exec timeout' % line)
+            elif K < 0:
+                self.fail('time', 'line %d: the outer re-exec timeout has no --kill-after' % line)
+            elif ok:
+                if T < total + margin:
+                    self.fail('time', 'line %d: T_OUTER %ds < inner bound %ds + margin %ds = %ds'
+                              % (line, T, total, margin, total + margin))
+                if self.time_s is not None and self.time_s < T + K + OUTER_MARGIN_S:
+                    self.fail('time', '--time=%s is %ds < T_OUTER %ds + kill-after %ds + %ds = %ds'
+                              % (v, self.time_s, T, K, OUTER_MARGIN_S, T + K + OUTER_MARGIN_S))
+                self.details.append('time: outer re-exec (line %d) T_OUTER %ds >= inner bound %ds + '
+                                    'margin %ds; --time %ss >= T_OUTER + %ds + %ds (inner bounds '
+                                    'are inside T_OUTER, not added to it)'
+                                    % (line, T, total, margin, self.time_s, K, OUTER_MARGIN_S))
+        elif ok and self.time_s is not None:
+            need = total + margin
+            if self.time_s < need:
+                self.fail('time', '--time=%s is %ds < timeouts %ds + margin %ds = %ds'
+                          % (v, self.time_s, total, margin, need))
+            else:
+                self.details.append('time %ds >= timeouts %ds + margin %ds'
+                                    % (self.time_s, total, margin))
+
+    def cross_check_bound(self, items, total):
+        """#2075 (C): ONE rule, two tools. job-new sizes a template job (its header comment) and
+        job-precheck sizes the same bytes: both sum N+K x repeat over every `timeout -k K N` but the
+        outer re-exec (size_timeouts). Disagreement is a tool defect, never a pass: FAIL time,
+        with both tools' per-line rows side by side."""
+        jn_rows = self.floor.info.get('rows') or []
+        jn_bound = self.floor.info['bound']
+        if int(total) == jn_bound and len(jn_rows) == len(items):
+            return
+        pc_rows = ['line %d: %d+%d x%d = %d' % (line, d, max(k, 0), m, int(d + max(k, 0)) * m)
+                   for line, d, k, m, _ in items]
+        jn_txt = ['%s: %d+%d x%d = %d' % r for r in jn_rows]
+        n = max(len(pc_rows), len(jn_txt))
+        pairs = ['[%d] job-new %s | job-precheck %s' % (i + 1, jn_txt[i] if i < len(jn_txt) else '-',
+                                                        pc_rows[i] if i < len(pc_rows) else '-')
+                 for i in range(n)]
+        self.fail('time', 'the inner bound disagrees: job-new %ds (%d row(s)), job-precheck %ds (%d row(s)); '
+                          'per-line rows side by side: %s' % (jn_bound, len(jn_txt), total, len(pc_rows),
+                                                              '; '.join(pairs)))
+
+    # — (4) mem ——————————————————————————————————————
+    def check_mem(self):
+        fault('mem')
+        if self.floor and self.floor.info['form'] == 'M2':
+            # M2 (Chromium): no top-level cap by design; job-new --check verified that every
+            # non-browser STEPS step is `capped` (a HARD ulimit -v per subshell) and the browser
+            # step `browser` (the self-tested RSS watchdog), and that --mem >= both limits
+            p = self.floor.info['params']
+            self.details.append('mem: M2 (%s): steps capped at ulimit -v %d, browser under the RSS '
+                                'watchdog at %d MB' % (p['m2_reason'], p['cap_kb'], p['rss_mb']))
+            return
+        memkey = next((k for k in ('mem', 'mem-per-cpu', 'mem-per-gpu') if k in self.opts), None)
+        if memkey is None:
+            self.fail('mem', 'no --mem (or --mem-per-cpu/--mem-per-gpu)')
+        mem_kib = parse_mem_kib(self.opts['mem']) if memkey == 'mem' else None
+        if memkey == 'mem' and mem_kib is None:
+            self.fail('mem', 'cannot parse --mem=%s' % self.opts['mem'])
+        # A guard counts only if it is REACHED before the work it bounds: a top-level
+        # `ulimit -v` (unconditional, in the job's own shell, not after && / ||) placed
+        # before the first step, or a configured guard that IS each step's command.
+        first_step = min((c.index for c in self.steps), default=None)
+        reached = [(l, k, 'ulimit -v') for i, l, k, top in self.ulimits
+                   if top and (first_step is None or i < first_step)]
+        if not reached and self.steps and all(getattr(c, 'guarded', False) or
+                                              getattr(c, 'mem_exempt', False) for c in self.steps):
+            reached = [(l, k, n) for i, l, n, k in self.guards]
+        if not reached:
+            seen = ['line %d' % l for i, l, k, top in self.ulimits] + \
+                   ['line %d' % l for i, l, n, k in self.guards]
+            self.fail('mem', 'no in-job memory guard that is REACHED before the steps (a '
+                             'top-level `ulimit -v N` before the first step, or one of: %s as '
+                             'each step\'s command)%s: Slurm here does not enforce --mem'
+                      % (', '.join(self.conf['mem_guard_name'] or ['-']),
+                         '; present but not reached at ' + ', '.join(seen) if seen else ''))
+            return
+        limits = reached
+        for line, kib, what in limits:
+            if kib is None:
+                self.fail('mem', 'line %d: cannot resolve the %s limit' % (line, what))
+            elif mem_kib is not None and kib > mem_kib:
+                self.fail('mem', 'line %d: %s %d KiB is above --mem %d KiB'
+                          % (line, what, kib, mem_kib))
+
+    # — (5) stdin ————————————————————————————————————
+    def check_stdin(self):
+        fault('stdin')
+        top_cmds = [c for c in self.cmds if not c.nested]
+        for k, c in enumerate(self.cmds):
+            sw = strip_wrappers(c.words)
+            if c.words and c.words[0] == 'exec' and not sw:
+                if any((fd in (None, '0')) and op in ('<', '<<', '<<-', '<<<', '<>', '<&')
+                       for fd, op, _ in c.redirs):
+                    self.fail('stdin', 'line %d: `exec` redirects the job BODY\'s stdin; the '
+                                       'sandbox wrapper reads the body on stdin, so the job ends '
+                                       'COMPLETED 0:0 having run nothing (#1960)' % c.line)
+                continue
+            if not sw:
+                continue
+            name = os.path.basename(sw[0])
+            if name in BODY_READERS and c.first_in_pipe and \
+                    not has_stdin_redirect(c) and not c.nested:
+                if c.kw == 'while':
+                    later = next((d for d in self.cmds[k + 1:] if d.kw == 'done'), None)
+                    if later is not None and has_stdin_redirect(later):
+                        continue
+                self.fail('stdin', 'line %d: `%s` reads the job BODY (the script itself is on '
+                                   'stdin); redirect it' % (c.line, name))
+        fl = self.floor.floor_lines if self.floor else set()
+        for c in self.steps:
+            if c.first_in_pipe and not has_stdin_redirect(c) and c.line not in fl:
+                self.fail('stdin', 'line %d: step `%s` has no stdin redirect (`</dev/null`); it '
+                                   'inherits the job body' % (c.line, step_name(
+                                       strip_wrappers(c.words), set(self.conf['mem_guard_name']))))
+        steps_top = [i for i, c in enumerate(top_cmds) if c in self.steps]
+        last_step = steps_top[-1] if steps_top else -1
+        end_re = re.compile(r'(?<![A-Za-z])END(?![A-Za-z])')
+        marker = [i for i, c in enumerate(top_cmds)
+                  if c.words and c.words[0] in ('echo', 'printf') and i > last_step and
+                  any(end_re.search(x) for x in c.words[1:])]
+        if not marker and self.floor is None:     # a verified floor prints END in its own `fin`
+            self.fail('stdin', 'no END marker (`echo ... END ...`) after the last step: a job '
+                               'that ran nothing is indistinguishable from one that finished')
+        last = top_cmds[-1] if top_cmds else None
+        if not (last and last.words[:1] == ['exit'] and len(last.words) > 1):
+            self.fail('stdin', 'the script does not end with `exit <rc>`: a trailing command '
+                               'sets the job state (a trailing echo reports COMPLETED 0:0)')
+
+    # — (6) outdir ———————————————————————————————————
+    def check_outdir(self):
+        fault('outdir')
+        self.fresh = []
+        if not self.mkdirs:
+            self.fail('outdir', 'no `mkdir` of an output dir: the precheck cannot show the job '
+                                'writes to a fresh directory')
+            return
+        refuses = self.noclobber
+        for line, raw, r, has_p, c in self.mkdirs:
+            if r is None:
+                self.fail('outdir', 'line %d: cannot resolve mkdir target %r' % (line, raw))
+                continue
+            v, why, rr = self.cls.classify(r)
+            if v == 'deny':
+                self.fail('outdir', 'line %d: mkdir target %s is %s' % (line, r, why))
+                continue
+            try:
+                os.lstat(rr)
+                self.fail('outdir', 'line %d: output dir %s already exists' % (line, rr))
+                continue
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                self.fail('outdir', 'line %d: cannot check %s: %s' % (line, rr, e.strerror))
+                continue
+            self.fresh.append(rr)
+            if not has_p and c.top_level and (self.errexit or c.next_sep == '||'):
+                refuses = True
+        if not refuses:
+            self.fail('outdir', 'nothing refuses to overwrite: use `set -C`, or `mkdir DIR || '
+                                'exit N` (no -p) on the fresh dir')
+
+    # — (7) small ————————————————————————————————————
+    def check_small(self):
+        fault('small')
+        o = self.opts
+        if 'exclusive' in o:
+            self.small_no('--exclusive (a whole node)')
+        for k in ('gpus', 'gpus-per-node', 'gpus-per-task', 'gpus-per-socket'):
+            if k in o:
+                self.small_no('--%s=%s requests GPUs' % (k, o[k]))
+        if 'gpu' in o.get('gres', '').lower():
+            self.small_no('--gres=%s requests GPUs' % o['gres'])
+        for what in sorted(self.constructs):
+            self.small_no('the script uses %s, outside the analysed shell subset' % what)
+        if not (self.top and under(self.submit_dir, self.top)):
+            self.small_no('the job runs in %s, outside its repository (relative paths and bare '
+                          'words there are not classified)' % self.submit_dir)
+        # THE TEXTUAL BACKSTOP: a deny prefix named anywhere in the text, however it is
+        # spelled around (`${V:-…}`, `-i…`, `@…`, `{…,}`, `file://…`, `//…`).
+        self.text_deny('the script', self.src)
+        self.text_deny('--sbatch-args', self.a.sbatch_args or '')
+        self.text_deny('the script after variable expansion', '\n'.join(self.expanded))
+        try:
+            cpt = int(o.get('cpus-per-task', '1'))
+            if 'ntasks' in o:
+                tasks = int(o['ntasks'])
+            else:
+                nodes = int(o.get('nodes', '1').split('-')[-1])
+                tasks = nodes * int(o.get('ntasks-per-node', '1'))
+            arr = array_count(o['array']) if 'array' in o else 1
+        except ValueError as e:
+            self.small_no('cannot size the request: %s' % e)
+            cpt = tasks = arr = None
+        if 'array' in o and arr is None:
+            self.fail('options', '--array=%s does not parse' % o['array'])
+        if None not in (cpt, tasks, arr) and self.time_s is not None:
+            cpuh = cpt * tasks * arr * self.time_s / 3600.0
+            self.details.append('request %d cpu x %d task x %d array x %.2f h = %.2f cpu-h'
+                                % (cpt, tasks, arr, self.time_s / 3600.0, cpuh))
+            if cpuh >= self.conf['small_cpu_hours_max']:
+                self.small_no('requests %.2f cpu-h >= %g' % (cpuh, self.conf['small_cpu_hours_max']))
+        elif self.time_s is None:
+            self.small_no('cpu-h unknown (no valid --time)')
+        # every path, classified
+        seen, repo_files = set(), []
+        for key in ('output', 'error'):
+            if key in o:
+                self.paths.append((0, o[key], os.path.normpath(os.path.join(self.submit_dir,
+                                                                            o[key]))))
+        fl = self.floor.floor_lines if self.floor else set()
+        for line, raw, r in self.paths:
+            if line in fl and (r is None or self.cls.classify(re.sub(r'[*?\[].*$', '', r).rstrip('/') or '/')[0]
+                               not in ('deny', 'hardlink')):
+                continue        # a verified template line: only a deny or hard-link hit counts
+            if r is None:
+                self.small_no('line %d: unclassifiable path %r (built at run time, or glued to an '
+                              'option or decoration)' % (line, raw))
+                continue
+            if has_glob(raw):
+                base = re.sub(r'[*?\[].*$', '', r)
+                base = base if base.endswith('/') else os.path.dirname(base)
+                if not any(under(base.rstrip('/') or '/', f) for f in self.fresh):
+                    self.small_no('line %d: glob %r outside every fresh mkdir dir can expand to '
+                                  'any entry, a served symlink included' % (line, raw))
+            r = re.sub(r'[*?\[].*$', '', r).rstrip('/') or '/'
+            if r in seen:
+                continue
+            seen.add(r)
+            v, why, rr = self.cls.classify(r)
+            if v == 'deny':
+                self.small_no('line %d: %s is %s' % (line, r, why))
+            elif v == 'unclassified':
+                self.small_no('line %d: unclassifiable path %s (%s)' % (line, r, why))
+            elif v == 'hardlink':
+                self.small_no('line %d: %s is %s' % (line, r, why))
+            elif v == 'unpinned' and not any(under(rr, f) for f in self.fresh):
+                # F3 class: content outside the repo and the system roots is not pinned by
+                # HEAD; only the job's own fresh dir (empty at START) is exempt
+                self.small_no('line %d: %s is outside the repository and every system prefix '
+                              '(%s): its content is not pinned' % (line, r, why))
+            elif v == 'own':
+                repo_files.append(rr)
+                # F1 (ii, #2003 skeptic): a repository DIRECTORY handed to the job lets it
+                # read whatever lies inside, which no named-path check enumerates
+                try:
+                    dst = timed(os.lstat, rr)
+                except OSError:
+                    dst = None
+                # a search-path element (PYTHONPATH=jobs/lib) is judged by search_var and
+                # listed by scan_code_dirs; the walk covers what is untracked inside it
+                if dst is not None and stat.S_ISDIR(dst.st_mode) and \
+                        rr not in self.search_dirs and \
+                        not any(under(rr, f) for f in self.fresh):
+                    self.small_no('line %d: %s is a repository DIRECTORY handed to the job: '
+                                  'what it reads inside is not enumerated' % (line, rr))
+        # the fresh dir is the lane's own (its repository or a scratch prefix)
+        for f in self.fresh:
+            if not ((self.top and under(f, self.top)) or
+                    any(under(f, p) for p in self.conf['scratch_prefix'])):
+                self.small_no('fresh dir %s is outside the own repository and every '
+                              'scratch_prefix' % f)
+        # writes only inside a fresh mkdir dir
+        for line, raw, r, what in self.writes:
+            if r is None:
+                self.small_no('line %d: write target %r (%s) cannot be resolved' % (line, raw, what))
+            elif not any(under(r, f) for f in self.fresh):
+                self.small_no('line %d: %s writes %s, outside every fresh mkdir dir'
+                              % (line, what, r))
+        # named repo files: hashed and tracked
+        if self.top:
+            for rr in sorted(set(repo_files)):
+                try:
+                    st = os.lstat(rr)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or rr == self.script:
+                    continue
+                rel = os.path.relpath(rr, self.top)
+                tracked = 'yes' if rel in self.tracked_set else 'no'
+                if st.st_nlink > 1:
+                    # reading it would read the served inode: neither hashed nor scanned
+                    self.details.append('file sha256=NOT-HASHED-nlink-%d tracked=%s path=%s'
+                                        % (st.st_nlink, tracked, rel))
+                    self.small_no('%s has %d hard links: it may BE a served inode (not read)'
+                                  % (rel, st.st_nlink))
+                    continue
+                if st.st_size > HASH_MAX_BYTES:
+                    sha = 'NOT-HASHED-size-%d' % st.st_size
+                    self.small_no('%s is %d bytes, not hashed or scanned' % (rel, st.st_size))
+                else:
+                    sha = sha256_file(rr)
+                self.details.append('file sha256=%s tracked=%s path=%s' % (sha, tracked, rel))
+                if tracked == 'no':
+                    self.small_no('%s is untracked: HEAD does not pin its content' % rel)
+            self._lit_seen = set()
+            self.scan_repo()
+            self.walk_untracked()
+
+    def scan_repo(self):
+        """D2/D3 (#1997 skeptic round 2): code the job runs reaches files the script never
+        names (an imported module, a config opened by code, `python -m`). So EVERY tracked
+        file of the job's repository is scanned: the textual deny backstop, plus every
+        absolute path in it checked against deny prefixes AND their ancestors (a root
+        string concatenated in code). A tracked symlink is classified by its target."""
+        fault('scan')
+        files = self.tracked
+        if len(files) > SCAN_FILES_MAX:
+            self.small_no('%d tracked files exceed the repo-scan budget of %d'
+                          % (len(files), SCAN_FILES_MAX))
+            return
+        total = 0
+        progress('repo scan: %d tracked file(s)' % len(files))
+        for k, rel in enumerate(files, 1):
+            if k % PROGRESS_EVERY == 0:
+                progress('repo scan: %d/%d file(s), %d distinct relative-literal path(s) checked'
+                         % (k, len(files), len(self._lit_seen)))
+            path = os.path.join(self.top, rel)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue                      # deleted in the work tree; repo check reports it
+            except OSError as e:
+                self.small_no('cannot lstat tracked %s: %s' % (rel, e.strerror or e))
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                tgt = os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
+                hit = self.cls.deny_hit(tgt)
+                if hit:
+                    self.small_no('tracked symlink %s -> %s is %s' % (rel, tgt, hit))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_nlink > 1:
+                self.small_no('tracked %s has %d hard links: it may BE a served inode (not read)'
+                              % (rel, st.st_nlink))
+                continue
+            if st.st_size > SCAN_FILE_MAX:
+                self.small_no('tracked %s is %d bytes, too large to scan' % (rel, st.st_size))
+                continue
+            total += st.st_size
+            if total > SCAN_TOTAL_MAX:
+                self.small_no('tracked files exceed the repo-scan budget of %d bytes'
+                              % SCAN_TOTAL_MAX)
+                return
+            try:
+                with open(path, 'rb') as fh:
+                    text = fh.read().decode('utf-8', 'replace')
+            except OSError as e:
+                self.small_no('cannot read tracked %s: %s' % (rel, e.strerror or e))
+                continue
+            self.scan_content('tracked ' + rel, text, is_script=(path == self.script), path=path)
+        progress('repo scan: done, %d file(s), %d distinct relative-literal path(s) checked'
+                 % (len(files), len(self._lit_seen)))
+        self.scan_code_dirs()
+
+    def walk_untracked(self):
+        """F1 (i, #2003 skeptic): a served twin nobody named (UNRESOLVED-TWIN), or any
+        unmapped hard link, can sit in an UNTRACKED or IGNORED file of the job's own repo
+        (`deliver/`), reached by a directory argument or by code opening it by a relative
+        path. So the repository is walked, every entry lstat-ed (never opened): a regular
+        file that is not tracked and has nlink > 1 gives small=no (named as a served inode
+        when its inode is mapped); an untracked symlink is classified, and one leading to a
+        served inode, into a prefix, or to an unmapped hard link gives small=no.
+        TEXTUAL FIRST (orchestrator JP-INO r2 point 2): an entry under a barred, served or
+        deny prefix (every map path: LINK/SERVEDBYLINK realpaths, SHARELINK twins, the
+        barred lines) is REFUSED by its name alone, small=no, without a single call on it,
+        and never descended; so a KNOWN twin is never stat-ed. Symlinked directories are not
+        followed. Budget: SCAN_DIRS_MAX directories and SCAN_FILES_MAX entries; beyond
+        either, small=no (fail-closed, never a silent skip). The counts are a detail line."""
+        fault('untracked')
+        stack, ndirs, nents, nrefused = [self.top], 0, 0, 0
+        try:
+            self._walk(stack, ndirs, nents, nrefused)
+        finally:
+            self.details.append('repository walk: %d dir(s) listed, %d entr(ies) lstat-ed, %d '
+                                'refused by name (not touched)' % tuple(self._walk_counts))
+
+    def _walk(self, stack, ndirs, nents, nrefused):
+        self._walk_counts = [ndirs, nents, nrefused]
+        while stack:
+            d = stack.pop()
+            check_deadline()
+            ndirs += 1
+            self._walk_counts[0] = ndirs
+            if ndirs > SCAN_DIRS_MAX:
+                self.small_no('the repository has more than %d directories (untracked and ignored '
+                              'included): its hard links are not all checked' % SCAN_DIRS_MAX)
+                return
+            try:
+                entries = timed(lambda x: list(os.scandir(x)), d, site='walk')
+            except OSError as e:
+                self.small_no('cannot list repository directory %s: %s'
+                              % (os.path.relpath(d, self.top), e.strerror or e))
+                continue
+            for e in entries:
+                ep = os.path.normpath(e.path)
+                rel = os.path.relpath(ep, self.top)
+                if rel == '.git':
+                    continue                       # the repository's own git dir only: a nested
+                                                   # .git (dir or file) is untracked, so walked
+                hit = self.cls.deny_hit(ep, ancestors=False)
+                if hit:
+                    nrefused += 1
+                    self._walk_counts[2] = nrefused
+                    self.small_no('repository entry %s is %s: refused by name, not touched'
+                                  % (rel, hit))
+                    continue
+                nents += 1
+                self._walk_counts[1] = nents
+                if nents % 200 == 0:
+                    check_deadline()
+                if nents > SCAN_FILES_MAX:
+                    self.small_no('the repository has more than %d entries (untracked and ignored '
+                                  'included): its hard links are not all checked' % SCAN_FILES_MAX)
+                    return
+                try:
+                    st = timed(os.lstat, ep, site='walk')
+                except FileNotFoundError:
+                    continue
+                except OSError as err:
+                    self.small_no('cannot lstat repository entry %s: %s'
+                                  % (rel, err.strerror or err))
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(ep)
+                    continue
+                if rel in self.tracked_set:
+                    continue                       # scan_repo judged it (nlink > 1 refused there)
+                if stat.S_ISLNK(st.st_mode):
+                    v, why, rr = self.cls.classify(ep)
+                    if v in ('deny', 'hardlink'):
+                        self.small_no('untracked symlink %s in the repository: %s is %s'
+                                      % (rel, rr, why))
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                    row = self.inodes.match(st) if self.inodes is not None else None
+                    if row is not None:
+                        self.small_no('untracked %s in the repository is a served inode: ino %d is '
+                                      'served-map %s line %d (%s) (not read)'
+                                      % (rel, st.st_ino, row[1], row[0], row[3]))
+                    else:
+                        self.small_no('untracked %s in the repository has %d hard links and its '
+                                      'inode matches no served-map row: refused, it may BE a served '
+                                      'inode (not read)' % (rel, st.st_nlink))
+
+    def scan_content(self, where, text, is_script=False, path=None):
+        """One file's content: the textual backstop, then every absolute literal. A deny
+        prefix or an ANCESTOR of one (D3), or, in code, a literal outside the repo and the
+        system prefixes (F3: its content is not pinned), an untracked repo file, or a repo
+        DIRECTORY gives small=no. For tracked CODE (`path` given) the relative string
+        literals are resolved too (F1 ii, #2003 skeptic). The job script's own literals are
+        judged by the shell walk instead."""
+        if self.text_deny(where, text):
+            return
+        if re.search(DYNAMIC_IMPORT_RE, text):
+            self.small_no('%s loads code dynamically (%s): the loaded module is not resolvable '
+                          'from the text' % (where, re.search(DYNAMIC_IMPORT_RE, text).group(0)))
+            return
+        flat = re.sub(r'/{2,}', '/', re.sub(r'\\\r?\n', '', text))
+        for q in free_text_paths(flat):
+            if not q.startswith('/'):
+                continue
+            q = os.path.normpath(q)
+            hit = self.cls.deny_hit(q)
+            if hit:
+                self.small_no('%s names %s, which is %s' % (where, q, hit))
+                return
+            if is_script:
+                continue
+            v, why, rr = self.cls.classify(q)
+            if v == 'hardlink':
+                self.small_no('%s names %s, which is %s' % (where, q, why))
+                return
+            if v in ('unpinned', 'unclassified'):
+                self.small_no('%s names %s, outside the repository and every system prefix '
+                              '(%s): what it holds is not pinned' % (where, q, why))
+                return
+            if v == 'deny':
+                self.small_no('%s names %s, which is %s' % (where, q, why))
+                return
+            if v == 'own':
+                rel = os.path.relpath(rr, self.top)
+                try:
+                    st = os.lstat(rr)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and rel not in self.tracked_set:
+                    self.small_no('%s names %s, an UNTRACKED repo file' % (where, rel))
+                    return
+                if stat.S_ISDIR(st.st_mode) and not any(under(rr, f) for f in self.fresh):
+                    self.small_no('%s names %s, a repository DIRECTORY: what code reads in it is '
+                                  'not enumerated' % (where, rel))
+                    return
+        if path is not None and not is_script and (
+                os.path.splitext(path)[1] in CODE_EXT or os.path.basename(path) in CODE_NAMES):
+            self.scan_relative_literals(where, flat, path)
+
+    def scan_relative_literals(self, where, text, path):
+        """F1 (ii): tracked code opens files by RELATIVE paths (`os.listdir("deliver")`),
+        which no absolute-literal scan sees. Every quoted relative literal is resolved against
+        the repository root, the code file's directory and the submit dir. One under or
+        above a barred or served prefix gives small=no without a stat, wherever it resolves
+        (`../served/x` too). Inside the repository only, it is lstat-ed: a repo DIRECTORY
+        (outside the fresh dirs) or a file with nlink > 1 (this reaches the repo's own .git/,
+        which the walk skips) gives small=no. A literal resolving outside the repository and
+        every prefix is not judged here (coverage boundary). lstat budget: SCAN_FILES_MAX
+        over the whole repo, beyond which small=no (fail-closed)."""
+        bases = [self.top, os.path.dirname(path), self.submit_dir]
+        for m in REL_LITERAL_RE.finditer(text):
+            lit = m.group(2)
+            if not re.search(r'[A-Za-z0-9]', lit):
+                continue
+            for b in bases:
+                c = os.path.normpath(os.path.join(b, lit))
+                if c in self._lit_seen:
+                    continue
+                self._lit_seen.add(c)
+                hit = self.cls.deny_hit(c)         # textual, no stat, inside the repo or not
+                if hit:
+                    self.small_no('%s names %r, which resolves to %s, %s'
+                                  % (where, lit, c if not under(c, self.top)
+                                     else os.path.relpath(c, self.top), hit))
+                    return
+                if not under(c, self.top) or c == self.top:
+                    continue
+                if len(self._lit_seen) > SCAN_FILES_MAX:
+                    self.small_no('relative literals in tracked code exceed the lstat budget of %d: '
+                                  'the directories code opens are not all checked' % SCAN_FILES_MAX)
+                    return
+                try:
+                    st = timed(os.lstat, no_nul(c, 'the code literal'), site='lit')
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                    # the walk covers the rest of the repo; this also reaches its own .git/
+                    self.small_no('%s names %r, which resolves to %s, a file with %d hard links '
+                                  '(a served inode or an unmapped twin; not read)'
+                                  % (where, lit, os.path.relpath(c, self.top), st.st_nlink))
+                    return
+                if stat.S_ISDIR(st.st_mode) and not any(under(c, f) for f in self.fresh):
+                    self.small_no('%s names %r, the repository DIRECTORY %s: what code reads in '
+                                  'it is not enumerated' % (where, lit, os.path.relpath(c, self.top)))
+                    return
+
+    def scan_code_dirs(self):
+        """F1 (#1997 skeptic round 3): code loads siblings BY NAME (`import helper`, a
+        config opened relative to the code). Every directory that holds tracked code, the
+        submit dir, and every repo-internal search-path dir is LISTED one level deep (no
+        recursion, nothing below is stat-ed). Every entry must be tracked, except git and
+        bytecode caches: an untracked or ignored code/config file there, an untracked
+        package dir, or an untracked symlink gives small=no; any other untracked file gets
+        the same content scan as a tracked one."""
+        fault('codedirs')
+        dirs = set()
+        for t in self.tracked:
+            if os.path.splitext(t)[1] in CODE_EXT or os.path.basename(t) in CODE_NAMES:
+                d = os.path.dirname(t)
+                while True:
+                    dirs.add(d)
+                    if not d:
+                        break
+                    d = os.path.dirname(d)
+        for extra in [self.submit_dir] + self.search_dirs:
+            if under(extra, self.top):
+                r = os.path.relpath(extra, self.top)
+                dirs.add('' if r == '.' else r)
+        if len(dirs) > SCAN_DIRS_MAX:
+            self.small_no('%d code directories exceed the listing budget of %d'
+                          % (len(dirs), SCAN_DIRS_MAX))
+            return
+        tracked_dirs = set()
+        for t in self.tracked:
+            d = os.path.dirname(t)
+            while d:
+                tracked_dirs.add(d)
+                d = os.path.dirname(d)
+        for d in sorted(dirs):
+            ad = os.path.join(self.top, d) if d else self.top
+            hit = self.cls.deny_hit(ad, ancestors=False)
+            if hit:
+                self.small_no('code directory %s is %s' % (d or '.', hit))
+                continue
+            try:
+                entries = list(os.scandir(ad))
+            except OSError as e:
+                self.small_no('cannot list code directory %s: %s' % (d or '.', e.strerror or e))
+                continue
+            for e in entries:
+                if e.name in ('.git', '__pycache__'):
+                    continue
+                rel = os.path.join(d, e.name) if d else e.name
+                if rel in self.tracked_set or rel in tracked_dirs:
+                    continue
+                # textually FIRST: an entry under (or an ancestor of) a served/barred
+                # prefix is refused without a single call on it
+                hit = self.cls.deny_hit(os.path.normpath(e.path))
+                if hit:
+                    self.small_no('untracked %s beside tracked code is %s (not touched)'
+                                  % (rel, hit))
+                    continue
+                if e.is_symlink():
+                    self.small_no('untracked symlink %s beside tracked code' % rel)
+                elif e.is_dir(follow_symlinks=False):
+                    try:
+                        inner = [x.name for x in os.scandir(e.path)]
+                    except OSError as err:
+                        self.small_no('cannot list untracked dir %s: %s' % (rel, err.strerror))
+                        continue
+                    if any(os.path.splitext(x)[1] in CODE_EXT or x in CODE_NAMES for x in inner):
+                        self.small_no('untracked directory %s beside tracked code holds code '
+                                      'or config (a loadable package)' % rel)
+                elif e.is_file(follow_symlinks=False):
+                    ext = os.path.splitext(e.name)[1]
+                    st = e.stat(follow_symlinks=False)
+                    if st.st_nlink > 1:
+                        self.small_no('untracked %s has %d hard links: it may BE a served inode '
+                                      '(not read)' % (rel, st.st_nlink))
+                    elif ext in CODE_EXT or e.name in CODE_NAMES or st.st_mode & 0o111:
+                        self.small_no('untracked %s beside tracked code (untracked or ignored, '
+                                      'HEAD does not pin it): it can be loaded by name' % rel)
+                    elif st.st_size > SCAN_FILE_MAX:
+                        self.small_no('untracked %s is %d bytes, too large to scan'
+                                      % (rel, st.st_size))
+                    else:
+                        try:
+                            with open(e.path, 'rb') as fh:
+                                self.scan_content('untracked ' + rel,
+                                                  fh.read().decode('utf-8', 'replace'))
+                        except OSError as err:
+                            self.small_no('cannot read untracked %s: %s' % (rel, err.strerror))
+
+    def text_deny(self, where, text):
+        """The textual backstop: the FIRST deny entry (list order) whose needle occurs in the
+        text. #2075: found through NeedleIndex, exactly text_deny_linear's answer."""
+        flat = re.sub(r'/{2,}', '/', re.sub(r'\\\r?\n', '', text))
+        ix = getattr(self, '_needles', None)
+        if ix is None:
+            ix = self._needles = NeedleIndex(self.deny)
+        i = ix.first(flat)
+        if i is not None:
+            kind, pre = self.deny[i]
+            self.small_no('%s names %s prefix %s textually' % (where, kind, pre))
+            return True
+        return False
+
+    def text_deny_linear(self, where, text):
+        """The REFERENCE semantics (the pre-#2075 loop), kept for the differential tests."""
+        flat = re.sub(r'/{2,}', '/', re.sub(r'\\\r?\n', '', text))
+        for kind, pre in self.deny:
+            needle = re.sub(r'/{2,}', '/', pre).rstrip('/')
+            if needle and needle in flat:
+                self.small_no('%s names %s prefix %s textually' % (where, kind, pre))
+                return True
+        return False
+
+    # — verdict ——————————————————————————————————————
+    def verdict(self):
+        for d in self.details:
+            print('  ' + d)
+        for n in self.notes:
+            print('  small=no: ' + n)
+        if self.fails:
+            conf_line()
+            for item, reason in self.fails:
+                print('JOB-PRECHECK FAIL %s: %s' % (item, reason))
+            return EXIT_FAIL
+        small = 'no' if self.notes else 'yes'
+        print('  the verdict covers: sbatch %s%s from %s, with HEAD %s still checked out at '
+              'job START' % (shlex.quote(self.a.sbatch_args) + ' ' if self.a.sbatch_args else '',
+                              os.path.relpath(self.script, self.invoke_dir), self.invoke_dir,
+                              (self.head or '?')[:12]))
+        print('JOB-PRECHECK PASS small=%s sha=%s head=%s %s'
+              % (small, self.sha, self.head, _CONF_ID['id']))
+        return EXIT_PASS_SMALL if small == 'yes' else EXIT_PASS_LARGE
+
+
+class Args(object):
+    script = sbatch_args = expect_head = config = deadline = None
+    submit_dir = '.'
+
+
+def parse_args(argv):
+    a, i = Args(), 0
+    pos = []
+    while i < len(argv):
+        x = argv[i]
+        if x in ('-h', '--help'):
+            print(__doc__)
+            sys.exit(EXIT_USAGE)   # exit 0 means PASS small=yes and nothing else
+        for flag, attr in (('--sbatch-args', 'sbatch_args'), ('--submit-dir', 'submit_dir'),
+                           ('--expect-head', 'expect_head'), ('--config', 'config'),
+                           ('--deadline', 'deadline')):
+            if x == flag:
+                if i + 1 >= len(argv):
+                    raise ValueError('%s needs a value' % flag)
+                setattr(a, attr, argv[i + 1])
+                i += 2
+                break
+            if x.startswith(flag + '='):
+                setattr(a, attr, x.split('=', 1)[1])
+                i += 1
+                break
+        else:
+            if x.startswith('-'):
+                raise ValueError('unknown option %s' % x)
+            pos.append(x)
+            i += 1
+    if len(pos) != 1:
+        raise ValueError('exactly one sbatch script is required')
+    a.script = pos[0]
+    if a.deadline is not None:
+        try:
+            a.deadline = float(a.deadline)
+        except ValueError:
+            a.deadline = 0.0
+        if not a.deadline > 0:
+            raise ValueError('--deadline needs a positive number of seconds')
+    return a
+
+
+def _hard_deadline(limit, done):
+    """A daemon backstop: if the run is still going 5 s after the deadline (a call that check_deadline() cannot
+    interrupt), print the ERROR line and leave at once."""
+    if not done.wait(max(0.0, _T0 + limit + 5 - time.monotonic())):
+        st = _STAGES[-1][0] if _STAGES else 'config'
+        sys.stdout.write('JOB-PRECHECK ERROR %s: deadline %gs (hard)\n' % (st, limit))
+        sys.stdout.flush()
+        os._exit(EXIT_ERROR)
+
+
+def main(argv):
+    done = threading.Event()
+    try:
+        return _main(argv, done)
+    finally:
+        done.set()
+
+
+def _main(argv, done):
+    try:
+        a = parse_args(argv)
+    except ValueError as e:
+        print('job-precheck: %s\n%s' % (e, USAGE), file=sys.stderr)
+        return EXIT_USAGE
+    for n in ('stdout', 'stderr'):     # the verdict never depends on the locale (#2099)
+        st = getattr(sys, n)
+        if getattr(st, 'buffer', None) is not None:
+            setattr(sys, n, io.TextIOWrapper(st.buffer, encoding='utf-8', errors='backslashreplace',
+                                             line_buffering=True))
+    stage = 'config'
+    _DL['s'] = a.deadline or DEADLINE
+    threading.Thread(target=_hard_deadline, args=(_DL['s'], done), daemon=True).start()
+    try:
+        conf_path = a.config or os.environ.get('NEXUS_JOB_PRECHECK_CONF') or (
+            os.path.join(os.environ['NEXUS_ROOT'], 'monitor', '.state', 'job-precheck.conf')
+            if os.environ.get('NEXUS_ROOT') else None)
+        if not conf_path:
+            raise EnvError('NEXUS_ROOT unset')
+        conf = load_config(conf_path)
+        served, inode_rows = load_served(conf)
+        deny = load_barred(conf) + served + [('deny', p) for p in conf['deny_prefix']]
+        progress('config: %d deny entr(ies), %d served hard-link row(s)'
+                 % (len(deny), len(inode_rows)))
+        inodes = ServedInodes(inode_rows, deny, MountTable())
+        stage = 'check'
+        pc = Precheck(a, conf, deny, inodes)
+        pc.go()
+        timing_summary()             # BEFORE the verdict: the verdict stays the LAST line of a merged stream
+        rc = pc.verdict()
+        sys.stdout.flush()
+        return rc
+    except EnvError as e:
+        timing_summary()
+        print('JOB-PRECHECK ERROR env: %s' % e)
+        return EXIT_ERROR
+    except DeadlineError as e:
+        timing_summary()
+        conf_line()
+        print('JOB-PRECHECK ERROR %s' % e)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(EXIT_ERROR)      # a probe thread may still be stuck: leave at once
+    except PrecheckError as e:
+        timing_summary()
+        conf_line()
+        print('JOB-PRECHECK ERROR %s: %s' % (stage, e))
+        return EXIT_ERROR
+    except ProbeTimeout as e:
+        # the stuck call's thread cannot be joined: print, flush, leave at once
+        timing_summary()
+        conf_line()
+        print('JOB-PRECHECK ERROR %s: %s' % (stage, e))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(EXIT_ERROR)
+    except Exception as e:   # a crash is never a verdict
+        timing_summary()
+        conf_line()
+        print('JOB-PRECHECK ERROR %s: internal %s: %s' % (stage, type(e).__name__, e))
+        return EXIT_ERROR
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

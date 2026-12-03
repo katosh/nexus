@@ -191,6 +191,50 @@ if (( rc != 0 )) && grep -q 'GATE RED' <<<"$out" && ! grep -q 'GATE GREEN' <<<"$
 else
     bad "#1530 unmeasured must be red and named" "rc=$rc out=$out"
 fi
+# (3c) your-org/nexus-code#1966: a scenario whose harness never came up
+#      measured nothing. It calls cch_setup bare, as all 17 scenarios do; the
+#      setup-crash path must exit 69 (UNMEASURED) under the gate, never fall
+#      through to an unbound variable that reads as the candidate FAILING.
+S_SETUP="$WORK/setupcrash.sh"
+{
+    printf '#!/usr/bin/env bash\nset -u\n'
+    printf '. %q\n' "$LIB"
+    printf '_cch_setup_unmeasured\n'
+    printf 'echo "port=$CCH_MOCK_PORT_NEVER_SET"\n'
+} > "$S_SETUP"
+chmod +x "$S_SETUP"
+out=$(run_gate "$S_PASS $S_SETUP"); rc=$?
+if (( rc != 0 )) && grep -q '>> UNMEASURED: setupcrash.sh' <<<"$out" \
+   && ! grep -q '>> FAILED: setupcrash.sh' <<<"$out"; then
+    ok "#1966 a harness setup crash under the gate → UNMEASURED (rc 69), not FAILED"
+else
+    bad "#1966 setup crash must read UNMEASURED" "rc=$rc out=$(gate_diag "$out")"
+fi
+# CONTROL: outside the gate the helper returns, so a non-gate caller decides.
+_c66=$(env -u CCH_GATE bash -c '. "$1"; _cch_setup_unmeasured; echo returned' _ "$LIB" 2>/dev/null)
+[[ "$_c66" == returned ]] && ok "#1966 CONTROL outside the gate the setup-crash helper returns (no exit)" \
+    || bad "#1966 CONTROL non-gate return" "got=[$_c66]"
+# (3d) #1966: the mock starts from a DETACHED cwd when MOCK_DIR is set (the
+#      eager os.getcwd() default killed it with ENOENT during a mount blip).
+_py=$(command -v python3)
+if [[ -n "$_py" ]]; then
+    mkdir -p "$WORK/gone" "$WORK/mockdir"
+    _pf="$WORK/mockdir/port"
+    ( cd "$WORK/gone" && rmdir "$WORK/gone" \
+      && MOCK_DIR="$WORK/mockdir" MOCK_LOG="$WORK/mockdir/log" MOCK_CONTROL="$WORK/mockdir/ctl" \
+         MOCK_PORT_FILE="$_pf" exec "$_py" "$_repo_root/monitor/cc-harness/mock-backend.py" 0 \
+         >"$WORK/mockdir/err" 2>&1 ) &
+    _mp=$!
+    for _i in $(seq 1 50); do [[ -s "$_pf" ]] && break; kill -0 "$_mp" 2>/dev/null || break; sleep 0.1; done
+    if [[ -s "$_pf" ]]; then
+        ok "#1966 the mock backend starts from a deleted cwd when MOCK_DIR is set"
+    else
+        bad "#1966 mock from a deleted cwd" "no port; stderr=$(head -c 400 "$WORK/mockdir/err" 2>/dev/null)"
+    fi
+    kill "$_mp" 2>/dev/null; wait "$_mp" 2>/dev/null
+else
+    bad "#1966 mock detached-cwd case" "no python3 on PATH — UNMEASURED, not passing"
+fi
 # …and the classifier itself, extracted and driven without a gate run, so the
 # default-DENY arm is pinned: an rc nobody taught it is a FAILURE, never a pass.
 _cls_src=$(awk '/^_gate_classify_rc\(\) \{/ { c = 1 } c { print } c && /^}$/ { exit }' "$GATE")

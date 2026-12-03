@@ -164,6 +164,13 @@ r=$(run "$WORK/as-claude/claude" bash "$B")
     && ok "a pre-existing 0777 tmp dir is refused: TMPDIR unset, one #1628 line on stderr" \
     || bad "0777 dir: got '$r', stderr '$(cat "$WORK/err")'"
 
+# A sticky 1700 dir is as private as 0700 (#1989): the agent leaf is established.
+B="$WORK/base-sticky"; mkdir -p "$B/claude-$MYUID/tmp"; chmod 700 "$B/claude-$MYUID"; chmod 1700 "$B/claude-$MYUID/tmp"
+r=$(run "$WORK/as-claude/claude" bash "$B")
+[[ "$r" == "0|set|$B/claude-$MYUID/tmp"* ]] \
+    && ok "a sticky 1700 private tmp dir is accepted (TMPDIR set under it)" \
+    || bad "1700 dir: got '$r'"
+
 echo "=== the value is EXPORTED to children ==="
 B="$WORK/base-child"; mkdir -p "$B"
 r=$(env -i HOME="$WORK/home" PATH="/usr/bin:/bin" BASH_ENV="$SHELLENV/bash_env.sh" NEXUS_PREV_BASH_ENV= \
@@ -275,7 +282,7 @@ r=$(env -i HOME="$WORK/home" PATH="/usr/bin:/bin" BASH_ENV="$SHELLENV/bash_env.s
 # + 1 set -eu = 38.
 # 38 -> 47: +3 trailing-slash cases (skeptic F4b on #1784) and +6 TZ cases (bundle 22, skeptic B2 on #1786).
 # 47 -> 48: +1 TZ case, a foreign TZDIR carrying the zone (your-org/nexus-code#1791 R2).
-EXPECTED=$(( 48 - 10 * ${_SKIPPED_SHELLS:-0} ))
+EXPECTED=$(( 49 - 10 * ${_SKIPPED_SHELLS:-0} ))
 _total=$(( PASS + FAIL ))
 if (( _total != EXPECTED )); then
     printf '  FAIL: ASSERTION COUNT MISMATCH — %d ran, %d expected. An assertion did not execute.\n' \

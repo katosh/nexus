@@ -43,6 +43,36 @@ half automatically (`monitor/watcher/_cc_update.sh`, the
 > or applies cc updates for you (detection still records the signal file,
 > but nothing acts on it).
 
+## Fully automatic: nobody drives the routine (PR #2098 Q2)
+
+The operator, 2026-11-19 (<your-org>/nexus-code#2098, answer Q2): *"keep but I
+should not need to drive it. This should be fully automaic."* The common path
+has no human step:
+
+| Step | Who | Where |
+|---|---|---|
+| detect a release, fire the evaluator (04:00 daily, plus retries) | watcher | `_cc_auto_update_tick` |
+| changelog, collision analysis, cc-harness gate, decision | evaluator window | this guide, Steps 1–4 |
+| adopt: local pin bump, install, verify | `apply.sh safe` | Step 5 |
+| orchestrator onto the new binary | detached `restart-orchestrator` | Step 5b (turn boundary, or the force at the idle cap, which is the operator's standing decision) |
+| close the finished evaluator window | watcher, next tick | `_cc_auto_retire_finished_evaluator` |
+
+**Who hears about it.** A routine adoption rings no bell and posts nothing.
+Only two events reach the operator: a **hold** (the COMPAT `block`, which
+carries its own issue on the implementation repo) and a **rollback** (`apply.sh
+rollback` rings the bell and files one bot issue there, row
+`rollback-issue-filed`, or `rollback-issue-unfiled` when it could not). Failures
+of the routine itself (a restart that aborts, a refused apply) still notify as
+before; they are defects, not adoptions.
+
+**Closing the evaluator.** The watcher closes the `cc-auto-update` window once
+both hold: an outcome was recorded after this evaluator's spawn (`last-eval`
+`date` ≥ `evaluator-spawned-at`), and the pane has been positively idle for
+`CC_AUTO_EVALUATOR_DONE_GRACE_SECONDS` (300 s, chosen). A working or
+unreadable pane is never closed. The audit row is `evaluator-window-retired`.
+An evaluator that never records an outcome still falls to the 30-minute stale
+reclaim (#968). Nobody needs to close that window by hand.
+
 ## The cardinal rule: updates are GATED, never silent
 
 A Claude Code release can drift the exact terminal bytes
@@ -168,6 +198,12 @@ a worker window — see "The board arms are gone" below — so the fourth row is
 reached only by a name-resolution residual that is guarded twice and named in
 the apply script's deployment-gate header.
 
+**A pin bump does not restart running workers.** Live sessions keep the binary
+they launched with; the bump affects later launches and restarts. Operator
+correction, 2026-09-25: "a cc update does not necessarily restart workers."
+Read what the apply flow actually restarts before claiming a blast radius, and
+never cite in-flight workers as a reason to delay an apply.
+
 Read the table in both directions, because both readings are corrections:
 
 - **Do not defer to protect something reversible.** A deferral that exists to
@@ -198,7 +234,7 @@ Read the table in both directions, because both readings are corrections:
 ### The rollback boundary, stated exactly
 
 `rollback_pin` inside `cmd_safe` is **not** the rollback. It is a function
-local to that one call, with both call sites *before* the watcher restart, so
+local to that one call, with both call sites *before* the orchestrator hand-off, so
 it covers install failure and post-install verify mismatch and nothing after
 them. Probed at `77181f33` against the suite's own fixture harness:
 
@@ -206,7 +242,7 @@ them. Probed at `77181f33` against the suite's own fixture harness:
 |---|---|---|
 | install fails | 4 | restored |
 | post-install verify mismatch | 5 | restored |
-| **watcher restart fails** | 6 | **new pin stands** |
+| ~~watcher restart fails~~ | 6 | retired by #1931: a cc update no longer restarts the watcher |
 | **watchdog never arms** | 22 | **new pin stands** |
 | **stale session pin** | 21 | **new pin stands** |
 
@@ -508,9 +544,10 @@ rolled back later:
   ready. The residual is bounded by what runs *after* the gate — the
   orchestrator's `IDLE_WAIT` (900 s) turn-boundary wait, then a force-restart;
   the restart watchdog; and `cc-auto-update-apply.sh rollback`.
-- **What none of that restores** is a worker's in-flight turn interrupted by a
-  watcher blink. The watcher restart is short (measured ~4 s on 2026-09-05,
-  `04:17:17` → `04:17:21`) but it is not zero.
+- **What none of that restores** is the orchestrator's in-flight turn, which
+  the Step 5b hand-off interrupts at a turn boundary or at the idle cap. A cc
+  update no longer restarts the watcher (#1931), so workers see no watcher
+  blink.
 - The bound trades a **rare, unbounded** failure (the pin never moves; the fleet
   drifts arbitrarily far behind, which is its own security exposure) for a
   **bounded, occasional** one. That is the trade the operator asked for. It is
@@ -691,21 +728,24 @@ installs and verifies, then stops: the deployment gate is SKIPPED (its arms
 guard restarts, and none will run) and a `restart-hold` with
 `until_version=<candidate>` is written so the watcher's every-tick reconcile
 does not re-fire the orchestrator hand-off you just declined. `safe
---no-orchestrator-restart` additionally restarts the watcher, keeps the gate,
-and stops BEFORE the session-pin pre-flight (a pin-less nexus is a reason to
-decline, not an aborted restart); it writes the same hold. Both are released
-with `unhold`. Measured before #1438: the gate deferred both flags like the
+--no-orchestrator-restart` stops BEFORE the session-pin pre-flight (a pin-less
+nexus is a reason to decline, not an aborted restart), also skips the gate, and
+writes the same hold. Since #1931 a cc update never restarts the watcher, so
+neither path restarts anything and the two flags differ only in the outcome
+label they record. Both are released with `unhold`. Measured before #1438: the gate deferred both flags like the
 bare verb, the reconcile re-fired within one tick, and the pin-less case
 recorded an ABORTED restart at rc 21 — none of it tested.
 
-`safe` welds four things together. They are not equally necessary, and knowing
-which is which is what stops you from taking risk for nothing:
+`safe` used to weld four things together. They were not equally necessary, and
+knowing which is which is what stops you from taking risk for nothing. Since
+#1931 it does only the three that are needed; the table keeps the fourth row
+as the record of why it was dropped:
 
 | operation | needed for the bump? | why |
 |---|---|---|
 | write the local pin | **yes** | decides what installs |
 | install the binary | **yes** | decides what new spawns exec |
-| **restart the watcher** | **NO** | it is `bash main.sh`; it EXECs `node_modules/.bin/claude` fresh at every spawn, so a running watcher serves the new binary with no restart. Restarting it is the *risky* operation (decapitation, duplicate groups — `#503`) and it buys nothing. |
+| **restart the watcher** | **NO — removed (#1931)** | it is `bash main.sh`; it EXECs `node_modules/.bin/claude` fresh at every spawn, so a running watcher serves the new binary with no restart. Restarting it is the *risky* operation (decapitation, duplicate groups — `#503`) and it buys nothing. |
 | restart the orchestrator | **yes** | it IS a running `claude` process (Step 5b) |
 
 **This matters more than it looks.** The entire deployment gate — since
@@ -1174,17 +1214,17 @@ Find what actually changed between `installed` and `candidate`:
 ```bash
 # the published changelog (the package ships one). SAVE it — this file is
 # what you pass as --changelog-evidence in Step 5; do not read it and
-# discard it. The `tr -d '\n'` is portability insurance, not a fix for a
-# measured failure: the API returns WRAPPED base64, and GNU coreutils
-# 8.28 (this host, measured) decodes that fine at rc 0. Whether any
-# `base64` you might meet rejects it is UNVERIFIED here — so keep the
-# `tr` (it costs nothing) and do not "fix" a working pipeline elsewhere
-# on the strength of this note. The same form is in
-# `monitor/cc-auto-update-prompt.md`; keep the two identical.
+# discard it. Use the RAW media type, never `--jq '.content' | base64
+# -d`: the contents API inlines base64 only for files up to 1 MB, and
+# upstream CHANGELOG.md crossed 1 MiB at 2.1.304 — the old form wrote an
+# EMPTY file at rc 0 (<your-org>/nexus-code#1900). The raw type serves up
+# to 100 MB. The same form is in `monitor/cc-auto-update-prompt.md` and
+# `_cl_fetch_changelog` in `monitor/cc-auto-update-apply.sh`; keep the
+# three identical.
 mkdir -p monitor/.state/cc-auto-update
 GH_TOKEN=$(./monitor/mint-token.sh) gh api \
+  -H 'Accept: application/vnd.github.raw' \
   repos/anthropics/claude-code/contents/CHANGELOG.md \
-  --jq '.content' | tr -d '\n' | base64 -d \
   > monitor/.state/cc-auto-update/changelog-<candidate>.md
 sed -n '1,120p' monitor/.state/cc-auto-update/changelog-<candidate>.md
 # or the npm tarball's CHANGELOG / the GitHub releases page.
@@ -2430,8 +2470,11 @@ FOUR harness contracts, all EXPERIMENTAL or undocumented:
   direction. Fixture:
   `monitor/watcher/fixtures/idle-longjob-dispatcher-armed-realmodel-272.ansi`.
 
-- **THE ROLLOUT FLAG — the load-bearing one, and the one the gate cannot
-  see.** Arming is `PCe()` in the binary:
+- **THE ROLLOUT FLAG (measured at 2.1.272; superseded).** Since 2.1.317 the
+  dispatcher arms under the mock (no rollout flag). The scenario stays exempt
+  until its boot-idle assertion runs after the heartbeat and it passes three
+  gate runs (#1990). The rest of this bullet and the next paragraph describe
+  the 2.1.272 binary. Arming was `PCe()` in the binary:
   `if(Br("pluginMonitors"))return; if(!oD())return; if(Ae())return;` where
   `oD()` is `I("tengu_amber_sentinel", false)` — a GrowthBook feature flag
   whose DEFAULT IS FALSE. Plugin monitors arm only when GrowthBook serves
@@ -2477,6 +2520,27 @@ worker floor tells the worker to read that line; `ng longjob status` reads
 watch is declared as an `external_waits` entry, so an unarmed session reads
 `idle-orphan-async` and the watcher's orphan-async loop resolves it through
 `longjob-watch.sh resolve`. None of those is the emit path.
+
+### 2h. `--allowedTools=Grep,Glob` restores GNU `grep`/`find` (<your-org>/nexus-code#1949)
+
+Every launcher passes `--allowedTools=Grep,Glob` (`monitor/shellenv/agent-shell.sh`),
+and the nexus relies on a SIDE EFFECT of it: with the Grep and Glob tools
+enabled, Claude Code stops defining its `grep`/`find` shell functions
+(embedded ugrep/bfs), so the Bash tool gets `/bin/grep` and `/usr/bin/find`.
+Measured on 2.1.309 and 2.1.310. Two things depend on it: the footgun
+hook skips its bfs row (`find-newer-time`) when the tools are restored,
+and `CLAUDE.md`'s "Agent shell" section says `grep`/`find` are GNU.
+Nothing documents the side effect upstream, so a release can drop it silently.
+Probe the candidate:
+
+```bash
+CLAUDE_CODE_SHELL=/bin/bash <candidate-claude-binary> -p \
+  'Run: type grep find; grep --version | head -1' --allowedTools=Grep,Glob,Bash < /dev/null
+```
+
+`grep is /bin/grep` and GNU grep's version line mean PASS. A `function`, or a
+ugrep/bfs version line, means the side effect is gone: the hook row's
+skip is then WRONG, and the CLAUDE.md claim must be reverted before the bump.
 
 ## Step 3 — TESTING PIPELINE (the cc-harness gate)
 
@@ -2856,16 +2920,16 @@ monitor/install-claude-local.sh
 #    gitignored local state; nothing goes to the shared repo. (Floor
 #    advances are proposed by monitor/cc-floor.sh as a bot PR — see "Floor vs
 #    local pin" in the Notes below.)
-# 4. restart the watcher so it loads the new binary. This restart IS
-#    manual: the version-aware auto-restart (_version_restart.sh) hashes
-#    the watcher's SHELL source set, and a cc-pin bump changes only
-#    gitignored state + node_modules — no source drift, no auto-fire.
-#    The watcher is headless; never `tmux kill-window -t watcher`
-#    (main.sh survives the pane as a PPID=1 orphan, issue #106):
-monitor/svc.sh restart watcher    # == launcher.sh --replace
-# 5. restart the orchestrator itself onto the new binary — Step 5b.
-#    The watcher restart only covers FUTURE spawns; the running
-#    orchestrator process stays on the OLD binary until replaced.
+# 4. do NOT restart the watcher (<your-org>/nexus-code#1931; operator
+#    2026-10-23: "this is a cc update, not a nexus update"). The watcher
+#    resolves node_modules/.bin/claude at every spawn and respawn, so it
+#    already serves the new binary (measured, #1416). A restart buys
+#    nothing for the binary, and on 2026-10-23 it cost a 19-minute
+#    orchestrator outage: the restarted watcher spent 616 s in its startup
+#    sweep while Step 5b killed the orchestrator for it to revive.
+# 5. restart the orchestrator itself onto the new binary — Step 5b. New
+#    spawns already get the candidate; the running orchestrator process
+#    stays on the OLD binary until replaced.
 ```
 
 After the local pin reaches `candidate`, the `cc_version_check` task
@@ -2878,9 +2942,9 @@ delete that file and `monitor/.state/cc-update-surfaced`.)
 
 ### Why this step exists
 
-Step 5's watcher restart only changes what gets spawned *from now on*:
+Step 5's pin bump and install change what gets spawned *from now on*:
 workers, respawns, and the watcher's own helpers all resolve
-`node_modules/.bin/claude` fresh at spawn time. The orchestrator,
+`node_modules/.bin/claude` fresh at spawn time, with no watcher restart. The orchestrator,
 however, is itself a running `claude` process — it keeps executing the
 OLD binary until its own process is replaced. Skipping this step leaves
 the workspace version-split: every new worker on the candidate, the
@@ -2943,9 +3007,12 @@ watcher's `target_window` probe (2 s cadence) drives the recovery
    protocol). Having triggered the kill deliberately, the resumed
    orchestrator confirms the call was right and continues routine work.
 
-Ordering matters: trigger this only AFTER the Step 5 watcher restart,
-so the watcher process serving the recovery is itself running the
-current code.
+Ordering: trigger this only AFTER Step 5's install is verified. The
+watcher serving the recovery is the one already running, whose 2 s
+`target_window` probe is live. Do not restart it first: a freshly
+started watcher probes the orchestrator only through its startup target
+guard until its scheduler is up (#1931), and a cc update has no reason
+to put it in that state.
 
 ### Pre-flight — confirm the pin is current (the one real risk)
 

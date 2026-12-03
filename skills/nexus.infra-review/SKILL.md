@@ -1,5 +1,5 @@
 ---
-description: "Periodic infrastructure meta-review: cluster `## Infrastructure Issues` sections across reports/ into a ranked, de-duplicated backlog of tooling fixes."
+description: "Periodic infrastructure meta-review: cluster `## Infrastructure Issues` sections across reports/ into a ranked, de-duplicated backlog, choosing the cheapest durable fix for each."
 ---
 
 # nexus.infra-review — periodic infrastructure meta-review
@@ -200,7 +200,7 @@ density high.
 
 ```bash
 # Upload the report to the wiki
-url=$(./monitor/ng upload reports/nexus_<DATE>_<TIME>_infrastructure-meta-review.md)
+url=$(./monitor/ng upload reports/nexus_<DATE>_<TIME>_infrastructure-meta-review.md --issue <N>)
 echo "$url"
 
 # Post to the nexus overview issue

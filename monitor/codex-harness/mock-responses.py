@@ -84,7 +84,7 @@ def _turn_position(body):
 
 def _load_step(n):
     try:
-        with open(CONTROL) as fh:
+        with open(CONTROL, "rb") as fh:
             ctl = json.load(fh)
     except Exception:
         return {"mode": "text", "text": os.environ.get("MOCK_TEXT", "MOCK_OK")}

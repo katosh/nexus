@@ -23,8 +23,7 @@
 #     next interval doubled, capped at 4× base. A task can also
 #     defer itself via `_schedule_skip_until <name> <epoch>`.
 #   - Adaptive cadence: `_schedule_override <name> <new_int> <dur>`
-#     applies a shorter/longer interval for `dur` seconds. Aliased
-#     as `_reschedule` per the bake-off brief.
+#     applies a shorter/longer interval for `dur` seconds.
 #   - Force-fire: `_schedule_fire_now <name>` zeros `next_fire` for
 #     the next tick. Used by tests and operator introspection.
 #   - Hang watchdog: an async run still in flight past
@@ -223,9 +222,6 @@ _schedule_override() {
     fi
 }
 
-# Alias matching the bake-off brief vocabulary. Identical semantics.
-_reschedule() { _schedule_override "$@"; }
-
 # _schedule_skip_until <name> <epoch>
 #
 # Defer the task until at least `epoch`. Implements the proposal's
@@ -353,14 +349,28 @@ _scheduler_soonest_next_fire() {
 # inline path; the async path emits "async-start" at launch and
 # "async-done" at reap so operators can see overlap windows in the
 # JSONL stream.
+#
+# An "async-done" row also carries `load1` (your-org/nexus-code#1953 item 6):
+# the host keeps no `sar` history, and the only load samples in the record were
+# the ones on TIMED OUT lines, which are biased toward bad moments — so every
+# before/after on an async task's `elapsed_ms` carried an uncontrolled load
+# confound. Read with the `read` builtin, no fork, and appended LAST so the
+# key-anchored readers (`ng watcher-status --scheduler`'s awk, usage-report.py)
+# are untouched. `null` when /proc/loadavg is unreadable or not number-shaped,
+# never an empty or unquoted token that would break the row's JSON.
 _scheduler_log_fire() {
     local name="$1" rc="$2" elapsed_ms="$3" next_fire="$4" phase="${5:-sync}"
     [[ -n "${MONITOR_SCHEDULER_LOG:-}" ]] || return 0
-    local ts
+    local ts extra="" load1="" _rest
     ts=$(date -Is 2>/dev/null) || ts="-"
+    if [[ "$phase" == "async-done" ]]; then
+        { read -r load1 _rest < /proc/loadavg; } 2>/dev/null || load1=""
+        [[ "$load1" =~ ^[0-9]+(\.[0-9]+)?$ ]] || load1=null
+        extra=",\"load1\":$load1"
+    fi
     _ensure_service_log "$MONITOR_SCHEDULER_LOG"
-    printf '{"ts":"%s","task":"%s","rc":%d,"elapsed_ms":%d,"next_fire":%d,"phase":"%s"}\n' \
-        "$ts" "$name" "$rc" "$elapsed_ms" "$next_fire" "$phase" \
+    printf '{"ts":"%s","task":"%s","rc":%d,"elapsed_ms":%d,"next_fire":%d,"phase":"%s"%s}\n' \
+        "$ts" "$name" "$rc" "$elapsed_ms" "$next_fire" "$phase" "$extra" \
         >> "$MONITOR_SCHEDULER_LOG" 2>/dev/null || true
 }
 
@@ -475,6 +485,44 @@ _scheduler_drain_async() {
     (( pending == 0 ))
 }
 
+# _scheduler_replay_err <name> <tag> [tail]
+#
+# Replay the task's `.err` sidecar into the watcher log as
+# `scheduler[<tag>]: <line>`: the first 20 non-blank lines (default) or,
+# with `tail`, the last 20; each cut at 300 characters. Shared by the
+# normal reap and the watchdog kill (#1993): a killed task's step lines
+# were lost because the next launch truncates the sidecar. `log` is
+# main.sh's; absent when sourced standalone in tests, so degrade to silence.
+_scheduler_replay_err() {
+    local name="$1" tag="$2" mode="${3:-head}"
+    local stage_dir err_file
+    stage_dir=$(_scheduler_stage_dir)
+    err_file="$stage_dir/$name.err"
+    [[ -s "$err_file" ]] && declare -F log >/dev/null 2>&1 || return 0
+    local _err_line _err_count=0 _lines=()
+    while IFS= read -r _err_line || [[ -n "$_err_line" ]]; do
+        [[ -n "$_err_line" ]] || continue
+        _lines+=("$_err_line")
+    done < "$err_file"
+    local _n=${#_lines[@]} _from=0 _to=${#_lines[@]}
+    if (( _n > 20 )); then
+        if [[ "$mode" == tail ]]; then
+            _from=$(( _n - 20 ))
+            log "scheduler[$tag]: ... earlier stderr truncated (full text: $err_file)"
+        else
+            _to=20
+        fi
+    fi
+    local _i
+    for (( _i = _from; _i < _to; _i++ )); do
+        log "scheduler[$tag]: ${_lines[_i]:0:300}"
+    done
+    if (( _n > 20 )) && [[ "$mode" != tail ]]; then
+        log "scheduler[$tag]: ... stderr truncated (full text: $err_file)"
+    fi
+    return 0
+}
+
 # _scheduler_reap_async <name>
 #
 # Check whether the named task's in-flight async run has completed.
@@ -520,19 +568,9 @@ _scheduler_reap_async() {
     # each) so a chatty helper can't flood the log; the .err sidecar
     # still holds the full text. `log` is main.sh's; absent when
     # sourced standalone in tests — degrade to silence.
-    if [[ -s "$stage_dir/$name.err" ]] && declare -F log >/dev/null 2>&1; then
-        local _err_tag="$name" _err_line _err_count=0
-        (( rc != 0 )) && _err_tag="$name rc=$rc"
-        while IFS= read -r _err_line; do
-            [[ -n "$_err_line" ]] || continue
-            if (( _err_count >= 20 )); then
-                log "scheduler[$_err_tag]: ... stderr truncated (full text: $stage_dir/$name.err)"
-                break
-            fi
-            log "scheduler[$_err_tag]: ${_err_line:0:300}"
-            _err_count=$(( _err_count + 1 ))
-        done < "$stage_dir/$name.err"
-    fi
+    local _reap_tag="$name"
+    (( rc != 0 )) && _reap_tag="$name rc=$rc"
+    _scheduler_replay_err "$name" "$_reap_tag"
     return 0
 }
 
@@ -616,6 +654,7 @@ _scheduler_check_async_timeout() {
     [[ "$_streak" =~ ^[0-9]+$ ]] || _streak=0
     TASK_TIMEOUT_STREAK[$name]=$(( _streak + 1 ))
     _scheduler_log_fire "$name" 124 $(( age * 1000 )) "${TASK_NEXT_FIRE[$name]:-0}" "async-timeout"
+    _scheduler_replay_err "$name" "$name rc=124 killed" tail
     if declare -F log >/dev/null 2>&1; then
         log "WARN scheduler: async task '$name' exceeded its ${budget}s watchdog budget (in-flight ${age}s); killed pid=$pid and its children. Task re-arms on its next due tick with budget $(_scheduler_async_timeout_budget "$name")s (consecutive kills: ${TASK_TIMEOUT_STREAK[$name]})."
     fi
@@ -687,8 +726,7 @@ _scheduler_tick() {
             fired_at=$(nexus_clock)
             TASK_LAST_FIRE[$name]=$fired_at
             # last_rc / last_elapsed are placeholder zeros until the
-            # reap path overwrites them; document the contract in
-            # _scheduler_introspect.
+            # reap path overwrites them.
             TASK_LAST_RC[$name]=0
             TASK_LAST_ELAPSED[$name]=0
             next=$(_scheduler_next_fire "$name" 0)
@@ -776,33 +814,6 @@ _scheduler_sleep_until_next() {
 _scheduler_install_signal_handlers() {
     _scheduler_shutdown_requested=0
     trap '_scheduler_shutdown_requested=1' SIGTERM SIGINT
-}
-
-# ---- introspection ------------------------------------------------------
-# Dump the registry to stdout in a stable shape for the ng
-# watcher-status sub-command and ad-hoc operator debugging.
-_scheduler_introspect() {
-    local now
-    now=$(nexus_clock)
-    printf 'scheduler now=%d max_sleep=%ds tasks=%d\n' \
-        "$now" "$MONITOR_SCHEDULER_MAX_SLEEP" "${#TASK_FN[@]}"
-    local name interval class enabled next last rc elapsed override_til override_int
-    local names
-    mapfile -t names < <(printf '%s\n' "${!TASK_FN[@]}" | LC_ALL=C sort)
-    for name in "${names[@]}"; do
-        interval=${TASK_INTERVAL[$name]:-0}
-        class=${TASK_CLASS[$name]:-cheap}
-        enabled=${TASK_ENABLED[$name]:-1}
-        next=${TASK_NEXT_FIRE[$name]:-0}
-        last=${TASK_LAST_FIRE[$name]:-0}
-        rc=${TASK_LAST_RC[$name]:-0}
-        elapsed=${TASK_LAST_ELAPSED[$name]:-0}
-        override_til=${TASK_OVERRIDE_TIL[$name]:-0}
-        override_int=${TASK_OVERRIDE_INT[$name]:-0}
-        printf '  %-24s interval=%ds class=%-9s enabled=%d next=%d last_fire=%d last_rc=%d last_ms=%d override_int=%d override_til=%d\n' \
-            "$name" "$interval" "$class" "$enabled" "$next" "$last" "$rc" "$elapsed" \
-            "$override_int" "$override_til"
-    done
 }
 
 # ---- test-only state reset ----------------------------------------------

@@ -987,9 +987,9 @@ sleep 1
 run_check out err rc "$G1363"
 assert_eq "#1495 CONTROL: a resolution SUPERSEDED by a newer marker still refuses" "$rc" "1"
 
-# THE CITATION MUST BE DISCOVERABLE FROM THE REFUSAL. The settlement discharges
-# a specific sha — the worker's own report as it stood AT ARMING TIME — which
-# lives in exactly one place, the ledger. The append-only convention keeps the
+# THE CITATION MUST BE DISCOVERABLE FROM THE REFUSAL. The settlement cites a
+# specific sha — the artefact a VERDICT on the ledger names — which lives in
+# exactly one place, the ledger. The append-only convention keeps the
 # report's current sha moving, so a worker that followed every convention could
 # not derive the citation from anything it held; the one instance on record was
 # solved by reading the ledger on a hunch. The refusal named it ZERO times.
@@ -1005,19 +1005,30 @@ assert_contains "#1495 the refusal names the settlement verb"      "$err" "--ske
 assert_contains "#1495 …and prints the OUTSTANDING ARM's sha"      "$err" "$_SHA1495"
 assert_contains "#1495 …and names the ledger the sha came from"    "$err" ".foo-window.ledger"
 assert_contains "#1495 …calling it OUTSTANDING, which is what was asked"  "$err" "ONE OUTSTANDING ARM"
+# …but NOT as a citation: no verdict names it, and `wrap-up --skeptic-satisfied`
+# refuses a sha no verdict names. The refusal says what does settle it instead.
+assert_contains "#1495 …saying no verdict names an artefact yet" "$err" "NO verdict on"
+assert_not_contains "#1495 …and NOT offering the arm as the citation" \
+    "$err" "--skeptic-satisfied-by $_SHA1495"
 
 # CONTROL: a DISCHARGED arm is not an outstanding one. The obvious helper
 # (`_skeptic_current_arm_sha`) returns the last `armed` row WHETHER OR NOT it
 # was discharged, so a message built on it would name a sha as "outstanding"
 # that nothing establishes as outstanding — this file's own defect class, in a
-# message written to fix a discoverability problem.
+# message written to fix a discoverability problem. It IS the citation: a
+# verdict names it, which is what `wrap-up --skeptic-satisfied` checks.
 printf 'armed\t%s\t2026-09-09T00:00:00Z\ndischarged\t%s\t2026-09-09T01:00:00Z\n' \
     "$_SHA1495" "$_SHA1495" > "$_G1363/skeptic/pending/.foo-window.ledger"
 run_check out err rc "$G1363"
 assert_not_contains "#1495 CONTROL: a DISCHARGED sha is NOT offered as outstanding" \
     "$err" "ONE OUTSTANDING ARM"
-assert_contains     "#1495 CONTROL: …and the refusal says so rather than going quiet" \
-    "$err" "NO outstanding arm could be read"
+assert_contains     "#1495 CONTROL: …it is offered as the citation a verdict names" \
+    "$err" "--skeptic-satisfied-by $_SHA1495"
+# An EMPTY ledger: nothing to cite and nothing outstanding, said rather than quiet.
+: > "$_G1363/skeptic/pending/.foo-window.ledger"
+run_check out err rc "$G1363"
+assert_contains     "#1495 CONTROL: …an empty ledger says so rather than going quiet" \
+    "$err" "NO outstanding arm could be"
 _g1363_reset
 
 # ---- summary ------------------------------------------------------------

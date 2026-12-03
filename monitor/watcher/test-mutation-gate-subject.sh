@@ -53,7 +53,7 @@ gp_handle "$@"
 
 # shellcheck source=monitor/watcher/_test_helpers.sh
 . "$_test_dir/_test_helpers.sh"
-EXPECTED_ASSERTIONS=136   # counted BEFORE the census assertion itself
+EXPECTED_ASSERTIONS=144   # counted BEFORE the census assertion itself
 
 [[ -x "$GATE" ]] || { echo "missing/non-executable $GATE" >&2; exit 1; }
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mgsubj-$$-XXXXXX") || { echo "cannot mktemp" >&2; exit 2; }
@@ -204,6 +204,23 @@ escapes 1000
 if [ "$?" = 1 ]; then echo "ok:   OK2 past grace, under the threshold does not escape"; else echo "FAIL: OK2 past grace, under the threshold does not escape" >&2; F=$((F+1)); fi
 escapes 3599
 if [ "$?" = 1 ]; then printf '  ok   %s\n' "OK3 one second under the threshold"; else printf '  FAIL %s\n' "OK3 one second under the threshold"; F=$((F+1)); fi
+[ "$F" -eq 0 ]
+EOF
+# A suite that cd's AWAY and then reads a path under its TMPDIR — what a suite
+# driving a service through `svc.sh start` does. Under a RELATIVE --workdir the
+# gate used to hand it a relative TMPDIR, so this read failed in the baseline
+# and the gate refused every mutant (bundle 37 skeptic, #1885 item 6).
+cat > "$FX/t/test-cd-tmpdir.sh" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+_d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$_d/../lib/hold.sh"
+F=0
+w=$(mktemp -d "${TMPDIR:-/tmp}/cdt.XXXXXX") && printf 'x\n' > "$w/f"
+if ( cd / && [ -s "$w/f" ] ); then echo "  PASS: CD1 a TMPDIR path still resolves after cd"; else echo "  FAIL: CD1 a TMPDIR path still resolves after cd ($w)" >&2; F=$((F+1)); fi
+escapes 1000
+if [ "$?" = 1 ]; then echo "  PASS: CD2 past grace does not escape"; else echo "  FAIL: CD2 past grace does not escape" >&2; F=$((F+1)); fi
+printf '=== summary: %d passed, %d failed ===\n' "$(( 2 - F ))" "$F"
 [ "$F" -eq 0 ]
 EOF
 printf 'not shell at all\n' > "$FX/lib/notes.txt"
@@ -583,6 +600,34 @@ printf '%s\n' '+so the fixture starts' > "$WORK/p12b"
 run s12b --suite "$FX/t/test-okvocab.sh" --subject "$SUBJ" --line "$L_THRESH" --predict "$WORK/p12b"
 assert_eq       "§12 control: a prediction naming the PROSE line is refused as naming no case (rc 3)" "$RC" "3"
 assert_contains "§12 …and the baseline count is the three ok cases" "$(out s12b)" "printed 3 case label(s)"
+
+# ── §13  A RELATIVE --workdir is resolved before anything uses it ──────────
+# (bundle 37 skeptic on #1693/#1885.) The skeptic passed `--workdir ../mg1`; the
+# suite's TMPDIR and the tree copies inherited the relative path, a suite that
+# cd's lost them, and the UNMUTATED baseline went red, so no mutant could be
+# gated. The fixture suite cd's to / and reads a file under its TMPDIR.
+echo '=== §13 a RELATIVE --workdir: the baseline stays green, the mutant is gated ==='
+mkdir -p "$WORK/relbase"
+printf '%s\n' '+CD2 past grace' '-CD1 a TMPDIR path' > "$WORK/p13"
+( cd "$WORK/relbase" && TMPDIR="$WORK/tmp" "$GATE" --suite "$FX/t/test-cd-tmpdir.sh" --subject "$SUBJ" \
+      --line "$L_THRESH" --workdir ../relwd --predict "$WORK/p13" ) > "$WORK/s13.log" 2>&1
+RC=$?
+assert_eq       "§13 rc 0: killed, prediction confirmed (a red baseline would be rc 3)" "$RC" "0"
+assert_not_contains "§13 the unmutated baseline was NOT refused as red" "$(out s13)" "the UNMUTATED suite is not green"
+assert_contains "§13 the baseline ran from the ABSOLUTE workdir" "$(out s13)" "=== baseline: $WORK/relwd/t0/"
+assert_contains "§13 the TMPDIR case held in the mutant too: only the threshold case flipped" "$(out s13)" "flip set — 1 case(s)"
+
+# ── §14  NO AUTO MAINTENANCE in the tree copies (your-org/nexus-code#1928) ──
+# git >= 2.29 forks `maintenance run --auto` after the T0 commit; its lock
+# vanishing mid `cp -a T0 T1` killed the gate at rc 2 in a random section of
+# this suite. The fix is REPO config in T0, so T1 inherits it and every later
+# git call in either arm is covered — asserted on the kept copies themselves.
+echo '=== §14 the tree copies carry maintenance.auto=false and gc.auto=0 ==='
+run s14 --suite "$SUITE" --subject "$SUBJ" --line "$L_THRESH" --workdir "$WORK/wd14" --keep-workdir
+assert_eq "§14 rc 0: the kept-workdir run completed" "$RC" "0"
+assert_eq "§14 T0 has maintenance.auto=false" "$(git -C "$WORK/wd14/t0" config --local maintenance.auto)" "false"
+assert_eq "§14 T0 has gc.auto=0" "$(git -C "$WORK/wd14/t0" config --local gc.auto)" "0"
+assert_eq "§14 T1 inherited maintenance.auto=false" "$(git -C "$WORK/wd14/t1" config --local maintenance.auto)" "false"
 
 # ASSERTION CENSUS — the exact-count guard (your-org/nexus-code#807).
 _total=$(( ${PASS:-0} + ${FAIL:-0} + ${SKIP:-0} ))

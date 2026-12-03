@@ -1,0 +1,1825 @@
+#!/usr/bin/env python3
+"""monitor/job-new — the standard Slurm job template (ruling PIPELINE-r1 §1 and §3, #509).
+
+    ng job-new new --out <abs/run.sbatch> --name <job-name> --steps <steps-file> [options]
+    ng job-new --check <script> [--config PATH] [--no-pin-check]
+    ng job-new manifest --out <abs/family.tsv> --family <name> <member>=<script>[@<after>,...] ...
+    ng job-new --check-manifest <family.tsv> [--config PATH] [--no-pin-check]
+    ng job-new --end-verdict <slurm log> --exit <N|N:SIG> [--sha <64 hex>]
+
+WHY. Most job rejections of 2026-11-09 were missing boilerplate, not science. The generator
+writes the FLOOR (every element the desk and the orchestrator require of a Slurm job here), and
+the lane writes only its STEPS block (and, optionally, a NOTES block of `#` comment lines).
+
+THE FLOOR, v4 (every element is a FAIL fixture in monitor/watcher/test-job-new.sh; v1 had no witness
+and no END re-hash, v2 no bytecode guard, v3 no outer hash and a planted netfb file: --check refuses v1..v3, regenerate):
+  sbatch    --exclude from job-precheck.conf, --export=NONE, --time and the output path.
+  memory    M1 (default): a top-level HARD `ulimit -v <cap>` with a refusal, BEFORE the
+            re-exec, 4194304 KiB unless --cap-kb names a larger value with --cap-need (a
+            stated, measured need) and --mem >= the cap.
+            M2 (Chromium, the orchestrator's ruling 2026-11-09): NO top-level cap; every
+            non-browser step runs as `capped <cmd>` (a subshell under a HARD ulimit -v <cap>),
+            the browser step as `browser <cmd>` (monitor/slurm-rss-watchdog: RSS summed over
+            the whole process tree, self-tested in-job first, SENTINEL lines, the group
+            killed); --m2-reason is printed in the header. `--check` FAILs an M2 job with an
+            un-wrapped step.
+  outer     (v4, #2089) BEFORE the re-exec the outer shell pin-checks sha256sum and hashes <this file> against argv 1
+            (a family member: argv 1 is the manifest's sha256 and the manifest's row for it must equal the file's);
+            a mismatch is rc 8 and no exec.
+  re-exec   `exec /usr/bin/timeout --kill-after=120 T_OUTER /bin/bash -p <this file> "$@"`.
+  self-sha  `$0` is this file's path, and its sha256 equals argv 1 (a FAMILY member: argv 1 is
+            the manifest's sha256, the manifest is 0444 and pinned, and this file's sha256 is
+            its row's).
+  pins      sha256sum (checks itself), timeout, bash, grep, hostname, mkdir, the env assert,
+            the net-fallback control (+ the --python interpreter and the watchdog for M2, stat for a family).
+  env       `unset NAME` for NEXUS_BOT_PRIVATE_KEY_PATH (the sandbox injects it into every job) and each --unset
+            NAME, all recorded in the header; then monitor/slurm-env-assert.sh --self-test with the --allow names
+            (none by default; --allow of that name stays legal, it is just absent by then).
+  bytecode  (BYTECODE r1, v3) `export PYTHONDONTWRITEBYTECODE=1; readonly PYTHONDONTWRITEBYTECODE` before every
+            step, so no job python writes __pycache__ into a shared venv. The floor's own watchdog calls are
+            `python -B -I`. See STEPS below for what `--check` judges.
+  out dir   a FRESH $OUT=$J/out-$SLURM_JOB_ID, refused if it exists.
+  witness   (JOB-PINNED-CODE r1, ruling C-V6 r1) `new` writes a 0444 WITNESS copy of the script OUTSIDE
+            the job dir, at <parent of the job dir>/.job-new-witness/<job dir name>/<script name>.<sha256>.
+            Outside: the job dir holds only the script (below), and a cleanup or a --force of the job dir
+            cannot take the record with it. Keyed by the full sha256: every version keeps its own copy and
+            none is ever overwritten. The job REFUSES at START (rc 8) unless the witness for its START sha
+            exists and hashes to it; SELF, WITNESS and SHA are readonly. The witness is a RECORD, not proof
+            of provenance: anyone can copy a file and chmod it 0444.
+  re-hash   an EXIT trap (and a TERM trap, the outer timeout's signal, that exits 124 through it), armed
+            before START: on every exit after that point, a STEPS `exit` or a crash included, $0 and the
+            witness are re-hashed and compared with the START sha. Equal: `REHASH END OK ...` and the job's
+            own rc. Any mismatch or a missing witness: ONE line `REHASH END INVALID ...` and rc 17
+            (EXIT_INVALID). The END path names nothing STEPS can rebind or shadow (literal
+            /usr/bin/sha256sum, `builtin`, `[[ ]]`, IFS reset, quoted exits).
+            RUN-TIME: end_job exits 17 with `END INVALID: a floor function is gone` (no REHASH line: INVALID) if `fin`
+            or `end_rehash` no longer exists, however STEPS removed it.
+            THE DECISION RULE (sk2022 N1: a STEPS step can print a forged line, also after the real one, or
+            print one and redirect its stdout away; only the exit code Slurm records cannot be forged):
+            a run is VALID iff its Slurm exit code is not 17 AND its log holds EXACTLY ONE line containing
+            `REHASH END`, that line is `REHASH END OK script=witness=START sha=<64 hex> rc=<N>`, and N equals
+            the Slurm exit code (and, given --sha, the sha equals the pinned one). Anything else is NOT
+            verified; a STEPS rc of 17 errs safe that way. `ng job-new --end-verdict` applies exactly this.
+            The inner shell is `/bin/bash -p` (sk2022 H3): no BASH_ENV/ENV file, no exported function,
+            and START refuses (rc 8) if any function exists before the floor's own. BOUNDARY: the OUTER
+            chaperon `bash -s` (the submit-time copy) still sources BASH_ENV before the re-exec; that
+            environment comes from Slurm and the chaperon, outside the floor's control.
+            The outer timeout (skeptic sk2022 M1): its TERM reaches the inner shell, but bash runs a trap only
+            once the running foreground step returns, and a STEPS `/usr/bin/timeout` step sits in its OWN
+            process group, so the TERM never reaches it. If the step outlives the 120 s kill-after, the job is
+            SIGKILLed: NO REHASH line, outer rc 137 (not 124). The trap runs on that path only when the step
+            ends within the kill-after. SIGKILL and a STEPS `exec` run no trap: a log with no `REHASH END OK`
+            line is NOT verified (and STEPS `exec` is refused in every form, sk2022 X1). What is proved: the path's bytes at END equal those at START (an edit
+            undone before END is not seen). STEPS may not reset or ignore EXIT/TERM, name end_rehash, define a
+            function named for a bash builtin or keyword, or bind a floor variable (FLOOR_VARS) (`--check` lints these).
+  job dir   `--check` FAILs a job dir that holds anything but the script and what the template writes
+            there (out-<id>/, slurm-<id>.log, the suite job's precap records, a family's own manifest).
+  markers   START and END lines; END prints the rc the STEPS block set (no rc: 16).
+  fin       (v4) ONE function on every exit after START, a STEPS `exit` included, before the END re-hash: no rc set
+            is rc 16; the network-fallback banner counted WHOLE LINE (grep -cxF) in the job's REAL log, after a
+            control file (lines 2-3 of a real log + a planted near-miss) counts exactly 1; anything uncountable or
+            off is NETFB FAIL (rc 15 if the steps passed); then the `END rc=` line. No file is written to $OUT
+            (v3 planted a copy of the log there, #2133). Property lost: proof on the real log's bytes that the
+            counter counts; the control-file count stays.
+  sizing    from this file's own `timeout -k K N` lines (job-precheck's sizing code, so the two
+            cannot disagree): bound = sum (N+K) x repeat, every timeout but the outer one;
+            bound + 1069 <= T_OUTER, and T_OUTER + 120 + 180 <= --time. The timeouts counted are
+            the OUTERMOST `timeout` of each parsed command (a nested one is an argument). A timeout
+            in a loop or a function body needs a `# job-new: repeat N` ... `# job-new: end` region
+            (for a function, the region holds its definition and N must equal its call count).
+
+STEPS. `--check` judges the PARSED command words of STEPS (the shared lexer of job-precheck), never raw text:
+  - `rc` is assigned (`rc=$?` on the line right after the step, so it reads that step's status);
+    a `$?` capture may not read an && / || list or a pipeline without `set -o pipefail` (#2051);
+  - M2: every step is `capped <cmd>` or `browser <cmd>`, each running its own `/usr/bin/timeout -k K N`;
+  - `exec`, `eval`, `source`, `.`, `set -n`, and a `trap` on EXIT or TERM are refused;
+  - no assignment to, or unset of, a FLOOR_VARS name; no function named as a floor function, a bash
+    builtin or a keyword; `end_rehash` is never named;
+  - a command word is an absolute path, a builtin, a function or "$VAR";
+  - python with -I/-E carries -B; `env -i` (or `-`, `-S`) sets PYTHONDONTWRITEBYTECODE=1 or runs python -B;
+  - a timeout in a loop or function is in a repeat region that matches (see sizing).
+`--check` is a lint for honest mistakes; the floor enforces at run time (the outer timeout, the ulimit, the
+readonly PYTHONDONTWRITEBYTECODE, the END re-hash). It does not certify that obfuscated STEPS cannot run an
+unsized timeout. A timeout inside a heredoc, or run by other means than a launcher (`bash -c "<script>"`, xargs,
+nohup, setsid, nice, stdbuf, env), is not counted: the outer timeout bounds it.
+
+CHECK. The header line `# NEXUS-JOB-FLOOR v4 {json}` holds every parameter. `--check`
+re-renders the file from it plus the file's own NOTES and STEPS blocks and compares BYTES: any
+edit outside those two blocks, a stale sizing, or a STEPS change that moves the bound FAILs.
+It also checks the STEPS rules and (unless --no-pin-check) every pinned file against its sha now; a pin over
+1 GiB is skipped and listed `pins=NOT-CHECKED <path> <size>` (the in-job `pin` decides; `new` hashes each pin once
+to write the header, only `--check` and its own self-check skip). The header's --exclude
+is NOT compared with the current config: job-precheck's check_exclude is the one authority at submit. A job dir
+directly under a `work/` dir is refused (#2023), a rendered script over 120 KiB too (#2040: the chaperon's
+128 KiB argument limit; read a long list from a sha-pinned 0444 file instead).
+
+REVISIONS (#2043). `new` never overwrites a script without `--force`, and `--force` refuses while the job dir
+holds any out-* entry (a run's records): it never stands in for deleting them. `new --rev` writes the next free
+revision instead: <stem>-r<N>/<script name> beside the job dir, N one above the highest revision present (the plain
+<stem>/ is revision 1, a gap is never filled), created exclusively, so no existing dir is read for writing or touched.
+It prints `JOB-NEW REV <dir>`. Not with --force, and not for a family member (re-issue it as a new manifest version).
+
+END VERDICT. `--end-verdict <log> --exit <slurm ExitCode, N or N:SIG> [--sha <64 hex>]` applies the
+decision rule above to a finished job's log: `JOB-NEW END VALID ...` (0) or `JOB-NEW END INVALID <why>` (10).
+
+OUTPUT / EXIT (as job-precheck): the last line is the verdict.
+    JOB-NEW PASS ...  0 | JOB-NEW FAIL <reason> (one per failure)  10 | usage 64 | ERROR 70
+IN-JOB EXIT CODES: 3 OUT exists, 5 export, 8 a pin/self/witness refusal, 9 the cap, 15 NETFB FAIL,
+    16 no rc, 17 REHASH END INVALID (the script or its witness changed or vanished while it ran).
+"""
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import types
+
+EXIT_PASS, EXIT_FAIL, EXIT_USAGE, EXIT_ERROR = 0, 10, 64, 70
+VERSIONS = ('v4',)
+EXIT_INVALID = 17              # in-job: the END re-hash found the script or its witness changed (C-V6 r1)
+WITNESS_DIR = '.job-new-witness'
+CAP_KB = 4194304               # the floor cap (KiB)
+OUTER_KILL_S = 120             # --kill-after of the outer re-exec
+OUTER_MARGIN_S = 180           # T_OUTER + kill-after + 180 <= --time (PIPELINE-r1 §1)
+OVERHEAD_DEFAULT_S = 1069      # the desk's quoted Slurm overhead; the config's time_margin_seconds wins
+NETFB_BANNER = "sandbox: WARNING \u2014 network filter fell back from 'filtered' to 'open'."
+HEADER_RE = re.compile(r'^# NEXUS-JOB-FLOOR (\S+) (\{.*\})$')
+MARK = '# ---- job-new: %s %s ----'
+NOTES_BEGIN, NOTES_END = MARK % ('NOTES', 'begin'), MARK % ('NOTES', 'end')
+STEPS_BEGIN, STEPS_END = MARK % ('STEPS', 'begin'), MARK % ('STEPS', 'end')
+FLOOR_FUNCS = {'pin', 'capped', 'browser', 'end_rehash', 'fin', 'end_job'}
+# skeptic sk2022 H2: a STEPS function may not take a bash builtin's or keyword's name (bash 4.4.20 `compgen -b`
+# and `compgen -k`): the floor's lines after STEPS (the END re-hash, the net-fallback count, `exit $rc`) call them.
+BASH_BUILTINS = set('. : [ alias bg bind break builtin caller cd command compgen complete compopt continue declare '
+                    'dirs disown echo enable eval exec exit export false fc fg getopts hash help history jobs kill let '
+                    'local logout mapfile popd printf pushd pwd read readarray readonly return set shift shopt source '
+                    'suspend test times trap true type typeset ulimit umask unalias unset wait'.split())
+BASH_KEYWORDS = set('if then else elif fi case esac for select while until do done in function time { } ! [[ ]] '
+                    'coproc'.split())
+# skeptic sk2022 H1/M2: the variables the floor sets before STEPS and reads after them. STEPS read them as
+# $NAME only; any binding (assignment, read, printf -v, declare, export, unset, ${NAME:=...}) is refused.
+FLOOR_VARS = {'SELF', 'WITNESS', 'SHA', 'OUT', 'J', 'TIMEOUT', 'GREP', 'MANIFEST', 'RSSW', 'NEXUS_JOB_OUTER', 'RH_X', 'FIN_X', 'BANNER', 'NETFB_CTL', 'NETFB_LOG',
+              'nf', 'nfail', 'nc', 'g'}
+# The ONE exception to "nothing before the M1 cap" (the orchestrator's ruling, 2026-11-09): the
+# template's own suite job records how the REAL M1 line behaves from a compute node's starting
+# state (unlimited), which no capped harness can create. Only for this job name; the line is
+# rendered by the template, so --check accepts its exact text and nothing else.
+SUITE_JOB_NAME = 'nexus-job-new-suite'
+PRECAP_CAP_KB = 1048576
+DEFAULT_UNSET = ['NEXUS_BOT_PRIVATE_KEY_PATH']   # the sandbox injects it into every job, --export=NONE or not (#2080)
+PIN_MAX_BYTES = 1 << 30        # --check / new hash no pinned file above this (#2130)
+SIZE_MSG = ('the rendered script is %d bytes, over 120 KiB: the chaperon passes a script in one 128 KiB argument and '
+            'sbatch fails (E2BIG); read a long list from a sha-pinned 0444 file in the job instead (#2040)')
+SCRIPT_MAX_BYTES = 120 * 1024  # the chaperon's 128 KiB argument limit (#2040), with margin
+HERE = os.path.dirname(os.path.abspath(__file__))
+PATH_OK_RE = re.compile(r'^[A-Za-z0-9_./-]+$')     # header paths rendered into shell lines (F4)
+
+
+def python_rules(py, conf=None):
+    """The M2 watchdog's interpreter (--python, REQUIRED for M2). The floor pins it by sha, and
+    job-precheck's hard-link rule reads every multi-link file as a possible served twin. The
+    system python is node-image dependent in both ways: its build (so its sha) differs between
+    node images (node01, 2026-11-09), and on some images /usr/bin/python3 is a regular file
+    with 2 links (node02, 2026-11-09). So the interpreter must be a regular nlink-1 file; prefer
+    one on the shared filesystem."""
+    if not py:
+        return ['M2 needs --python <abs path>: the watchdog\'s interpreter, a regular nlink-1 file '
+                '(prefer a shared-filesystem interpreter; the system python3 differs by node image)']
+    # The CHECKER fixes the interpreter (skeptic G1 on PR 2012): a lane-chosen one could fake the
+    # watchdog's self-test and run the browser step unguarded. It must be the configured one.
+    want = (conf or {}).get('m2_python')
+    want_sha = (conf or {}).get('m2_python_sha256')
+    if not want or not want_sha:
+        return ['M2 needs `m2_python` and `m2_python_sha256` in job-precheck.conf (the checker fixes the '
+                'watchdog\'s interpreter; the lane cannot): none configured']
+    if py != os.path.normpath(want):
+        return ['python %s is not the configured m2_python %s' % (py, want)]
+    if not isinstance(py, str) or not py.startswith('/') or os.path.normpath(py) != py or not PATH_OK_RE.match(py):
+        return ['python %r: a normalised absolute path of [A-Za-z0-9_./-]' % (py,)]
+    try:
+        st = os.lstat(py)
+    except OSError as e:
+        return ['python %s: cannot stat it here (%s)' % (py, e.strerror or e)]
+    if not stat.S_ISREG(st.st_mode):
+        return ['python %s is not a regular file (a symlink or other): pin the file itself' % py]
+    if st.st_nlink != 1:
+        return ['python %s is a regular file with %d hard links: job-precheck reads a multi-link file as a '
+                'possible served twin (small=no); use an nlink-1 interpreter' % (py, st.st_nlink)]
+    got = sha256(py)
+    if got != want_sha:
+        return ['python %s has sha256 %s, not the configured m2_python_sha256 %s' % (py, got, want_sha)]
+    return []
+
+
+def state_dir(conf):
+    """The sandbox state dir the real Slurm log lives under: the config's `sandbox_state_dir`, else
+    $SANDBOX_PROJECT_DIR/.sandbox-state, else None (the caller refuses)."""
+    v = (conf or {}).get('sandbox_state_dir')
+    if v:
+        return os.path.normpath(v)
+    spd = os.environ.get('SANDBOX_PROJECT_DIR')
+    return os.path.normpath(os.path.join(spd, '.sandbox-state')) if spd else None
+
+
+class Usage(Exception):
+    pass
+
+
+def load_source(name, path):
+    """A sibling tool as a module, compiled from its SOURCE: no __pycache__ is read (a planted
+    .pyc stamped with the source's mtime would run in its place) and none is written."""
+    m = types.ModuleType(name)
+    m.__file__ = path
+    with open(path, encoding='utf-8') as f:
+        code = compile(f.read(), path, 'exec')
+    exec(code, m.__dict__)
+    return m
+
+
+def precheck_module():
+    return load_source('nexus_job_precheck', os.path.join(HERE, 'job-precheck'))
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def witness_dir(p):
+    """<parent of the job dir>/.job-new-witness/<job dir name>: OUTSIDE the job dir (see THE FLOOR)."""
+    J = p['jobdir']
+    return os.path.join(os.path.dirname(J), WITNESS_DIR, os.path.basename(J))
+
+
+def witness_path(p, h):
+    return os.path.join(witness_dir(p), '%s.%s' % (os.path.basename(p['script']), h))
+
+
+def write_witness(p, text, h):
+    """The 0444 witness copy of the script whose sha256 is h. Content-addressed: an existing copy is
+    kept if its bytes are these, and is a FAIL (never overwritten) if they are not."""
+    w = witness_path(p, h)
+    os.makedirs(os.path.dirname(w), exist_ok=True)
+    # a run-time record, not source: kept out of `git add -A`, so job-precheck's scan of the lane's TRACKED
+    # files never reads a witness as more lane code (an untracked nlink-1 file is only lstat-ed)
+    gi = os.path.join(os.path.dirname(os.path.dirname(w)), '.gitignore')
+    if not os.path.lexists(gi):
+        with open(gi, 'w', encoding='utf-8') as f:
+            f.write('# ng job-new witnesses (JOB-PINNED-CODE r1): run-time records, never committed\n*\n')
+    if os.path.lexists(w):
+        if os.path.islink(w) or not os.path.isfile(w) or sha256(w) != h:
+            return 'the witness %s exists and is not a copy of this script (sha256 %s): it is never overwritten' % (w, h)
+        return None
+    tmp = w + '.job-new.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(tmp, 0o444)
+    os.rename(tmp, w)
+    return None
+
+
+JOBDIR_OK_RE = re.compile(r'^(out-\d+|slurm-\d+\.log)$')
+PRECAP_OK_RE = re.compile(r'^precap(-mutants)?-\d+\.txt$')
+
+
+def jobdir_parent_rule(J):
+    """#2023: the witness lands in <parent of the job dir>/.job-new-witness/, so a job dir directly under a
+    `work/` dir (or a lane root itself) would plant it in a shared tree no lane owns."""
+    if os.path.basename(os.path.dirname(J)) == 'work':
+        return ('job dir %s is directly under a work/ dir (a lane root or shared tree): the witness would land in '
+                'work/%s; put the job dir one level down (work/<lane>/<job>/)' % (J, WITNESS_DIR))
+    return None
+
+
+def jobdir_rules(p):
+    """The job dir holds only the script and what the template itself writes there (JOB-PINNED-CODE r1):
+    out-<id>/ (a dir), slurm-<id>.log (the sandbox's symlink or file), the suite job's precap records,
+    and a family's manifest if it sits there. Anything else could be code or input the job reads from a
+    tree an agent edits."""
+    J = p['jobdir']
+    why = jobdir_parent_rule(J)
+    if why:
+        return [why]
+    try:
+        names = sorted(os.listdir(J))
+    except OSError as e:
+        return ['job dir %s: cannot list it (%s)' % (J, e.strerror or e)]
+    ok = {os.path.basename(p['script'])}
+    f = p.get('family')
+    if f and os.path.dirname(f.get('manifest', '')) == J:
+        ok.add(os.path.basename(f['manifest']))
+    bad = []
+    for n in names:
+        full = os.path.join(J, n)
+        if n in ok:
+            continue
+        if n.startswith('out-') and JOBDIR_OK_RE.match(n) and os.path.isdir(full) and not os.path.islink(full):
+            continue
+        if n.startswith('slurm-') and JOBDIR_OK_RE.match(n) and not os.path.isdir(full):
+            continue
+        if p.get('precap') and PRECAP_OK_RE.match(n) and os.path.isfile(full):
+            continue
+        bad.append(n)
+    if bad:
+        return ['job dir %s holds %s: only the script and what the template writes there (out-<id>/, '
+                'slurm-<id>.log) may lie in it; keep steps, notes and helpers elsewhere (JOB-PINNED-CODE r1)'
+                % (J, ', '.join(bad[:8]) + (' (+%d more)' % (len(bad) - 8) if len(bad) > 8 else ''))]
+    return []
+
+
+REV_RE = re.compile(r'^(.+)-r([2-9]|[1-9]\d+)$')
+
+
+def rev_stem(jobdir):
+    """A job dir's name without its -r<N> revision suffix (N >= 2; the plain name is revision 1)."""
+    b = os.path.basename(jobdir)
+    m = REV_RE.match(b)
+    return m.group(1) if m else b
+
+
+def next_rev_dir(jobdir):
+    """(#2043) The next free revision of a job dir: <stem>-r<N>/ beside it, N one above the highest revision
+    present (the plain <stem>/ is revision 1). Nothing existing is reused or touched, a gap included."""
+    parent, stem = os.path.dirname(jobdir), rev_stem(jobdir)
+    try:
+        names = os.listdir(parent)
+    except OSError as e:
+        raise Usage('--rev: cannot list %s (%s)' % (parent, e.strerror or e))
+    top = 0
+    for n in names:
+        if n == stem:
+            top = max(top, 1)
+        m = REV_RE.match(n)
+        if m and m.group(1) == stem:
+            top = max(top, int(m.group(2)))
+    return os.path.join(parent, stem if top == 0 else '%s-r%d' % (stem, top + 1))
+
+
+def run_records(jobdir):
+    """The out-* entries of a job dir: a run's records, which --force never replaces (#2043)."""
+    try:
+        return sorted(n for n in os.listdir(jobdir) if n.startswith('out-'))
+    except OSError:
+        return []
+
+
+def hms(s):
+    return '%02d:%02d:%02d' % (s // 3600, s % 3600 // 60, s % 60)
+
+
+def mem_kib(v):
+    m = re.match(r'^(\d+)([KMGT]?)$', v or '')
+    if not m:
+        return None
+    return int(m.group(1)) * {'': 1024, 'K': 1, 'M': 1024, 'G': 1024 ** 2, 'T': 1024 ** 3}[m.group(2)]
+
+
+def conf_path(arg):
+    if arg:
+        return arg
+    if os.environ.get('NEXUS_JOB_PRECHECK_CONF'):
+        return os.environ['NEXUS_JOB_PRECHECK_CONF']
+    root = os.environ.get('NEXUS_ROOT') or os.path.dirname(HERE)
+    return os.path.join(root, 'monitor', '.state', 'job-precheck.conf')
+
+
+def pin_paths(p):
+    """The files the floor pins after sha256sum (which checks itself first), in order."""
+    nx = p['nexus']
+    out = ['/usr/bin/timeout', '/bin/bash', '/bin/grep', '/bin/hostname', '/bin/mkdir',
+           nx + '/monitor/slurm-env-assert.sh', nx + '/monitor/job-template/netfb-control.txt']
+    if p['form'] == 'M2':
+        out += [p.get('python'), nx + '/monitor/slurm-rss-watchdog']
+    if p.get('family'):
+        out += ['/usr/bin/stat']
+    return out
+
+
+def pin_list(p):
+    return [(path, p['pins'][path]) for path in pin_paths(p)]
+
+
+# ───────────────────────────── render ─────────────────────────────
+
+def precap_mutants(cap):
+    """The broken limit blocks of ruling (A), each with the M1 line's own refusal text."""
+    refuse = '{ echo "REFUSED: cannot set the memory guard ulimit -v %d"; exit 9; }' % cap
+    return [('noop', 'true'),
+            ('hard-before-soft', 'ulimit -H -v %d || %s; ulimit -S -v %d' % (cap, refuse, cap)),
+            ('soft-only', 'ulimit -S -v %d || %s' % (cap, refuse))]
+
+
+def m1_line(cap):
+    """The M1 guard: a plain `ulimit -v` sets soft AND hard together (setting -H before -S is
+    EINVAL from an unlimited soft limit: a lane cap block hit this on 2026-11-09)."""
+    return 'ulimit -v %d || { echo "REFUSED: cannot set the memory guard ulimit -v %d"; exit 9; }' % (cap, cap)
+
+
+def render(p, notes, steps, sizing):
+    """The whole script from the parameters, the lane's NOTES and STEPS, and the sizing."""
+    v = p['version']
+    if v != 'v4':     # an internal invariant, not a refusal: VERSIONS is ('v4',) and param_rules FAILs any other version first
+        raise ValueError('unknown floor version %r (known: %s)' % (v, ', '.join(VERSIONS)))
+    m2 = p['form'] == 'M2'
+    C = 'capped ' if m2 else ''
+    cap = p['cap_kb']
+    nx, J, S = p['nexus'], p['jobdir'], p['script']
+    hdr = json.dumps(p, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    L = ['#!/bin/bash',
+         '#SBATCH --job-name=%s' % p['name'],
+         '#SBATCH --partition=%s' % p['partition'],
+         '#SBATCH --cpus-per-task=%d' % p['cpus'],
+         *(['#SBATCH --gres=%s' % p['gres']] if p.get('gres') else []),
+         '#SBATCH --mem=%s' % p['mem'],
+         '#SBATCH --time=%s' % hms(sizing['time_s']),
+         '#SBATCH --export=NONE',
+         '#SBATCH --exclude=%s' % ','.join(p['exclude']),
+         '#SBATCH --output=%s/slurm-%%j.log' % J,
+         '# NEXUS-JOB-FLOOR %s %s' % (v, hdr),
+         '# Generated by `ng job-new` (monitor/job-new, floor template %s). Edit ONLY the NOTES and STEPS blocks:' % v,
+         '# every other byte is the template, and `ng job-new --check <this file>` re-renders it from the line above.']
+    if p.get('family'):
+        L.append('# Submit (cwd inside the project): sbatch --parsable %s <the full sha256 of the manifest %s>'
+                 % (S, p['family']['manifest']))
+    else:
+        L.append('# Submit (cwd inside the project): sbatch --parsable %s <the full sha256 of this file>' % S)
+    if m2:
+        L.append('# Memory guard M2 (Chromium): no top-level cap; every non-browser step runs `capped` (a subshell under a')
+        L.append('# HARD ulimit -v %d), the browser step `browser` (the RSS watchdog over the whole process tree, limit %d MB).' % (cap, p['rss_mb']))
+        L.append('# M2 reason: %s' % p['m2_reason'])
+    else:
+        L.append('# Memory guard M1: a HARD top-level ulimit -v %d, set before the re-exec; every step inherits it.' % cap)
+    if p.get('cap_need'):
+        L.append('# Cap above %d KiB, measured need: %s' % (CAP_KB, p['cap_need']))
+    L.append('# Sizing (s): every `timeout -k K N` but the outer re-exec counts N+K, times its repeat region:')
+    for row in sizing['rows']:
+        L.append('#   %-34s %6d+%-4d x%d = %d' % row)
+    L.append('#   bound %d; T_OUTER %d >= bound + %d = %d; --time %d >= T_OUTER + %d kill-after + %d = %d'
+             % (sizing['bound'], sizing['t_outer'], sizing['overhead'], sizing['bound'] + sizing['overhead'],
+                sizing['time_s'], OUTER_KILL_S, OUTER_MARGIN_S, sizing['t_outer'] + OUTER_KILL_S + OUTER_MARGIN_S))
+    L.append(NOTES_BEGIN)
+    L += notes
+    L.append(NOTES_END)
+    if p['precap']:
+        L.append('# PRE-CAP PROBE (the template suite job only): the M1 line below, with ulimit -v %d, in a subshell from'
+                 % PRECAP_CAP_KB)
+        L.append('# the node\'s starting state; shell builtins only, first pass only; the suite asserts on the file')
+        L.append('if [ -z "${NEXUS_JOB_OUTER:-}" ]; then { echo "PRECAP-START hard=$(ulimit -H -v) soft=$(ulimit -S -v)"; '
+                 '( %s; echo "PRECAP-END hard=$(ulimit -H -v) soft=$(ulimit -S -v)" ); echo "PRECAP-SUBSHELL rc=$?"; } '
+                 '> %s/precap-$SLURM_JOB_ID.txt 2>&1; fi' % (m1_line(PRECAP_CAP_KB), J))
+        # the orchestrator's ruling (A), 2026-11-09: the same start state, three BROKEN limit blocks, each in its
+        # own subshell with no payload, so the suite can show each U(a) assertion FAILS on them; then the parent's
+        # limits are re-read (they must still be the start state when M1 runs). umask 0222: the record is 0444.
+        mut = ' '.join('( %s; echo "MUTANT %s END hard=$(ulimit -H -v) soft=$(ulimit -S -v)" ); echo "MUTANT %s SUBSHELL rc=$?";'
+                       % (body, name, name) for name, body in precap_mutants(PRECAP_CAP_KB))
+        L.append('if [ -z "${NEXUS_JOB_OUTER:-}" ]; then ( umask 0222; { %s echo "PARENT-AFTER hard=$(ulimit -H -v) '
+                 'soft=$(ulimit -S -v)"; } > %s/precap-mutants-$SLURM_JOB_ID.txt 2>&1 ); fi' % (mut, J))
+    if not m2:
+        L.append(m1_line(cap))
+    # skeptic sk2022 H3: `bash -p` (privileged mode) reads no BASH_ENV/ENV and imports no exported function, so
+    # an environment cannot redefine exit/builtin/[ under the inner shell; the next line refuses any that did
+    # v4 (#2089): the outer shell (the submitted bytes) hashes S before the re-exec: a swap of S after the precheck
+    # is refused here, not only by checks that live in S's own bytes
+    sha_pin = p['pins']['/usr/bin/sha256sum']
+    if p.get('family'):
+        f = p['family']
+        L.append('if [ -z "${NEXUS_JOB_OUTER:-}" ]; then o=$(/usr/bin/sha256sum /usr/bin/sha256sum < /dev/null); '
+                 's=$(/usr/bin/sha256sum %s < /dev/null); m=$(/usr/bin/sha256sum %s < /dev/null); n=0; want=; '
+                 'while IFS=$\'\\t\' read -r mm ss _; do [ "$mm" = "%s" ] && { n=$((n+1)); want=$ss; }; done < %s; '
+                 '[ "${o%%%% *}" = "%s" ] && [ -n "${1:-}" ] && [ "${m%%%% *}" = "$1" ] && [ "$n" = 1 ] && [ "$want" = "${s%%%% *}" ] '
+                 '|| { echo "REFUSED: before the re-exec: %s or the manifest is not what was submitted"; exit 8; }; fi'
+                 % (S, f['manifest'], f['member'], f['manifest'], sha_pin, S))
+    else:
+        L.append('if [ -z "${NEXUS_JOB_OUTER:-}" ]; then o=$(/usr/bin/sha256sum /usr/bin/sha256sum < /dev/null); '
+                 's=$(/usr/bin/sha256sum %s < /dev/null); [ "${o%%%% *}" = "%s" ] && [ -n "${1:-}" ] && [ "${s%%%% *}" = "$1" ] '
+                 '|| { echo "REFUSED: before the re-exec: %s is not the file submitted (sha256 differs from argv 1)"; exit 8; }; fi'
+                 % (S, sha_pin, S))
+    L.append('if [ -z "${NEXUS_JOB_OUTER:-}" ]; then export NEXUS_JOB_OUTER=1; exec /usr/bin/timeout --kill-after=%d %d '
+             '/bin/bash -p %s "$@" < /dev/null; fi' % (OUTER_KILL_S, sizing['t_outer'], S))
+    L.append('[[ -z $(builtin compgen -A function) ]] || { builtin echo "REFUSED: shell functions exist before the floor '
+             'defines its own (an imported environment): $(builtin compgen -A function)"; builtin exit 8; }')
+    L.append('[ "${SLURM_EXPORT_ENV:-}" = NONE ] || { echo "REFUSED: SLURM_EXPORT_ENV is \'${SLURM_EXPORT_ENV:-}\', not NONE"; exit 5; }')
+    # BYTECODE r1 (the desk's floor rule, 2026-11-12): no job python writes __pycache__ into a shared venv. Every
+    # step inherits this; STEPS may not name it, strip the environment, or run python -I/-E without -B (bytecode_rules)
+    L.append('export PYTHONDONTWRITEBYTECODE=1; readonly PYTHONDONTWRITEBYTECODE')
+    if m2:
+        L.append('capped() { ( ulimit -v %d || { echo "REFUSED: cannot set ulimit -v %d for a step"; exit 9; }; "$@" ); }'
+                 % (cap, cap))
+    L.append('SHA=/usr/bin/sha256sum; readonly SHA')
+    L.append('o=$(%s"$SHA" "$SHA" < /dev/null); [ "${o%%%% *}" = "%s" ] || { echo "REFUSED: sha256sum pin mismatch"; exit 8; }'
+             % (C, p['pins']['/usr/bin/sha256sum']))
+    L.append('[ "$0" = "%s" ] || { echo "REFUSED: run as \'$0\', not %s"; exit 8; }' % (S, S))
+    L.append('SELF=$(%s"$SHA" "$0" < /dev/null); SELF=${SELF%%%% *}' % C)
+    L.append('pin() { local o; o=$(%s"$SHA" "$1" < /dev/null); [ "${o%%%% *}" = "$2" ] || { echo "REFUSED: pin mismatch $1 '
+             'got=${o%%%% *} want=$2"; exit 8; }; echo "PIN OK $1"; }' % C)
+    if p.get('family'):
+        f = p['family']
+        L.append('MANIFEST=%s' % f['manifest'])
+        L.append('[ -n "${1:-}" ] || { echo "REFUSED: no manifest sha256 given at submit"; exit 8; }')
+        L.append('pin "$MANIFEST" "$1"')
+        L.append('pin /usr/bin/stat %s' % p['pins']['/usr/bin/stat'])
+        L.append('[ "$(%s/usr/bin/stat -c %%a "$MANIFEST" < /dev/null)" = 444 ] || { echo "REFUSED: $MANIFEST is not mode 0444"; exit 8; }' % C)
+        L.append('n=0; want=; while IFS=$\'\\t\' read -r m s _; do [ "$m" = "%s" ] && { n=$((n+1)); want=$s; }; done < "$MANIFEST"'
+                 % f['member'])
+        L.append('[ "$n" = 1 ] && [ "$want" = "$SELF" ] || { echo "REFUSED: member %s: $n manifest row(s), row sha256 \'$want\', '
+                 'this file $SELF"; exit 8; }' % f['member'])
+        L.append('echo "FAMILY member=%s manifest=$1 sha=$SELF"' % f['member'])
+    else:
+        L.append('[ -n "${1:-}" ] && [ "$SELF" = "$1" ] || { echo "REFUSED: this file\'s sha256 $SELF is not the one given at '
+                 'submit (\'${1:-}\')"; exit 8; }')
+    for path, h in pin_list(p):
+        if path != '/usr/bin/stat':
+            L.append('pin %s %s' % (path, h))
+    L.append('TIMEOUT=/usr/bin/timeout')
+    L.append('GREP=/bin/grep')
+    L.append('J=%s' % J)
+    if m2:
+        L.append('RSSW=%s/monitor/slurm-rss-watchdog' % nx)
+        L.append('browser() { %s -B -I "$RSSW" --limit-mb %d -- "$@"; }' % (p['python'], p['rss_mb']))
+    for u in p['unset']:
+        L.append('unset %s' % u)
+    allow = ''.join(' --allow %s' % a for a in p['allow'])
+    L.append('%s/usr/bin/timeout -k 60 60 %s/monitor/slurm-env-assert.sh --self-test%s < /dev/null || exit $?' % (C, nx, allow))
+    if m2:
+        L.append('capped /usr/bin/timeout -k 10 120 ' + p['python'] + ' -B -I "$RSSW" --self-test < /dev/null || '
+                 '{ echo "REFUSED: the RSS watchdog does not fire here (or its self-test timed out)"; exit 9; }')
+        L.append('echo "MEMGUARD form=M2 top-level ulimit -v $(ulimit -v); steps capped at %d KiB; browser RSS limit %d MB"'
+                 % (cap, p['rss_mb']))
+    else:
+        L.append('echo "MEMGUARD form=M1 ulimit -v $(ulimit -v)"')
+    L.append('OUT=$J/out-$SLURM_JOB_ID')
+    L.append('/bin/mkdir "$OUT" || { echo "REFUSED: cannot create the fresh output dir $OUT"; exit 3; }')
+    # JOB-PINNED-CODE r1 / ruling C-V6 r1: the witness job-new wrote outside the job dir, by START sha
+    L.append('# WITNESS (JOB-PINNED-CODE r1, C-V6 r1): job-new wrote a 0444 copy of this file outside the job dir. At END, on')
+    L.append('# every exit from here on (a STEPS exit and the outer timeout\'s TERM included), $0 and the witness are')
+    L.append('# re-hashed against the START sha: any mismatch, or no witness, is REHASH END INVALID, rc %d.' % EXIT_INVALID)
+    L.append('WITNESS=%s/%s.$SELF; readonly SELF WITNESS' % (witness_dir(p), os.path.basename(S)))
+    L.append('o=$(%s/usr/bin/sha256sum "$WITNESS" < /dev/null) && [ "${o%%%% *}" = "$SELF" ] || { echo "REFUSED: no witness of '
+             'this file at $WITNESS (regenerate it with ng job-new)"; exit 8; }' % C)
+    # skeptic sk2022 H1/H2: the END path runs no name a STEPS line can rebind or shadow: the literal sha256sum
+    # path, `builtin` for every builtin, `[[ ]]` (a keyword: no function can take its name), errexit/nounset off
+    # sk2022 X2: `builtin local` is not parsed as a declaration (bash 4.4.20), so its words are split by IFS:
+    # $? goes into a plain assignment first, IFS is reset by a literal, and only then is anything expanded
+    L.append('end_rehash() { RH_X=$?; builtin local IFS=$\' \\t\\n\'; builtin local x=$RH_X es ws=missing; '
+             'builtin set +e +u; builtin trap - EXIT TERM; '
+             'es=$(%s/usr/bin/sha256sum < "$0" 2>/dev/null); es=${es%%%% *}; '
+             '[[ -f $WITNESS ]] && { ws=$(%s/usr/bin/sha256sum < "$WITNESS" 2>/dev/null); ws=${ws%%%% *}; }; '
+             'if [[ -n $es && $es == "$SELF" && $ws == "$SELF" ]]; then builtin echo "REHASH END OK script=witness=START '
+             'sha=$SELF rc=$x"; builtin exit "$x"; fi; builtin echo "REHASH END INVALID rc=%d: script=${es:-unreadable} '
+             'witness=$ws START=$SELF (the job\'s own rc was $x)"; builtin exit %d; }' % (C, C, EXIT_INVALID, EXIT_INVALID))
+    # v4: ONE fin, run on every exit after START (a STEPS `exit` included) before end_rehash: the rc check, the
+    # NETFB count and the END line. $? is the job's rc; fin returns it so end_rehash reads it unchanged.
+    L.append('# job-new: repeat 1')
+    L.append('fin() {')
+    L.append('FIN_X=$?; set +e +u')
+    L.append('[ -n "${rc:-}" ] || { echo "REFUSED: the STEPS block did not set rc"; [ "$FIN_X" = 0 ] && FIN_X=16; }')
+    L.append('# NET-FALLBACK: the banner, whole line, in this job\'s REAL log; the control must count exactly 1; anything')
+    L.append('# that cannot be counted FAILS (rc 15 if the steps passed), never a silent 0')
+    L.append('BANNER="%s"' % NETFB_BANNER)
+    L.append('NETFB_CTL=%s/monitor/job-template/netfb-control.txt' % nx)
+    L.append('NETFB_LOG=%s/slurm-logs/__abs__%s/slurm-$SLURM_JOB_ID.log' % (p['state'], J))
+    L.append('nfail=; nf=')
+    L.append('nc=$(%s"$TIMEOUT" -k 5 30 "$GREP" -cxF -- "$BANNER" "$NETFB_CTL" < /dev/null); '
+             '[ "$nc" = 1 ] || nfail="the control counted \'$nc\', not 1"' % C)
+    L.append('if [ -z "$nfail" ] && [ ! -f "$NETFB_LOG" ]; then nfail="no log at $NETFB_LOG"; fi')
+    L.append('if [ -z "$nfail" ]; then nf=$(%s"$TIMEOUT" -k 5 30 "$GREP" -cxF -- "$BANNER" "$NETFB_LOG" < /dev/null); g=$?; '
+             '{ [ "$g" -le 1 ] && [ -n "$nf" ]; } || nfail="grep rc $g on the log"; fi' % C)
+    L.append('if [ -n "$nfail" ]; then echo "NETFB FAIL: $nfail"; [ "$FIN_X" = 0 ] && FIN_X=15')
+    L.append('elif [ "$nf" -gt 0 ]; then echo "NETFB count=$nf (control 1): filter OPEN; network use NOT MEASURED"')
+    L.append('else echo "NETFB count=0 (control 1): no fallback banner in this job\'s log"; fi')
+    L.append('echo "END rc=$FIN_X"')
+    L.append('return "$FIN_X"')
+    L.append('}')
+    L.append('# job-new: end')
+    # the trap's rc is saved first, fin may only make it worse (never 0 from nonzero), and a TERM during fin is
+    # ignored so the END re-hash always runs (the outer timeout's kill-after still bounds it)
+    L.append('end_job() { local r=$?; builtin trap \'\' TERM; '
+             'if ! builtin declare -F fin >/dev/null || ! builtin declare -F end_rehash >/dev/null; then '
+             'builtin echo "END INVALID: a floor function is gone"; builtin exit %d; fi; (exit "$r"); fin; local f=$?; [[ $r == 0 ]] || f=$r; '
+             '(exit "$f"); end_rehash; }' % EXIT_INVALID)
+    L.append('builtin trap end_job EXIT; builtin trap \'builtin echo "TERM: the job was signalled"; builtin exit 124\' TERM')
+    L.append('echo "START node=$(/bin/hostname) job=$SLURM_JOB_ID floor=%s sha=$SELF"' % v)
+    L.append('rc=')
+    L.append(STEPS_BEGIN)
+    L += steps
+    L.append(STEPS_END)
+    L.append('exit "${rc:-0}"')
+    return '\n'.join(L) + '\n'
+
+
+# ───────────────────────────── sizing ─────────────────────────────
+
+def compute_sizing(jp, p, notes, steps, overhead):
+    """Sizing from the rendered body's own timeouts (job-precheck's collector and sizer).
+    Rendered once with a placeholder sizing: no sized line depends on it.
+    A NOTES line that is not a `#` comment, or STEPS the shared lexer cannot read (lexed alone, so a NOTES quote is
+    never blamed on STEPS), return (None, [reason]): a FAIL, never an ERROR; the caller then skips the STEPS rules
+    and the render, which need a parse."""
+    bad = ['NOTES line %d is not a `#` comment line' % n for n, l in enumerate(notes, 1) if not l.startswith('#')]
+    if bad:
+        return None, bad
+    try:
+        jp.parse('\n'.join(steps) + '\n')
+    except jp.LexError as e:
+        return None, ['STEPS do not lex: %s' % e]
+    probe = {'rows': [], 'bound': 0, 't_outer': 1, 'time_s': 60, 'overhead': overhead}
+    text = render(p, notes, steps, probe)
+    try:
+        cmds = jp.parse(text)
+    except jp.LexError as e:
+        return None, ['the rendered script does not lex: %s' % e]
+    timeouts = jp.collect_timeouts(cmds)
+    sz = jp.size_timeouts(timeouts, text, cmds, p['script'])
+    errs = list(sz['errors'])
+    lines = text.split('\n')
+    sb, se = lines.index(STEPS_BEGIN) + 1, lines.index(STEPS_END) + 1     # 1-based marker lines
+    errs += sizing_audit(jp, text, sb, se, cmds, timeouts)
+    rows = []
+    for line, d, k, mult, raw in sz['items']:
+        if d is None or k is None:
+            errs.append('line %d: cannot resolve the timeout %r' % (line, raw))
+            continue
+        if k < 0:
+            errs.append('line %d: `timeout %s` has no -k (sizing needs N+K)' % (line, raw))
+            k = 0
+        what = ('STEPS line %d' % (line - sb)) if sb < line < se else 'floor: ' + floor_label(lines[line - 1])
+        rows.append((what, int(d), int(k), mult, int(d + k) * mult))
+    if sz['outer'] is None:
+        errs.append('the outer re-exec was not recognised (template defect)')
+    bound = sum(r[4] for r in rows)
+    need = bound + overhead
+    t_outer = p.get('t_outer') or need
+    if t_outer < need:
+        errs.append('--t-outer %d < bound %d + %d = %d' % (t_outer, bound, overhead, need))
+    time_s = -(-(t_outer + OUTER_KILL_S + OUTER_MARGIN_S) // 60) * 60
+    return {'rows': rows, 'bound': bound, 't_outer': t_outer, 'time_s': time_s, 'overhead': overhead}, errs
+
+
+TIMEOUT_PROG = '/usr/bin/timeout'
+LITERAL_WORD_RE = re.compile(r'^[A-Za-z0-9_.,:=+@%/-]+$')
+LOOP_KWS = ('for', 'while', 'until', 'select')
+
+
+def sizing_audit(jp, text, sb, se, cmds, timeouts):
+    """What the sizer cannot see on its own (#509 skeptic F3). It multiplies each outermost `timeout -k K N` of a
+    command by its repeat region, so a loop or a function body would UNDERCOUNT unless the region matches:
+      - a timeout in a loop sits in a repeat region holding exactly one loop, a `for NAME in w1..wN` over N
+        literal words; while/until/select and nested loops are refused;
+      - a timeout in a STEPS function: a definition at top level inside a repeat region of N, called from no
+        function and not from $(...), N calls in all (job-precheck's sizer counts them);
+      - no STEPS function shadows a floor function."""
+    errs = []
+    lines = text.split('\n')
+
+    def in_steps(n):
+        return sb < n < se
+
+    _, regions, _ = jp.repeat_regions(lines)
+    spans = jp.function_spans(cmds)
+    steps_spans = [s for s in spans if in_steps(s[1])]
+    floor_names = set(FLOOR_FUNCS) | set(n for n, a, _ in spans if not in_steps(a))
+    for c in cmds:
+        if in_steps(c.line) and c.kw == 'function':
+            errs.append('STEPS line %d: the `function` keyword (write `name() {` on its own line)' % (c.line - sb))
+    for name, a, b in steps_spans:
+        if name in floor_names:
+            errs.append('STEPS line %d: a function named %r shadows the floor' % (a - sb, name))
+        d = [c for c in cmds if c.line == a and c.words == [name] and c.next_sep == '(']
+        if not d or d[0].nested or d[0].ctx or d[0].depth:
+            errs.append('STEPS line %d: function %s() is not defined at top level' % (a - sb, name))
+    items = [t for t in timeouts if in_steps(t[0])]
+
+    def region_of(n):
+        r = [x for x in regions if x[0] < n < x[1]]
+        return r[0] if r else None
+
+    def span_of(n):
+        s = [x for x in steps_spans if x[1] <= n <= x[2]]
+        return s[0] if s else None
+
+    checked_loops, checked_funcs = {}, {}
+
+    def loop_ok(reg):
+        if reg in checked_loops:
+            return checked_loops[reg]
+        s, e, N = reg
+        heads = [c for c in cmds if c.kw in LOOP_KWS and s < c.line < e]
+        why = None
+        if len(heads) != 1:
+            why = '%d loop headers in the region (exactly one)' % len(heads)
+        else:
+            h = heads[0]
+            w = h.words
+            if h.kw != 'for' or len(w) < 3 or w[0] != '__for__' or w[2] != 'in':
+                why = 'the loop is not `for NAME in <words>`'
+            elif not all(LITERAL_WORD_RE.match(x) for x in w[3:]):
+                why = 'the loop words are not all literal (no expansion, glob or quote)'
+            elif len(w) - 3 != N:
+                why = 'the loop runs over %d word(s), the region says %d' % (len(w) - 3, N)
+            elif h.nested or list(h.ctx).count('loop') != 1 or h.depth or span_of(h.line):
+                why = 'the loop is nested (in a loop, a function, a subshell or $(...))'
+        checked_loops[reg] = why
+        return why
+
+    def func_ok(sp):
+        if sp in checked_funcs:
+            return checked_funcs[sp]
+        name, a, b = sp
+        why = None
+        reg = region_of(a)
+        if reg is None or not (reg[0] < a and b < reg[1]):
+            why = 'no `# job-new: repeat N` region around the whole definition'
+        else:
+            for c in cmds:
+                if c.words[:1] == [name] and c.next_sep != '(' and not (a <= c.line <= b) and \
+                        (c.nested or any(x[1] <= c.line <= x[2] for x in spans)):
+                    why = 'line %d calls %s() from a function or from $(...): not attributable' % (
+                        c.line - sb if in_steps(c.line) else c.line, name)
+                    break
+        checked_funcs[sp] = why
+        return why
+
+    for line, d, k, raw, c in items:
+        sp = span_of(line)
+        if sp and line == sp[1]:
+            errs.append('STEPS line %d: a timeout on the definition line of %s(): the body must start on '
+                        'the next line' % (line - sb, sp[0]))
+            continue
+        if c.nested and not [x for x in cmds if x.line == line and not x.nested]:
+            errs.append('STEPS line %d: a timeout inside $(...) that spans lines: not attributable' % (line - sb))
+            continue
+        ctx = set(c.ctx) if not c.nested else set().union(*[set(x.ctx) for x in cmds
+                                                              if x.line == line and not x.nested])
+        if 'loop' in ctx:
+            reg = region_of(line)
+            if sp:
+                errs.append('STEPS line %d: a loop inside function %s(): not attributable' % (line - sb, sp[0]))
+            elif reg is None:
+                pass        # size_timeouts already refuses a loop with no region
+            else:
+                why = loop_ok(reg)
+                if why:
+                    errs.append('STEPS line %d: repeat %d at line %d: %s' % (line - sb, reg[2], reg[0] - sb, why))
+        if sp:
+            why = func_ok(sp)
+            if why:
+                errs.append('STEPS line %d: in %s(): %s' % (line - sb, sp[0], why))
+    out, seen = [], set()
+    for e in errs:
+        if e not in seen:
+            seen.add(e)
+            out.append(e)
+    return out
+
+
+def floor_label(line):
+    if 'slurm-env-assert' in line:
+        return 'env-assert self-test'
+    if '--self-test' in line:
+        return 'RSS watchdog self-test'
+    if 'NETFB_CTL' in line:
+        return 'net-fallback control count'
+    if 'NETFB_LOG' in line:
+        return 'net-fallback log count'
+    return 'template line'
+
+
+# ───────────────────────────── STEPS rules ─────────────────────────────
+
+# $?-CAPTURE r1 (#2051): `--check` reads what a `$?` capture reads. The command it reads is the previous parsed
+# one (nested `$( )` commands are listed just before the command that holds them); a `$?` inside `$( )` or
+# backticks belongs to that substitution. Two rules, both measured on a hand-reviewed corpus of 704 real job-script
+# `$?` sites with zero false positives:
+#   LIST  `a && b; rc=$?` reads whichever side ran last; also a compound closed just before the capture whose
+#         opener follows `&&` / `||` (`[ $m -eq 0 ] || { ...; exit 68; }` then `frc=$?`);
+#   PIPE  `a | b; rc=$?`, or an assignment from `$(a | b)`, with no `set -o pipefail` in effect: the LAST stage's status.
+# `cmd || rc=$?` and `cmd || exit $?` read cmd and pass. Not seen, by choice: a list that ends in a ( ) subshell,
+# `$?` after echo, `:` or a plain assignment, a whole `if` without `else`.
+RC_STATUS_RE = re.compile(r'\$\?|\$\{\?\}')
+
+
+def _rc_strip_subs(w):
+    """The word without its $( ... ) and `...` parts."""
+    out, i, d = [], 0, 0
+    while i < len(w):
+        if w.startswith('$(', i):
+            d += 1
+            i += 2
+            continue
+        if d and w[i] == '(':
+            d += 1
+        elif d and w[i] == ')':
+            d -= 1
+            i += 1
+            continue
+        if not d:
+            out.append(w[i])
+        i += 1
+    return re.sub(r'`[^`]*`', '', ''.join(out))
+
+
+def _rc_reads(c):
+    return any(RC_STATUS_RE.search(_rc_strip_subs(w)) for w in c.words)
+
+
+def _pipefail_toggle(c):
+    """True / False when the command is `set -o pipefail` / `set +o pipefail`, else None."""
+    w = c.words
+    if w[:1] != ['set'] or 'pipefail' not in w[1:]:
+        return None
+    prev = w[w.index('pipefail') - 1]
+    if prev.startswith('-') and prev.endswith('o'):
+        return True
+    if prev.startswith('+') and prev.endswith('o'):
+        return False
+    return None
+
+
+def rc_capture_rules(jp, cmds):
+    errs = []
+    tail = ' (read $? right after the step: cmd; rc=$?)'
+    pipefail = False
+    for i, c in enumerate(cmds):
+        if not c.nested and not c.ctx and c.depth == 0 and c.words:
+            t = _pipefail_toggle(c)
+            if t is not None:
+                pipefail = t
+        if c.nested or not _rc_reads(c):
+            continue
+        if c.prev_sep in ('&&', '||') or c.kw in ('then', 'else', 'elif', 'do'):
+            continue
+        C = c.cids[:-1] if c.kw in jp.OPENERS else c.cids
+        j = i - 1
+        while j >= 0 and cmds[j].nested:
+            j -= 1
+        if j < 0:
+            continue
+        p = cmds[j]
+        lst = None
+        if p.depth != c.depth:
+            continue          # p ran in a ( ) subshell that closed before c: not seen, by choice
+        if p.cids == C and p.prev_sep in ('&&', '||') and p.kw not in jp.OPENERS:
+            lst = p
+        elif len(p.cids) > len(C) and p.cids[:len(C)] == C:
+            s = p.cids[len(C)]
+            op = next((x for x in cmds if not x.nested and s in x.cids), None)
+            if op is not None and op.prev_sep in ('&&', '||'):
+                lst = op
+        if lst is not None:
+            errs.append('STEPS line %d: $? reads an && / || list (line %d), whichever side ran last%s'
+                        % (c.line, lst.line, tail))
+            continue
+        if pipefail:
+            continue
+        piped = p.cids == C and p.prev_sep in ('|', '|&')
+        if not piped and p.words and all(jp.ASSIGN_RE.match(x) for x in p.words):
+            k = j - 1
+            run = []
+            while k >= 0 and cmds[k].nested:
+                run.append(cmds[k])
+                k -= 1
+            piped = any(x.prev_sep in ('|', '|&') for x in run) and \
+                not any(_pipefail_toggle(x) for x in run)
+        if piped:
+            errs.append('STEPS line %d: $? reads a pipeline (line %d) without set -o pipefail: the last '
+                        "stage's status (name the stage you mean: rc=${PIPESTATUS[N]} right after the "
+                        "pipeline; or set -o pipefail, which also fails producer | head on SIGPIPE)"
+                        % (c.line, p.line))
+    return errs
+
+
+def steps_rules(jp, p, steps, notes):
+    """Static rules on the lane's blocks (the rendered byte-compare covers the floor)."""
+    errs = []
+    for n, l in enumerate(notes + steps, 1):
+        if l.lstrip().startswith('#SBATCH'):
+            errs.append('a `#SBATCH` line inside NOTES/STEPS (sbatch ignores it after the first command)')
+        if '---- job-new:' in l:
+            errs.append('a job-new block marker inside NOTES/STEPS')
+        if 'NEXUS-JOB-FLOOR' in l:
+            errs.append('a floor header inside NOTES/STEPS')
+    src = '\n'.join(steps) + '\n'
+    try:
+        cmds = jp.parse(src)
+    except jp.LexError as e:
+        return errs + ['STEPS do not lex: %s' % e]
+    if not any(n == 'rc' and how != 'unset' for c in cmds for n, how in _bound_names(c)):
+        errs.append('STEPS never assigns rc (the END line reports it; `rc=$?` on the line right after the step)')
+    m2 = p['form'] == 'M2'
+    browsers = 0
+    for c in cmds:
+        w = c.words
+        if c.kw in ('for', 'case', 'select') or c.dbl or not w:
+            continue
+        if all(jp.ASSIGN_RE.match(x) for x in w):
+            continue
+        sw = jp.strip_wrappers(w)
+        if not sw:
+            continue
+        name = os.path.basename(sw[0])
+        if name in ('capped', 'browser') and not m2:
+            errs.append('STEPS line %d: `%s` exists only in an M2 job (this one is M1)' % (c.line, name))
+        if name == 'browser':
+            browsers += 1
+        if m2 and name in ('capped', 'browser') and (len(sw) < 2 or sw[1] != TIMEOUT_PROG):
+            # the wrapper is a floor function, so the step it runs is sw[1:]: it needs its own
+            # `timeout -k K N`, which the sizer then counts (#509 skeptic F2)
+            errs.append('STEPS line %d: `%s %s`: the step a %s wrapper runs must be `%s -k K N <cmd>`'
+                        % (c.line, name, ' '.join(sw[1:3]), name, TIMEOUT_PROG))
+        if not m2 or name in jp.QUICK or name in jp.BODY_READERS or name in FLOOR_FUNCS or \
+                name.startswith('__') or name in ('exit', '[', 'echo'):
+            continue
+        if c.words[0] == 'exec':
+            errs.append('STEPS line %d: `exec` in an M2 job leaves the capped wrapper' % c.line)
+        errs.append('STEPS line %d: step `%s` is not wrapped: in an M2 job every non-browser step runs as '
+                    '`capped <cmd>` (a HARD ulimit -v per step), the browser step as `browser <cmd>`' % (c.line, name))
+    if m2 and not browsers:
+        errs.append('an M2 job with no `browser` step: use M1')
+    if browsers > 0:
+        for c in cmds:
+            if c.words[:1] == ['browser'] and c.nested:
+                errs.append('STEPS line %d: `browser` inside $(...)' % c.line)
+    errs += command_word_rules(jp, p, cmds)
+    errs += rc_capture_rules(jp, cmds)
+    errs += bytecode_rules(cmds)
+    return errs
+
+
+# BYTECODE r1: the floor exports PYTHONDONTWRITEBYTECODE=1 (readonly) before STEPS; a step that strips the
+# environment (`env -i`, `env -`, `env -S`) must set it again, and python with -I/-E (which ignore every PYTHON*
+# variable) must carry -B. A python is a word whose basename is python, python3, python3.11, ... or "$VAR" for a
+# STEPS variable assigned such a path. Not seen: an interpreter under another name, a shebang that passes -I.
+BYTECODE_VAR = 'PYTHONDONTWRITEBYTECODE'
+PY_NAME_RE = re.compile(r'^python(\d+(\.\d+)*)?$')
+
+
+def _is_python_word(w, py_vars):
+    m = VAR_WORD_RE.match(w)
+    if m and (m.group(1) or m.group(2)) in py_vars:
+        return True
+    return bool(PY_NAME_RE.match(os.path.basename(w.strip('"\''))))
+
+
+def _python_flags(args):
+    """The single-letter options a python command line sets before its script, -c or -m."""
+    flags, i = set(), 0
+    while i < len(args):
+        a = args[i]
+        if a == '--' or a == '-' or not a.startswith('-'):
+            break
+        if a.startswith('--'):
+            i += 1
+            continue
+        for k, ch in enumerate(a[1:], 1):
+            if ch in 'cm':
+                return flags
+            if ch in 'WX':
+                if k == len(a) - 1:
+                    i += 1
+                break
+            flags.add(ch)
+        i += 1
+    return flags
+
+
+def bytecode_rules(cmds):
+    errs = []
+    py_vars = set()
+    for c in cmds:
+        if c.words and all(_ASSIGN(w) for w in c.words):
+            for w in c.words:
+                n, _, v = w.partition('=')
+                if PY_NAME_RE.match(os.path.basename(v.strip('"\''))):
+                    py_vars.add(n)
+    for c in cmds:
+        ws = list(c.words or [])
+        flags = set()
+        for i, w in enumerate(ws):
+            if _is_python_word(w, py_vars):
+                flags = _python_flags(ws[i + 1:])
+                if flags & {'I', 'E'} and 'B' not in flags:
+                    errs.append('STEPS line %d: `%s -%s` ignores %s (python -I/-E read no PYTHON* variable): add -B '
+                                '(BYTECODE r1)' % (c.line, w, 'I' if 'I' in flags else 'E', BYTECODE_VAR))
+        sets = (BYTECODE_VAR + '=1') in ws
+        for i, w in enumerate(ws):
+            if os.path.basename(w.strip('"\'')) != 'env':
+                continue
+            for a in ws[i + 1:]:
+                if a == '--' or not (a.startswith('-') or _ASSIGN(a)):
+                    break
+                if a.startswith('--'):
+                    strip = a in ('--ignore-environment',) or a.startswith('--split-string')
+                else:
+                    strip = a == '-' or bool(re.match(r'^-[^uCS]*[iS]', a))
+                if strip and not sets and 'B' not in flags:
+                    errs.append('STEPS line %d: `env %s` drops the environment, so the floor\'s %s=1 does not reach '
+                                'the step: set it in the same command or run python -B (BYTECODE r1)'
+                                % (c.line, a, BYTECODE_VAR))
+    return errs
+
+
+# Command words: in STEPS a command word is a literal absolute path, a builtin, a function, or "$VAR" (a name built
+# by expansion could call a sized function unseen). `eval`, `source` and `.` run text the parser cannot read.
+REFUSED_WORDS = {'eval', 'source', '.'}
+BUILTINS_OK = {'cd', 'echo', 'exit', 'export', 'false', 'true', 'printf', 'pwd', 'read', 'return', 'set',
+               'shift', 'test', '[', '[[', 'umask', 'unset', 'wait', 'ulimit', 'local', 'declare', 'readonly',
+               'let', 'getopts', 'kill', 'type', 'times', 'shopt', 'continue', 'break',
+               ':', 'trap', 'exec', 'typeset'}
+LIT_ABS_RE = re.compile(r'^/[A-Za-z0-9_./+-]+$')
+VAR_WORD_RE = re.compile(r'^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$')
+NAME_RE = re.compile(r'^[A-Za-z_]\w*$')
+
+
+def _ASSIGN(w):
+    return re.match(r'^[A-Za-z_]\w*(\[[^]]*\])?\+?=', w) is not None
+
+
+END_SIGS = {'EXIT', '0', 'TERM', 'SIGTERM', '15'}
+
+
+def _bound_names(c):
+    """Names a parsed command binds: assignment words, a for/select variable, declare-like assignments, unset."""
+    ws = list(c.words)
+    if c.kw in ('for', 'select') and len(ws) > 1:
+        return [(ws[1], c.kw)]
+    out = []
+    while ws and _ASSIGN(ws[0]):
+        out.append((ws[0].partition('=')[0].rstrip('+').split('[')[0], 'assignment'))
+        ws = ws[1:]
+    if ws[:1] == ['printf']:
+        for j, w in enumerate(ws[1:], 1):
+            if w == '-v' and j + 1 < len(ws):
+                out.append((ws[j + 1].split('[')[0], 'printf -v'))
+            elif w.startswith('-v') and len(w) > 2:
+                out.append((w[2:].split('[')[0], 'printf -v'))
+            elif w == '--' or not w.startswith('-'):
+                break
+    if ws[:1] == ['getopts'] and len(ws) > 2:
+        out.append((ws[2], 'getopts'))
+    if ws[:1] in (['mapfile'], ['readarray']):
+        out += [(w, ws[0]) for w in ws[1:] if NAME_RE.match(w)]
+    if ws[:1] and ws[0] in ('declare', 'typeset', 'local') and any(
+            w.startswith('-') and 'n' in w[1:] for w in ws[1:]):      # a nameref: its value is the bound name
+        out += [(w.partition('=')[2], 'nameref') for w in ws[1:] if '=' in w]
+    if ws[:1] and ws[0] in ('export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'read'):
+        for w in ws[1:]:
+            n = w.partition('=')[0].rstrip('+')
+            if NAME_RE.match(n) and ('=' in w or ws[0] in ('unset', 'read')):
+                out.append((n, ws[0]))
+    return out
+
+
+def command_word_rules(jp, p, cmds):
+    errs = []
+    spans = jp.function_spans(cmds)
+    for name, a, _ in spans:
+        if name in BASH_BUILTINS or name in BASH_KEYWORDS:
+            errs.append('STEPS line %d: a function named %r shadows a bash builtin or keyword the floor calls '
+                        'after STEPS (the END re-hash, `exit $rc`)' % (a, name))
+    seen_fn = set((n, a) for n, a, _ in spans)
+    for c in cmds:      # a one-line `name() { ...; }` the span finder may not list
+        if c.words and len(c.words) == 1 and c.next_sep == '(' and (c.words[0], c.line) not in seen_fn and \
+                (c.words[0] in BASH_BUILTINS or c.words[0] in BASH_KEYWORDS):
+            errs.append('STEPS line %d: a function named %r shadows a bash builtin or keyword the floor calls '
+                        'after STEPS (the END re-hash, `exit $rc`)' % (c.line, c.words[0]))
+    for c in cmds:
+        for n, how in _bound_names(c):
+            if n in FLOOR_VARS:
+                errs.append('STEPS line %d: unset of the floor variable %s' % (c.line, n) if how == 'unset' else
+                            'STEPS line %d: %s binds the floor variable %s (read it as $%s only)' % (c.line, how, n, n))
+        if 'end_rehash' in (c.words or []):
+            errs.append('STEPS name end_rehash (line %d), the floor\'s END re-hash (unset, redefined or called, it '
+                        'is not checked)' % c.line)
+        ws = list(c.words or [])
+        while ws and jp.ASSIGN_RE.match(ws[0]):
+            ws = ws[1:]
+        if ws and ws[0] in ('fin', 'end_job'):
+            errs.append('STEPS line %d: `%s` is a floor function (the END path), never called from STEPS' % (c.line, ws[0]))
+        if ws and ws[0] == 'unset' and any(w in FLOOR_FUNCS for w in ws[1:]):
+            errs.append('STEPS line %d: unset of the floor function %s' % (
+                c.line, ', '.join(sorted(w for w in ws[1:] if w in FLOOR_FUNCS))))
+    funcs = set(n for n, _, _ in spans) | set(FLOOR_FUNCS)
+
+    def word_ok(w):
+        if LIT_ABS_RE.match(w) or w in BUILTINS_OK or w in funcs or VAR_WORD_RE.match(w):
+            return None
+        return 'a command word built by expansion, or a bare program name a PATH or function could stand in for'
+
+    for c in cmds:
+        if c.kw in ('for', 'case', 'select') or c.dbl or not c.words:
+            continue
+        ws = list(c.words)
+        while ws and jp.ASSIGN_RE.match(ws[0]):
+            ws = ws[1:]
+        if not ws:
+            continue
+        name = ws[0]
+        if name in REFUSED_WORDS:
+            errs.append('STEPS line %d: `%s` is refused in STEPS (it runs text the checker cannot read)'
+                        % (c.line, name))
+            continue
+        if name == 'exec':
+            # sk2022 X1: `exec <cmd>` replaces the shell, so no EXIT trap runs and the program's rc becomes the
+            # job's; `exec <redirect>` can send the floor's own output away, or replace the job body on stdin.
+            errs.append('STEPS line %d: `exec` (in any form) replaces the shell or its output; the END re-hash '
+                        'then never runs or is never seen' % c.line)
+        if name == 'set' and any((w.startswith('-') and not w.startswith('--') and 'n' in w[1:]) or w == 'noexec'
+                                 for w in ws[1:]):
+            errs.append('STEPS line %d: `set -n` / `set -o noexec` stops the floor\'s own lines (the END re-hash)'
+                        % c.line)
+            continue
+        if name == 'trap' and any(w.upper() in END_SIGS for w in ws[1:]):
+            errs.append('STEPS line %d: a `trap` on EXIT or TERM would disarm the END re-hash' % c.line)
+            continue
+        words = [ws[0]]
+        if name in ('capped', 'browser') and len(ws) > 1:
+            words.append(ws[1])
+        sw = jp.strip_wrappers(ws)
+        if sw and sw[0] != ws[0]:
+            words.append(sw[0])            # the program `exec` (or env/nohup) runs is a command word too
+        k = jp.timeout_index(sw, set(), {})
+        if k is not None:
+            i = k + 1
+            while i < len(sw) and sw[i].startswith('-'):
+                i += 2 if sw[i] in ('-k', '--kill-after', '-s', '--signal') else 1
+            if i + 1 < len(sw):
+                words.append(sw[i + 1])
+        for w in words:
+            why = word_ok(w)
+            if why:
+                errs.append('STEPS line %d: command word %s: %s' % (c.line, w, why))
+    return errs
+
+
+# ───────────────────────────── parse an existing file ─────────────────────────────
+
+class Parsed(object):
+    pass
+
+
+def split_file(text):
+    """-> Parsed(version, params, notes, steps, header_line, notes_range, steps_range) or a reason."""
+    lines = text.split('\n')
+    if lines and lines[-1] == '':
+        lines = lines[:-1]
+    hdr = [(i, HEADER_RE.match(l)) for i, l in enumerate(lines) if l.startswith('# NEXUS-JOB-FLOOR ')]
+    if len(hdr) != 1 or not hdr[0][1]:
+        return 'not a job-new script: %d `# NEXUS-JOB-FLOOR <version> {json}` header line(s)' % len(hdr)
+    i, m = hdr[0]
+    try:
+        params = json.loads(m.group(2))
+    except ValueError as e:
+        return 'the floor header is not JSON: %s' % e
+    out = Parsed()
+    out.version, out.params, out.lines = m.group(1), params, lines
+    for b, e, key in ((NOTES_BEGIN, NOTES_END, 'notes'), (STEPS_BEGIN, STEPS_END, 'steps')):
+        if lines.count(b) != 1 or lines.count(e) != 1:
+            return 'block markers: %s x%d, %s x%d (exactly one each)' % (b, lines.count(b), e, lines.count(e))
+        bi, ei = lines.index(b), lines.index(e)
+        if ei < bi:
+            return 'the %s end marker precedes its begin' % key
+        setattr(out, key, lines[bi + 1:ei])
+        setattr(out, key + '_range', (bi + 2, ei))      # 1-based line numbers of the block's content
+    return out
+
+
+PARAM_KEYS = {'version', 'name', 'partition', 'cpus', 'mem', 'jobdir', 'script', 'nexus', 'state', 'exclude',
+              'form', 'cap_kb', 'cap_need', 'rss_mb', 'm2_reason', 't_outer', 'allow', 'unset', 'family', 'pins', 'precap'}
+# Present only when used, so an M1 header written before it existed still verifies byte for byte.
+OPTIONAL_KEYS = {'python', 'gres'}
+GPU_PARTITIONS = {'gpu'}   # why: #2103 a --gres job must target a GPU partition; gpu is the only one here (hpc.partitions)
+GRES_RE = re.compile(r'^[a-z0-9_]+(:[A-Za-z0-9_.-]+)?(:[0-9]+)?$')
+
+
+def version_errs(v):
+    if v == 'v1':
+        return ['floor v1 has no witness and no END re-hash (JOB-PINNED-CODE r1, C-V6 r1): regenerate this '
+                'job with `ng job-new new` (floor v4)']
+    if v == 'v2':
+        return ['floor v2 does not export PYTHONDONTWRITEBYTECODE=1 (BYTECODE r1: a job\'s python writes '
+                '__pycache__ into a shared venv): regenerate this job with `ng job-new new` (floor v4)']
+    if v == 'v3':
+        return ['floor v3 is retired (#2089 outer hash, no netfb-plant file, fin on every exit): regenerate this job '
+                'with `ng job-new new` (floor v4)']
+    return ['floor version %r is not one this job-new renders (%s)' % (v, ', '.join(VERSIONS))]
+
+
+def param_rules(p, conf):
+    errs = []
+    if 'version' in p and p['version'] != 'v4':     # an older header has an older key set: say regenerate, not "missing"
+        return version_errs(p['version'])
+    missing = sorted(PARAM_KEYS - set(p))
+    extra = sorted(set(p) - PARAM_KEYS - OPTIONAL_KEYS)
+    if missing or extra:
+        return ['header params: missing %s, unknown %s' % (missing or '-', extra or '-')]
+    if p['form'] not in ('M1', 'M2'):
+        errs.append('memory form %r is not M1 or M2' % p['form'])
+    for k in ('script', 'jobdir', 'nexus', 'state'):
+        if not isinstance(p[k], str) or not p[k].startswith('/') or os.path.normpath(p[k]) != p[k]:
+            errs.append('%s %r is not a normalised absolute path' % (k, p[k]))
+        elif not PATH_OK_RE.match(p[k]):
+            # The paths are rendered into shell lines (pins, NETFB_*, the re-exec): an allowlist,
+            # so no metacharacter can reach a line that runs before any refusal (skeptic F4).
+            errs.append('%s %r: path characters are limited to [A-Za-z0-9_./-]' % (k, p[k]))
+    # The floor's helpers (env assert, watchdog, net-fallback control) are loaded from `nexus`, and
+    # the real log is found under `state`. Pins prove those files are UNCHANGED, not where they came
+    # from, so both are fixed by the checker, never chosen by the lane (skeptic F1).
+    own = os.path.dirname(HERE)
+    if isinstance(p['nexus'], str) and p['nexus'] != own:
+        errs.append('nexus %r is not this job-new\'s own root %s: the floor\'s helpers must be the checker\'s '
+                    'own copies' % (p['nexus'], own))
+    want_state = state_dir(conf)
+    if want_state is None:
+        errs.append('cannot establish the sandbox state dir (no `sandbox_state_dir` in the config, no '
+                    '$SANDBOX_PROJECT_DIR): the net-fallback log path cannot be checked')
+    elif isinstance(p['state'], str) and p['state'] != want_state:
+        errs.append('state %r is not the configured sandbox state dir %s' % (p['state'], want_state))
+    if isinstance(p['script'], str) and isinstance(p['jobdir'], str) and \
+            os.path.dirname(p['script']) != p['jobdir']:
+        errs.append('the script %s is not in the job dir %s' % (p['script'], p['jobdir']))
+    for k in ('name', 'partition', 'mem', 'cap_need', 'm2_reason'):
+        v = p[k]
+        if v is not None and (not isinstance(v, str) or re.search(r'[\n\r#]', v) or
+                              (k in ('name', 'partition', 'mem') and not re.match(r'^[A-Za-z0-9_.-]+$', v))):
+            errs.append('%s %r: one line, no `#`%s' % (k, v, '; [A-Za-z0-9_.-] only' if k != 'cap_need' else ''))
+    mk = mem_kib(p['mem']) if isinstance(p['mem'], str) else None
+    if mk is None:
+        errs.append('--mem %r is not N[K|M|G|T]' % p['mem'])
+    if not isinstance(p['cap_kb'], int) or p['cap_kb'] <= 0:
+        errs.append('cap_kb %r is not a positive integer' % p['cap_kb'])
+    else:
+        if p['cap_kb'] != CAP_KB and not p['cap_need']:
+            errs.append('ulimit -v %d is not the floor %d: give --cap-need (the measured need)' % (p['cap_kb'], CAP_KB))
+        if mk is not None and mk < p['cap_kb']:
+            errs.append('--mem %s (%d KiB) < the cap ulimit -v %d' % (p['mem'], mk, p['cap_kb']))
+    if p['form'] == 'M2':
+        if not p['m2_reason']:
+            errs.append('M2 without --m2-reason (the header reason line)')
+        if not isinstance(p['rss_mb'], int) or p['rss_mb'] <= 0:
+            errs.append('M2 without a positive --rss-mb')
+        elif mk is not None and p['rss_mb'] * 1024 > mk:
+            errs.append('--rss-mb %d MB is above --mem %s' % (p['rss_mb'], p['mem']))
+        errs += python_rules(p.get('python'), conf)
+    elif p['rss_mb'] is not None or p['m2_reason'] is not None or 'python' in p:
+        errs.append('rss_mb / m2_reason / python are M2 parameters; this job is M1')
+    if p['precap'] not in (True, False):
+        errs.append('precap %r is not true/false' % (p['precap'],))
+    elif p['precap'] and (p['name'] != SUITE_JOB_NAME or p['form'] != 'M1'):
+        errs.append('the pre-cap probe is allowed only in the M1 job named %s (the template\'s own suite job)'
+                    % SUITE_JOB_NAME)
+    if not isinstance(p['cpus'], int) or p['cpus'] < 1:
+        errs.append('cpus %r' % p['cpus'])
+    if 'gres' in p:     # why: #2103 present only when used, so older headers stay valid
+        if not isinstance(p['gres'], str) or not GRES_RE.match(p['gres']):
+            errs.append('--gres %r is not NAME[:TYPE][:COUNT] (e.g. gpu:1)' % (p['gres'],))
+        elif p['partition'] not in GPU_PARTITIONS:
+            errs.append('--gres %s needs a GPU partition (%s), not %s' % (p['gres'], ', '.join(sorted(GPU_PARTITIONS)), p['partition']))
+    for a in p['allow']:
+        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', a):
+            errs.append('--allow %r is not a variable name' % a)
+    for u in p['unset']:     # why: #2080 strip a variable before the env assert; the floor's own names stay
+        if not isinstance(u, str) or not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', u) or u in FLOOR_VARS or \
+                u == 'PYTHONDONTWRITEBYTECODE':
+            errs.append('--unset %r is not a variable name the floor leaves alone' % (u,))
+    if not isinstance(p['exclude'], list) or not all(isinstance(n, str) and re.match(r'^[A-Za-z0-9_.-]+$', n)
+                                                      for n in p['exclude']):
+        errs.append('exclude %r: node names are [A-Za-z0-9_.-]' % (p['exclude'],))
+    f = p['family']
+    if f is not None:
+        if set(f) != {'manifest', 'member'} or not re.match(r'^[A-Za-z0-9_.-]+$', str(f.get('member'))) or \
+                not str(f.get('manifest', '')).startswith('/') or not PATH_OK_RE.match(str(f.get('manifest'))):
+            errs.append('family %r: {manifest: /abs, member: [A-Za-z0-9_.-]+}' % (f,))
+    if not errs:
+        want = set(['/usr/bin/sha256sum'] + pin_paths(p))
+        if not isinstance(p['pins'], dict) or set(p['pins']) != want or \
+                not all(re.match(r'^[0-9a-f]{64}$', str(h)) for h in p['pins'].values()):
+            errs.append('pins %s: the template pins exactly %s, each by a sha256' % (sorted(p['pins']), sorted(want)))
+    return errs
+
+
+def load_conf(jp, path, required):
+    try:
+        return jp.load_config(path)
+    except jp.PrecheckError as e:
+        if required:
+            raise
+        return None
+
+
+class Result(object):
+    def __init__(self):
+        self.fails, self.info, self.floor_lines = [], {}, set()
+        self.parsed = None
+
+
+def relocated_target_rule(S, want_sha):
+    """None iff S (the path a relocated copy's outer line re-execs) is, at this moment, a regular file
+    with ONE link whose sha256 is want_sha; else why not. One descriptor, O_NOFOLLOW (a final-component
+    symlink is refused, never read through) and O_NONBLOCK (a FIFO cannot hang the check); the type,
+    the link count and the bytes are all of that descriptor's inode. LIMIT: this is a check at precheck
+    time; S changed after it (before submit, or while the job is queued) is not seen here."""
+    try:
+        lst = os.lstat(S)
+    except OSError as e:
+        return 'it is absent or unreadable (%s)' % (e.strerror or e)
+    if stat.S_ISLNK(lst.st_mode):
+        return 'it is a symlink (never read through)'
+    try:
+        fd = os.open(S, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        return 'it cannot be opened without following a link (%s)' % (e.strerror or e)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return 'it is not a regular file'
+        if st.st_nlink != 1:
+            return ('it has %d hard links (its bytes can change through a name this check does not see)'
+                    % st.st_nlink)
+        h = hashlib.sha256()
+        for chunk in iter(lambda: os.read(fd, 1 << 20), b''):
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    if h.hexdigest() != want_sha:
+        return 'its sha256 %s is not this file\'s %s' % (h.hexdigest(), want_sha)
+    return None
+
+
+def check_text(text, script_path, conf, pin_check=True, jp=None, self_path=True):
+    """The --check verdict for one script's text. job-precheck calls this too.
+    self_path=False (job-precheck, #2075): a file at another path than its header names is not
+    a FAIL here but recorded in r.info['relocated']. Every CONTENT check still runs: the header
+    params, the byte-for-byte render, the witness of THIS sha in the header's job dir, the job
+    dir rules and the pins. And the header's path S itself must hold THESE bytes (F1,
+    relocated_target_rule): the outer line re-execs S, never the copy, so the copy's verdict is
+    worth nothing unless S is the same file content at check time."""
+    jp = jp or precheck_module()
+    r = Result()
+    sp = split_file(text)
+    if isinstance(sp, str):
+        r.fails.append(sp)
+        return r
+    r.parsed = sp
+    p = sp.params
+    if sp.version != p.get('version'):
+        r.fails.append('header version %s != params version %s' % (sp.version, p.get('version')))
+        return r
+    errs = param_rules(p, conf)
+    if errs:
+        r.fails += errs
+        return r
+    relocated = None
+    if script_path is not None and os.path.normpath(os.path.abspath(script_path)) != p['script']:
+        if self_path:
+            r.fails.append('this file is %s but its header names %s (the self-path check would refuse)'
+                           % (os.path.abspath(script_path), p['script']))
+        else:
+            relocated = os.path.normpath(os.path.abspath(script_path))
+    overhead = conf['time_margin_seconds'] if conf else OVERHEAD_DEFAULT_S
+    sizing, serrs = compute_sizing(jp, p, sp.notes, sp.steps, overhead)
+    r.fails += serrs
+    if sizing is None:          # STEPS do not lex: nothing below can be read
+        return r
+    r.fails += steps_rules(jp, p, sp.steps, sp.notes)
+    want = render(p, sp.notes, sp.steps, sizing)
+    if want != text:
+        wl, hl = want.split('\n'), text.split('\n')
+        n = next((i for i in range(min(len(wl), len(hl))) if wl[i] != hl[i]), min(len(wl), len(hl)))
+        r.fails.append('line %d differs from the %s template (+ the current sizing): have %r, template %r'
+                       % (n + 1, sp.version, (hl[n] if n < len(hl) else '<EOF>')[:160],
+                          (wl[n] if n < len(wl) else '<EOF>')[:160]))
+    if len(want.encode('utf-8', 'surrogateescape')) > SCRIPT_MAX_BYTES:
+        r.fails.append(SIZE_MSG % len(want.encode('utf-8', 'surrogateescape')))
+    text_sha = hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()
+    if script_path is not None:
+        # JOB-PINNED-CODE r1: the job dir holds only the script, and the witness for THIS sha exists
+        r.fails += jobdir_rules(p)
+        w = witness_path(p, text_sha)
+        try:
+            wst = os.lstat(w)
+        except OSError:
+            r.fails.append('no witness %s for this file\'s sha256 (the job would refuse at START): regenerate it with '
+                           '`ng job-new new`' % w)
+        else:
+            if not stat.S_ISREG(wst.st_mode) or stat.S_IMODE(wst.st_mode) != 0o444 or sha256(w) != text_sha:
+                r.fails.append('the witness %s is not a regular 0444 copy of this file' % w)
+    if relocated:
+        # #2075 F1 (skeptic nc-precheck-bc-sk): the outer line `exec timeout ... /bin/bash -p <S>` runs the
+        # file at the HEADER's path S, never this copy, and every in-job self-check after it lives in S's
+        # own bytes. So a stand-in verifies only if S holds THESE bytes: a regular file, one link, the same
+        # sha256, read from ONE descriptor opened without following a symlink (no lstat-then-open race).
+        why = relocated_target_rule(p['script'], text_sha)
+        if why:
+            r.fails.append('the job re-execs %s (its header\'s path), not this copy at %s, and %s: a stand-in '
+                           'verifies only while that file holds these bytes' % (p['script'], relocated, why))
+    unchecked = []
+    if pin_check:
+        for path, h in [('/usr/bin/sha256sum', p['pins']['/usr/bin/sha256sum'])] + pin_list(p):
+            try:
+                size = os.stat(path).st_size
+                if size > PIN_MAX_BYTES:      # #2130: never read a GB-class file in a session; the in-job `pin` decides
+                    unchecked.append((path, size))
+                    continue
+                got = sha256(path)
+            except OSError as e:
+                r.fails.append('pin %s: unreadable here (%s)' % (path, e.strerror or e))
+                continue
+            if got != h:
+                r.fails.append('pin %s is stale: now %s, header %s (the job would refuse; regenerate)' % (path, got, h))
+    nb, ne = sp.notes_range
+    sb, se = sp.steps_range
+    r.floor_lines = set(n for n in range(1, len(sp.lines) + 1) if not (nb <= n <= ne or sb <= n <= se))
+    r.info = {'version': sp.version, 'form': p['form'], 'bound': sizing['bound'], 't_outer': sizing['t_outer'],
+              'time_s': sizing['time_s'], 'steps_range': sp.steps_range, 'steps': sp.steps, 'params': p,
+              'sha': text_sha, 'rows': sizing['rows'], 'relocated': relocated, 'unchecked': unchecked}
+    return r
+
+
+# ───────────────────────────── CLI ─────────────────────────────
+
+def opt(args, name, default=None, many=False):
+    vals = []
+    while name in args:
+        i = args.index(name)
+        if i + 1 >= len(args):
+            raise Usage('%s needs a value' % name)
+        vals.append(args[i + 1])
+        del args[i:i + 2]
+    if many:
+        return vals
+    if len(vals) > 1:
+        raise Usage('%s given twice' % name)
+    return vals[0] if vals else default
+
+
+def flag(args, name):
+    if name in args:
+        args.remove(name)
+        return True
+    return False
+
+
+def read_block(path, what):
+    with open(path, encoding='utf-8') as f:
+        t = f.read()
+    if '\r' in t or '\0' in t:
+        raise Usage('%s %s has CR or NUL bytes' % (what, path))
+    t = t[:-1] if t.endswith('\n') else t
+    return t.split('\n') if t else []
+
+
+def cmd_new(args):
+    jp = precheck_module()
+    out = opt(args, '--out')
+    name = opt(args, '--name')
+    steps_f = opt(args, '--steps')
+    notes_f = opt(args, '--notes')
+    if not (out and name and steps_f):
+        raise Usage('new needs --out, --name and --steps')
+    out = os.path.normpath(out)
+    if not out.startswith('/'):
+        raise Usage('--out must be absolute (the job checks $0 against it)')
+    rev = flag(args, '--rev')
+    if rev:
+        if '--force' in args:
+            raise Usage('--rev and --force exclude each other (--rev never touches an existing dir)')
+        if '--family-manifest' in args:
+            raise Usage('--rev does not apply to a family member: re-issue it as a new manifest version')
+        out = os.path.join(next_rev_dir(os.path.dirname(out)), os.path.basename(out))
+    why = jobdir_parent_rule(os.path.dirname(out))      # before any dir is made (the --rev one included)
+    if why:
+        print('JOB-NEW FAIL %s' % why)
+        return EXIT_FAIL
+    # Both default to (and must equal) what the checker fixes: this job-new's own root, and the
+    # configured sandbox state dir (skeptic F1). The options remain for explicitness only.
+    nexus = os.path.normpath(opt(args, '--nexus-root') or os.path.dirname(HERE))
+    state_opt = opt(args, '--state-dir')
+    form = opt(args, '--form', 'M1')
+    fam_m, fam_member = opt(args, '--family-manifest'), opt(args, '--member')
+    if bool(fam_m) != bool(fam_member):
+        raise Usage('--family-manifest and --member go together')
+    t_outer = opt(args, '--t-outer')
+    rss = opt(args, '--rss-mb')
+    p = {'version': 'v4', 'name': name, 'partition': opt(args, '--partition', 'compute'),
+         'cpus': int(opt(args, '--cpus', '1')), 'mem': opt(args, '--mem', '4G'),
+         'jobdir': os.path.dirname(out), 'script': out, 'nexus': nexus, 'state': None, 'exclude': None,
+         'form': form, 'cap_kb': int(opt(args, '--cap-kb', str(CAP_KB))), 'cap_need': opt(args, '--cap-need'),
+         'rss_mb': int(rss) if rss else None, 'm2_reason': opt(args, '--m2-reason'),
+         't_outer': int(t_outer) if t_outer else None,
+         'allow': opt(args, '--allow', many=True),
+         'family': {'manifest': os.path.normpath(fam_m), 'member': fam_member} if fam_m else None,
+         'pins': {}, 'precap': flag(args, '--precap-probe')}
+    p['unset'] = DEFAULT_UNSET + [u for u in opt(args, '--unset', many=True) if u not in DEFAULT_UNSET]
+    gres = opt(args, '--gres')
+    if gres is not None:
+        p['gres'] = gres
+    py = opt(args, '--python')
+    if py is not None or form == 'M2':
+        p['python'] = py
+    force = flag(args, '--force')
+    cpath = conf_path(opt(args, '--config'))
+    if args:
+        raise Usage('unknown arguments: %s' % ' '.join(args))
+    conf = jp.load_config(cpath)
+    p['state'] = os.path.normpath(state_opt) if state_opt else state_dir(conf)
+    p['exclude'] = list(conf['exclude_nodes'])
+    for path in ['/usr/bin/sha256sum'] + pin_paths(p):
+        if isinstance(path, str) and os.path.isfile(path):     # a missing --python: param_rules says why
+            p['pins'][path] = sha256(path)
+    errs = param_rules(p, conf)
+    steps = read_block(steps_f, '--steps')
+    notes = read_block(notes_f, '--notes') if notes_f else []
+    if errs:
+        for e in errs:
+            print('JOB-NEW FAIL %s' % e)
+        return EXIT_FAIL
+    sizing, serrs = compute_sizing(jp, p, notes, steps, conf['time_margin_seconds'])
+    errs = serrs + (steps_rules(jp, p, steps, notes) if sizing is not None else [])
+    if errs:
+        for e in errs:
+            print('JOB-NEW FAIL %s' % e)
+        return EXIT_FAIL
+    text = render(p, notes, steps, sizing)
+    if len(text.encode('utf-8', 'surrogateescape')) > SCRIPT_MAX_BYTES:
+        print('JOB-NEW FAIL ' + SIZE_MSG % len(text.encode('utf-8', 'surrogateescape')))
+        return EXIT_FAIL
+    if rev:
+        try:
+            os.mkdir(p['jobdir'])           # exclusive: a rev dir someone made meanwhile is never reused
+        except OSError as e:
+            print('JOB-NEW FAIL --rev: cannot create the new job dir %s (%s): run it again for the next one'
+                  % (p['jobdir'], e.strerror or e))
+            return EXIT_FAIL
+        print('JOB-NEW REV %s (the next free revision; no existing dir was touched)' % p['jobdir'])
+    errs = jobdir_rules(p)
+    if errs:
+        for e in errs:
+            print('JOB-NEW FAIL %s' % e)
+        return EXIT_FAIL
+    if os.path.lexists(out):
+        if not force:
+            print('JOB-NEW FAIL %s exists: `--rev` writes the next free %s-r<N>/ beside its job dir and touches '
+                  'nothing in it (a new version of a noticed job gets a new name)' % (out, rev_stem(p['jobdir'])))
+            return EXIT_FAIL
+        recs = run_records(p['jobdir'])
+        if recs:
+            print('JOB-NEW FAIL --force: the job dir %s holds run records (%s): --force never stands in for '
+                  'deleting them; use --rev' % (p['jobdir'], ', '.join(recs[:8]) + (' (+%d more)' % (len(recs) - 8)
+                                                                               if len(recs) > 8 else '')))
+            return EXIT_FAIL
+        os.chmod(out, 0o644)
+    tmp = out + '.job-new.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(tmp, 0o555)
+    os.rename(tmp, out)
+    werr = write_witness(p, text, sha256(out))
+    if werr:
+        print('JOB-NEW FAIL %s' % werr)
+        return EXIT_FAIL
+    r = check_text(text, out, conf, pin_check=True, jp=jp)
+    for e in r.fails:
+        print('JOB-NEW FAIL (self-check) %s' % e)
+    if r.fails:
+        return EXIT_ERROR
+    h = sha256(out)
+    for path, size in r.info['unchecked']:
+        print('  pins=NOT-CHECKED %s %d' % (path, size))
+    print('  bound %d s; T_OUTER %d s; --time %s' % (sizing['bound'], sizing['t_outer'], hms(sizing['time_s'])))
+    if p['family']:
+        print('  submit: sbatch --parsable %s <sha256 of %s>' % (out, p['family']['manifest']))
+    else:
+        print('  submit: sbatch --parsable %s %s' % (out, h))
+    print('  witness: %s (0444)' % witness_path(p, h))
+    print('JOB-NEW WROTE %s sha256=%s floor=%s form=%s' % (out, h, p['version'], form))
+    return EXIT_PASS
+
+
+def cmd_check(path, args):
+    jp = precheck_module()
+    cpath = conf_path(opt(args, '--config'))
+    no_pin = flag(args, '--no-pin-check')
+    if args:
+        raise Usage('unknown arguments: %s' % ' '.join(args))
+    conf = jp.load_config(cpath)
+    with open(path, 'rb') as f:
+        text = f.read().decode('utf-8', 'surrogateescape')
+    r = check_text(text, path, conf, pin_check=not no_pin, jp=jp)
+    for e in r.fails:
+        print('JOB-NEW FAIL %s' % e)
+    if r.fails:
+        return EXIT_FAIL
+    i = r.info
+    print('  form %s; bound %d s; T_OUTER %d s; --time %s' % (i['form'], i['bound'], i['t_outer'], hms(i['time_s'])))
+    for path, size in i['unchecked']:
+        print('  pins=NOT-CHECKED %s %d' % (path, size))
+    print('JOB-NEW PASS floor=%s sha=%s%s' % (i['version'], i['sha'], ' pins=NOT-CHECKED' if no_pin else ''))
+    return EXIT_PASS
+
+
+MANIFEST_COLS = ['member', 'sha256', 'script', 'argv', 'after', 'bound', 't_outer', 'time_s']
+
+
+def cmd_manifest(args):
+    jp = precheck_module()
+    out = opt(args, '--out')
+    fam = opt(args, '--family')
+    cpath = conf_path(opt(args, '--config'))
+    if not (out and fam) or not args:
+        raise Usage('manifest needs --out, --family and <member>=<script>[@after,...] ...')
+    out = os.path.normpath(out)
+    conf = jp.load_config(cpath)
+    rows, errs, seen = [], [], []
+    for a in args:
+        m = re.match(r'^([A-Za-z0-9_.-]+)=(/[^@]+)(?:@([A-Za-z0-9_.,-]+))?$', a)
+        if not m:
+            raise Usage('member %r: <member>=</abs/script>[@after,...]' % a)
+        member, script, after = m.group(1), os.path.normpath(m.group(2)), m.group(3)
+        with open(script, 'rb') as f:
+            text = f.read().decode('utf-8', 'surrogateescape')
+        r = check_text(text, script, conf, jp=jp)
+        errs += ['%s: %s' % (member, e) for e in r.fails]
+        if r.fails:
+            continue
+        fp = r.info['params']['family']
+        if not fp or fp['member'] != member or fp['manifest'] != out:
+            errs.append('%s: its header family %r is not {manifest: %s, member: %s}' % (member, fp, out, member))
+        deps = after.split(',') if after else []
+        for d in deps:
+            if d not in seen:
+                errs.append('%s: after %s, which is not an earlier member' % (member, d))
+        if member in seen:
+            errs.append('member %s twice' % member)
+        seen.append(member)
+        rows.append([member, r.info['sha'], script, 'MANIFEST_SHA256', ','.join(deps) or '-',
+                     str(r.info['bound']), str(r.info['t_outer']), str(r.info['time_s'])])
+    if errs:
+        for e in errs:
+            print('JOB-NEW FAIL %s' % e)
+        return EXIT_FAIL
+    if os.path.lexists(out):
+        print('JOB-NEW FAIL %s exists: a re-issued member is a NEW family version (new file)' % out)
+        return EXIT_FAIL
+    body = '# NEXUS-JOB-FAMILY v1 family=%s members=%d (argv 1 of every member = this file\'s sha256; submit in row order)\n' \
+        % (fam, len(rows))
+    body += '# ' + '\t'.join(MANIFEST_COLS) + '\n' + ''.join('\t'.join(r) + '\n' for r in rows)
+    tmp = out + '.job-new.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(body)
+    os.chmod(tmp, 0o444)
+    os.rename(tmp, out)
+    print('JOB-NEW MANIFEST %s sha256=%s members=%d' % (out, sha256(out), len(rows)))
+    return EXIT_PASS
+
+
+def cmd_check_manifest(path, args):
+    jp = precheck_module()
+    cpath = conf_path(opt(args, '--config'))
+    no_pin = flag(args, '--no-pin-check')
+    if args:
+        raise Usage('unknown arguments: %s' % ' '.join(args))
+    conf = jp.load_config(cpath)
+    errs = []
+    path = os.path.normpath(os.path.abspath(path))
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if not stat.S_ISREG(os.lstat(path).st_mode) or mode != 0o444:
+        errs.append('%s is not a regular file of mode 0444 (mode %o): every member refuses it' % (path, mode))
+    with open(path, encoding='utf-8') as f:
+        lines = f.read().split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    if not lines or not lines[0].startswith('# NEXUS-JOB-FAMILY v1 ') or len(lines) < 2 or \
+            lines[1] != '# ' + '\t'.join(MANIFEST_COLS):
+        errs.append('not a v1 family manifest (header lines)')
+        lines = []
+    seen = []
+    for n, l in enumerate(lines[2:], 3):
+        c = l.split('\t')
+        if len(c) != len(MANIFEST_COLS):
+            errs.append('row %d has %d columns, not %d' % (n, len(c), len(MANIFEST_COLS)))
+            continue
+        member, h, script, argv, after = c[:5]
+        if member in seen:
+            errs.append('row %d: member %s twice (the in-job lookup needs exactly one row)' % (n, member))
+        for d in ([] if after == '-' else after.split(',')):
+            if d not in seen:
+                errs.append('row %d: after %s, not an earlier member' % (n, d))
+        seen.append(member)
+        if argv != 'MANIFEST_SHA256':
+            errs.append('row %d: argv %r (members take the manifest sha256)' % (n, argv))
+        try:
+            with open(script, 'rb') as f:
+                text = f.read().decode('utf-8', 'surrogateescape')
+        except OSError as e:
+            errs.append('row %d: %s unreadable: %s' % (n, script, e.strerror))
+            continue
+        r = check_text(text, script, conf, pin_check=not no_pin, jp=jp)
+        errs += ['row %d (%s): %s' % (n, member, e) for e in r.fails]
+        if r.fails:
+            continue
+        if r.info['sha'] != h:
+            errs.append('row %d: %s sha256 is %s, the row says %s' % (n, script, r.info['sha'], h))
+        fp = r.info['params']['family']
+        if not fp or fp['member'] != member or fp['manifest'] != path:
+            errs.append('row %d: %s header family %r is not {manifest: %s, member: %s}' % (n, script, fp, path, member))
+        if c[5:] != [str(r.info['bound']), str(r.info['t_outer']), str(r.info['time_s'])]:
+            errs.append('row %d: sizing %s != the script\'s %d/%d/%d' % (n, c[5:], r.info['bound'], r.info['t_outer'],
+                                                                         r.info['time_s']))
+    for e in errs:
+        print('JOB-NEW FAIL %s' % e)
+    if errs:
+        return EXIT_FAIL
+    print('JOB-NEW MANIFEST PASS %s sha256=%s members=%d' % (path, sha256(path), len(seen)))
+    return EXIT_PASS
+
+
+REHASH_OK_RE = re.compile(r'^REHASH END OK script=witness=START sha=([0-9a-f]{64}) rc=(\d+)$')
+
+
+def end_verdict(text, exit_code, want_sha=None):
+    """(valid, why) by the decision rule (sk2022 N1): Slurm exit != 17, exactly one line starting with
+    `REHASH END`, it is the OK form, its rc equals the exit code, and (if given) its sha is the pinned one."""
+    m = re.match(r'^(\d+)(?::(\d+))?$', str(exit_code).strip())
+    if not m:
+        return False, 'exit code %r is not N or N:SIG' % (exit_code,)
+    code, sig = int(m.group(1)), int(m.group(2) or 0)
+    if sig:
+        return False, 'the job ended by signal %d (no trap can have run): not verified' % sig
+    if code == EXIT_INVALID:
+        return False, 'Slurm exit code %d is the INVALID code (or a STEPS rc of %d): not verified' % (code, code)
+    lines = [l for l in text.split('\n') if l.startswith('REHASH END ')]
+    if len(lines) != 1:
+        return False, '%d line(s) start with REHASH END (exactly one; a step can print a forged one)' % len(lines)
+    ok = REHASH_OK_RE.match(lines[0].rstrip('\r'))
+    if not ok:
+        return False, 'the REHASH END line is not the OK form: %r' % lines[0][:160]
+    if int(ok.group(2)) != code:
+        return False, 'the line says rc=%s, Slurm says %d (a forged or stale line)' % (ok.group(2), code)
+    if want_sha and ok.group(1) != want_sha:
+        return False, 'the line\'s sha %s is not the pinned %s' % (ok.group(1), want_sha)
+    return True, 'sha=%s rc=%d' % (ok.group(1), code)
+
+
+def cmd_end_verdict(path, args):
+    code = opt(args, '--exit')
+    want = opt(args, '--sha')
+    if code is None:
+        raise Usage('--end-verdict needs --exit <slurm ExitCode>')
+    if want is not None and not re.match(r'^[0-9a-f]{64}$', want):
+        raise Usage('--sha needs 64 lowercase hex')
+    if args:
+        raise Usage('unknown arguments: %s' % ' '.join(args))
+    with open(path, 'rb') as f:
+        text = f.read().decode('utf-8', 'replace')
+    valid, why = end_verdict(text, code, want)
+    print('JOB-NEW END %s %s' % ('VALID' if valid else 'INVALID', why))
+    return EXIT_PASS if valid else EXIT_FAIL
+
+
+USAGE = ('usage: ng job-new new --out </abs/run.sbatch> --name <job-name> --steps <file> [--notes <file>] '
+         '[--mem 4G] [--cpus 1] [--partition compute] [--gres gpu:1] [--form M1|M2] [--cap-kb N --cap-need TEXT] '
+         '[--rss-mb N --m2-reason TEXT --python /abs/nlink-1/python] [--t-outer S] [--allow NAME]... [--unset NAME]... [--family-manifest </abs/m.tsv> '
+         '--member ID] [--nexus-root DIR] [--state-dir DIR] [--config PATH] [--rev | --force] [--precap-probe]\n'
+         '       ng job-new --check <script> [--config PATH] [--no-pin-check]\n'
+         '       ng job-new manifest --out </abs/m.tsv> --family NAME <member>=</abs/script>[@after,...] ...\n'
+         '       ng job-new --check-manifest <m.tsv> [--config PATH] [--no-pin-check]\n'
+         '       ng job-new --end-verdict <slurm log> --exit <N|N:SIG> [--sha <64 hex>]')
+
+
+def main(argv):
+    args = list(argv)
+    try:
+        if not args or args[0] in ('-h', '--help'):
+            print(USAGE, file=sys.stderr if not args else sys.stdout)
+            return EXIT_USAGE if not args else EXIT_PASS
+        if args[0] == 'new':
+            return cmd_new(args[1:])
+        if args[0] == 'manifest':
+            return cmd_manifest(args[1:])
+        if args[0] == '--end-verdict':
+            if len(args) < 2:
+                raise Usage('--end-verdict needs a log path')
+            return cmd_end_verdict(args[1], args[2:])
+        if args[0] in ('--check', '--check-manifest'):
+            if len(args) < 2:
+                raise Usage('%s needs a path' % args[0])
+            return (cmd_check if args[0] == '--check' else cmd_check_manifest)(args[1], args[2:])
+        raise Usage('unknown subcommand %r' % args[0])
+    except Usage as e:
+        print('job-new: %s\n%s' % (e, USAGE), file=sys.stderr)
+        return EXIT_USAGE
+    except ValueError as e:
+        print('JOB-NEW ERROR %s' % e)
+        return EXIT_ERROR
+    except Exception as e:      # never a PASS line, never exit 1
+        print('JOB-NEW ERROR %s: %s' % (type(e).__name__, e))
+        return EXIT_ERROR
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

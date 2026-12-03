@@ -59,7 +59,7 @@ trap 'rm -rf "$TMP"' EXIT
 python3 - "$WF" "$TMP" <<'PY' || { echo "FAIL: could not extract steps from the workflow" >&2; exit 1; }
 import sys, yaml, pathlib
 wf, out = sys.argv[1], pathlib.Path(sys.argv[2])
-doc = yaml.safe_load(open(wf))
+doc = yaml.safe_load(open(wf, "rb"))
 steps = doc["jobs"]["slow-band"]["steps"]
 band = [s for s in steps if s.get("id") == "band"]
 assert len(band) == 1, f"expected exactly one step with id: band, got {len(band)}"

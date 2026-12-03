@@ -219,6 +219,35 @@ echo "=== leading --repo VALUE before the group is not mis-parsed ==="
 r=$( unset GH_TOKEN WATCHER_WINDOW; MINT_TOKEN_BIN="$MINT_OK" run_shim gh -R your-org/nexus-code pr comment 345 --body x )
 case "$r" in *"token=[$BOT_TOKEN]"*) ok "gh -R owner/repo pr comment → still classified WRITE → bot" ;; *) bad "leading -R parse" "got: $r" ;; esac
 
+echo "=== #1893 S4: a raw gh pr merge WARNS that it is unguarded, and still runs ==="
+# The explicit-token form is the one every write is told to use, so it is the
+# one that must carry the warning.
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh pr merge 42 --squash )
+case "$e" in
+    "0|"*"\`gh pr merge\` is UNGUARDED"*"ng pr merge"*) ok "#1893 S4 GH_TOKEN=… gh pr merge → rc 0 and an UNGUARDED warning naming ng pr merge" ;;
+    *) bad "#1893 S4 raw pr merge warning" "got: $e" ;;
+esac
+r=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim gh pr merge 42 --squash )
+case "$r" in
+    "0|FAKEGH token=[preset_explicit] argv=[pr merge 42 --squash]") ok "#1893 S4 …the merge itself still runs, argv and token untouched (warning only)" ;;
+    *) bad "#1893 S4 warning must not change the call" "got: $r" ;;
+esac
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh -R your-org/nexus-code pr merge 42 )
+case "$e" in *"UNGUARDED"*) ok "#1893 S4 a leading -R owner/repo does not hide the merge" ;; *) bad "#1893 S4 leading -R" "got: $e" ;; esac
+# #1899 F8: -R AFTER the group. Its VALUE used to be read as the subcommand.
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh pr -R org-x/repo-x merge 42 )
+case "$e" in *"UNGUARDED"*) ok "#1899 F8 gh pr -R owner/repo merge WARNS (the flag value is skipped)" ;; *) bad "#1899 F8 pr -R o/r merge" "got: $e" ;; esac
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh pr --repo org-x/repo-x merge 42 )
+case "$e" in *"UNGUARDED"*) ok "#1899 F8 gh pr --repo owner/repo merge WARNS" ;; *) bad "#1899 F8 pr --repo o/r merge" "got: $e" ;; esac
+# CONTROL: a repo literally NAMED merge is a flag value, not the subcommand.
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh pr -R merge view 42 )
+case "$e" in *"UNGUARDED"*) bad "#1899 F8 CONTROL: pr -R merge view must not warn" "got: $e" ;; *) ok "#1899 F8 CONTROL: gh pr -R merge view does not warn (merge is -R's value)" ;; esac
+# CONTROL — the word `merge` elsewhere in a pr call is not a merge.
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh pr comment 42 --body merge )
+case "$e" in *"UNGUARDED"*) bad "#1893 S4 CONTROL: pr comment --body merge must not warn" "got: $e" ;; *) ok "#1893 S4 CONTROL: gh pr comment --body merge does not warn" ;; esac
+e=$( unset WATCHER_WINDOW; GH_TOKEN="preset_explicit" run_shim_err gh pr view 42 )
+case "$e" in *"UNGUARDED"*) bad "#1893 S4 CONTROL: pr view must not warn" "got: $e" ;; *) ok "#1893 S4 CONTROL: gh pr view does not warn" ;; esac
+
 echo "=== FAIL-CLOSED classification (your-org/nexus-code#568 A3) ==="
 # Table-driven identity assertions. Before the inversion the classifier
 # defaulted to READ, so any group with no `case` arm — and any subcommand an

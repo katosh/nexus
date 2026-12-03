@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""monitor/slurm-rss-watchdog — an RSS watchdog over a job step's WHOLE process tree, for the
+template's M2 memory form (headless Chromium cannot run under `ulimit -v`; #509, the
+orchestrator's M2 ruling 2026-11-09). Prior art: dep-manager tools/memguard.py (process group only).
+
+Usage (in a job, by absolute path, with /usr/bin/python3 -I):
+    slurm-rss-watchdog --limit-mb N [--interval S] -- <cmd> [args...]
+    slurm-rss-watchdog --self-test
+
+WHAT IT GUARDS. <cmd> starts in its own session and process group. The watchdog makes itself
+a child SUBREAPER, so a descendant that double-forks and calls setsid() (leaving the group and
+the session) is re-parented to the watchdog and stays in the tree. Every --interval (default
+0.5 s, CHOSEN) it sums VmRSS over: every descendant of the watchdog, plus every process in
+<cmd>'s group or session. Above N MB it prints the FIRED sentinel and kills the group and every
+tree member (TERM, then KILL after 5 s), reaping as it goes. When <cmd> exits, leftovers in the
+tree (browser helpers) are killed too. TERM/INT/HUP to the watchdog (an outer `timeout`) kill
+the tree the same way.
+
+TWO LIMITS OF THE GUARD (measured by skeptic sk2012 on PR 2012):
+- The kill takes up to 2 x 5 s (TERM, then KILL after 5 s). An outer `timeout` must give the
+  watchdog that long, so its --kill-after must be >= 15 s. With --kill-after 3 s a child that
+  ignored TERM survived, because the outer KILL ended the watchdog before its own KILL. The
+  template's outer re-exec uses 120 s, and a step's `timeout -k K` around `browser` should
+  use K >= 15.
+- It SAMPLES. Between two samples RSS can grow past the limit: a 1.5 GB touch loop fired at
+  rss-mb=910 against --limit-mb 200 (one sample at 0.5 s). That is adequate for Chromium's
+  growth rate, but it is not a hard cap: size --mem with headroom above --rss-mb.
+
+SENTINEL lines (stdout, one per event; the job log keeps them):
+    SENTINEL slurm-rss-watchdog armed limit-mb=N interval=S pid=P
+    SENTINEL slurm-rss-watchdog verdict=fired rss-mb=X limit-mb=N members=M
+    SENTINEL slurm-rss-watchdog verdict=ok peak-mb=X limit-mb=N rc=R [leftovers-killed=K]
+    SENTINEL slurm-rss-watchdog verdict=signalled signal=S
+    SENTINEL slurm-rss-watchdog verdict=proven|control-failed|did-not-fire|leftover ... (--self-test)
+
+--self-test (in-job, before the browser step). The CONTROL runs two processes of ~40 MB under a
+200 MB limit, which must NOT fire (rc 0). The FIRE arm runs a 120 MB process plus a 120 MB
+ORPHAN that has left the group and the session. Each one is under the limit, and only their sum
+is over it. The arm must fire (137) and leave nothing alive in the tree. So a per-process
+check, a group-only sum or a lost orphan each fail the self-test.
+
+EXIT: <cmd>'s rc (a signal death is 128+sig); 137 when the guard fired; 128+sig when the
+watchdog was signalled; 127 when <cmd> cannot be executed; 2 usage. --self-test: 0 proven, 9 not.
+"""
+import ctypes
+import os
+import signal
+import sys
+import time
+
+PR_SET_CHILD_SUBREAPER = 36
+KILL_GRACE_S = 5.0
+_SIG = {'n': None}
+_LEFT = {'n': 0}           # leftovers the last guard() killed (the self-test's control wants 0)
+
+
+def say(msg):
+    sys.stdout.write('SENTINEL slurm-rss-watchdog %s\n' % msg)
+    sys.stdout.flush()
+
+
+def proc_table():
+    """{pid: (ppid, pgid, sid, rss_kb)} from /proc (a process that vanishes mid-read is skipped)."""
+    t = {}
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            with open('/proc/%s/stat' % d) as f:
+                st = f.read()
+            rest = st[st.rindex(')') + 2:].split()
+            ppid, pgrp, sid = int(rest[1]), int(rest[2]), int(rest[3])
+            rss = 0
+            with open('/proc/%s/status' % d) as f:
+                for ln in f:
+                    if ln.startswith('VmRSS:'):
+                        rss = int(ln.split()[1])
+                        break
+            t[int(d)] = (ppid, pgrp, sid, rss)
+        except (OSError, ValueError, IndexError):
+            continue
+    return t
+
+
+def members(t, group):
+    """Descendants of this watchdog (orphans included, as its subreaper) + the group/session."""
+    me = os.getpid()
+    kids = {}
+    for pid, row in t.items():
+        kids.setdefault(row[0], []).append(pid)
+    out, stack = set(), [me]
+    while stack:
+        for c in kids.get(stack.pop(), ()):
+            if c not in out:
+                out.add(c)
+                stack.append(c)
+    for pid, (_, pg, sd, _) in t.items():
+        if pid != me and (pg == group or sd == group):
+            out.add(pid)
+    return out
+
+
+def reap(main, box):
+    """Reap every exited child without blocking; record <cmd>'s status in box."""
+    while True:
+        try:
+            pid, st = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+        if pid == main:
+            box['status'] = st
+
+
+def kill_tree(group, main, box):
+    for sig, wait in ((signal.SIGTERM, KILL_GRACE_S), (signal.SIGKILL, KILL_GRACE_S)):
+        try:
+            os.killpg(group, sig)
+        except OSError:
+            pass
+        for pid in members(proc_table(), group):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            reap(main, box)
+            if not members(proc_table(), group):
+                return 0
+            time.sleep(0.1)
+    reap(main, box)
+    return len(members(proc_table(), group))
+
+
+def rc_of(st):
+    if st is None:
+        return 1
+    if os.WIFSIGNALED(st):
+        return 128 + os.WTERMSIG(st)
+    return os.WEXITSTATUS(st)
+
+
+def guard(cmd, limit_mb, interval):
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'prctl(PR_SET_CHILD_SUBREAPER)')
+    except (OSError, AttributeError) as e:
+        say('verdict=no-subreaper error=%s' % e)
+        return 9
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda n, f: _SIG.__setitem__('n', n))
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(s, signal.SIG_DFL)
+            os.setsid()
+            os.execvp(cmd[0], cmd)
+        except BaseException as e:
+            os.write(2, ('slurm-rss-watchdog: cannot execute %s: %s\n' % (cmd[0], e)).encode())
+        os._exit(127)
+    _LEFT['n'] = 0
+    say('armed limit-mb=%d interval=%g pid=%d' % (limit_mb, interval, pid))
+    box, peak = {'status': None}, 0
+    while True:
+        reap(pid, box)
+        if box['status'] is not None:
+            break
+        if _SIG['n'] is not None:
+            say('verdict=signalled signal=%d' % _SIG['n'])
+            kill_tree(pid, pid, box)
+            return 128 + _SIG['n']
+        t = proc_table()
+        mem = members(t, pid)
+        rss = sum(t[m][3] for m in mem if m in t)
+        peak = max(peak, rss)
+        if rss > limit_mb * 1024:
+            say('verdict=fired rss-mb=%d limit-mb=%d members=%d' % (rss // 1024, limit_mb, len(mem)))
+            left = kill_tree(pid, pid, box)
+            if left:
+                say('verdict=fired-but-%d-survive' % left)
+            return 137
+        time.sleep(interval)
+    left = members(proc_table(), pid)
+    extra = ''
+    if left:
+        extra = ' leftovers-killed=%d' % len(left)
+        _LEFT['n'] = len(left)
+        kill_tree(pid, pid, box)
+    rc = rc_of(box['status'])
+    say('verdict=ok peak-mb=%d limit-mb=%d rc=%d%s' % (peak // 1024, limit_mb, rc, extra))
+    return rc
+
+
+HOG = r'''
+import os, sys, time
+mode, mb, hold = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+def hog():
+    b = bytearray(mb << 20)
+    for i in range(0, len(b), 4096):
+        b[i] = 1
+    time.sleep(hold)
+if mode == 'orphan':
+    if os.fork() == 0:
+        if os.fork() == 0:
+            os.setsid()      # leaves the guarded group AND session: only the subreaper keeps it
+            hog()
+        os._exit(0)          # the middle parent exits, so the hog is orphaned
+    os.wait()
+elif os.fork() == 0:
+    hog()
+    os._exit(0)
+hog()
+try:
+    os.wait()                # the control's parent outlives its child: no leftovers
+except ChildProcessError:
+    pass
+'''
+
+
+def self_test():
+    py = sys.executable or '/usr/bin/python3'
+    rc = guard([py, '-I', '-c', HOG, 'pair', '40', '3'], 200, 0.2)
+    if rc != 0 or _LEFT['n']:
+        say('verdict=control-failed control-rc=%d leftovers=%d (2 x 40 MB under 200 MB: no fire, no leftover)'
+            % (rc, _LEFT['n']))
+        return 9
+    rc = guard([py, '-I', '-c', HOG, 'orphan', '120', '30'], 200, 0.2)
+    if rc != 137:
+        say('verdict=did-not-fire fire-rc=%d (120 MB + a 120 MB setsid orphan > 200 MB)' % rc)
+        return 9
+    left = members(proc_table(), -1)
+    if left:
+        say('verdict=leftover alive=%d after the fire arm' % len(left))
+        return 9
+    say('verdict=proven control=ok fire=tree-sum+setsid-orphan killed=all')
+    return 0
+
+
+def main(argv):
+    if argv == ['--self-test']:
+        return self_test()
+    limit, interval, i = None, 0.5, 0
+    try:
+        while i < len(argv) and argv[i] != '--':
+            if argv[i] == '--limit-mb':
+                limit = int(argv[i + 1])
+            elif argv[i] == '--interval':
+                interval = float(argv[i + 1])
+            else:
+                raise ValueError(argv[i])
+            i += 2
+    except (IndexError, ValueError) as e:
+        sys.stderr.write('slurm-rss-watchdog: bad argument %s\n' % e)
+        return 2
+    cmd = argv[i + 1:]
+    if limit is None or limit <= 0 or interval <= 0 or not cmd:
+        sys.stderr.write('usage: slurm-rss-watchdog --limit-mb N [--interval S] -- <cmd> [args...] | --self-test\n')
+        return 2
+    return guard(cmd, limit, interval)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

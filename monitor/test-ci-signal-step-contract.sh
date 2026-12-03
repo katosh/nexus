@@ -63,7 +63,7 @@ trap 'rm -rf "$TMP"' EXIT
 python3 - "$WF" "$TMP" <<'PY' || { echo "FAIL: could not extract the audit step" >&2; exit 1; }
 import sys, yaml, pathlib
 wf, out = sys.argv[1], pathlib.Path(sys.argv[2])
-doc = yaml.safe_load(open(wf))
+doc = yaml.safe_load(open(wf, "rb"))
 steps = doc["jobs"]["ci-signal"]["steps"]
 hits = [s for s in steps
         if "audit the trigger set" in str(s.get("name", ""))]

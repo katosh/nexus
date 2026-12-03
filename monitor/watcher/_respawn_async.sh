@@ -189,6 +189,21 @@ _respawn_async_launch() {
     local dir
     dir=$(_respawn_async_state_dir)
     mkdir -p "$dir" 2>/dev/null || return 2
+    # TERM/INT/HUP ARE DEFERRED from here until the pid and start files are on
+    # disk (your-org/nexus-code#1937 F3). A launcher killed between the fork
+    # and the pid write leaves a live respawn child that `_respawn_async_in_flight`
+    # cannot see, so the next launcher (the scheduler, after the startup target
+    # guard's stop escalated to a kill) starts a SECOND respawn_agent: the
+    # double-spawn direction. The flag trap only DELAYS the signal by the few
+    # builtins below; the prior disposition is restored and the signal re-raised
+    # before returning, so a launch is never suppressed and a killed launcher
+    # still dies. The child does not inherit the flag trap: bash resets caught
+    # signals in a subshell, so `_respawn_async_cancel`'s TERM still reaches it.
+    local _deferred_sig="" _prev_traps
+    _prev_traps=$(trap -p TERM INT HUP)
+    trap '_deferred_sig=TERM' TERM
+    trap '_deferred_sig=INT' INT
+    trap '_deferred_sig=HUP' HUP
     # Sweep any orphan sidecar from a prior crashed launch before
     # spawning the new child — otherwise the immediate reap would
     # complete with the stale rc.
@@ -204,6 +219,12 @@ _respawn_async_launch() {
         printf '%s\n' "$?" > "$dir/rc"
     ) &
     local launched_pid=$!
+    # Test seam (#1937 F3): nothing in production defines this function. The
+    # suite defines it to signal this shell at exactly the instant the old
+    # code lost the pid file.
+    if declare -F _respawn_async_post_fork_hook >/dev/null 2>&1; then
+        _respawn_async_post_fork_hook "$launched_pid"
+    fi
     printf '%s\n' "$launched_pid" > "$dir/pid"
     # Record the child's /proc start-time fingerprint (issue #203) so a
     # later in-flight check (across a watcher restart) can tell our live
@@ -213,6 +234,13 @@ _respawn_async_launch() {
     local _st
     if _st=$(_respawn_async_pid_starttime "$launched_pid" 2>/dev/null); then
         printf '%s\n' "$_st" > "$dir/start" 2>/dev/null || true
+    fi
+    # Restore the caller's dispositions (an empty `trap -p` means default),
+    # then deliver what arrived while they were deferred.
+    trap - TERM INT HUP
+    [[ -n "$_prev_traps" ]] && eval "$_prev_traps"
+    if [[ -n "$_deferred_sig" ]]; then
+        kill -s "$_deferred_sig" "$BASHPID"
     fi
     return 0
 }

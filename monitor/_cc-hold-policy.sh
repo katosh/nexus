@@ -63,7 +63,7 @@ _NEXUS_CC_HOLD_POLICY_LOADED=1
 # The AUDIT vocabulary: intermediate rows that are not outcomes. Literal
 # equality against this list (plus the `cc-floor-*` family), so no pattern arm
 # can shadow the COMPAT arms above it (the #1121 arm-order rule).
-_CC_HOLD_AUDIT_WORDS=" spawned surface-evidence changelog-completeness changelog-gap deployment-gate deployment-gate-instrument-failed deployment-gate-defect-UNFILED deployment-gate-defer-escalation restart-path-pr-noted pr-under-active-review-noted restart-path-pr-aged-out opaque-release-accepted safe-refused-repeat safe-refused-unapplied retry-scheduled retry-fired retry-requested retry-exhausted manual-refire gate-red-preexisting gated-tree-dirty-accepted evaluator-window-reclaimed skipped-window-alive skipped-window-alive-escalation block-attribution-corrected restart-abort-escalation skipped-compat-hold-same-day safe-refused-held "
+_CC_HOLD_AUDIT_WORDS=" spawned surface-evidence changelog-completeness changelog-gap deployment-gate deployment-gate-instrument-failed deployment-gate-defect-UNFILED deployment-gate-defer-escalation restart-path-pr-noted pr-under-active-review-noted restart-path-pr-aged-out opaque-release-accepted safe-refused-repeat safe-refused-unapplied retry-scheduled retry-fired retry-requested retry-exhausted manual-refire gate-red-preexisting gated-tree-dirty-accepted evaluator-window-reclaimed evaluator-window-retired rollback-issue-filed rollback-issue-unfiled skipped-window-alive skipped-window-alive-escalation block-attribution-corrected restart-abort-escalation skipped-compat-hold-same-day safe-refused-held "
 
 # cc_hold_class <decision> [detail] — prints COMPAT | NOT-COMPAT | APPLIED | AUDIT.
 # The HOLD arms come first; everything after them can only answer a class

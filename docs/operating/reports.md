@@ -47,7 +47,7 @@ disposition: no-further-pass | second-pass   # skeptic reports only; report-init
 - Exact commands or instructions to pick up where this left off.
 
 ## Infrastructure Issues
-- Anything that made the work harder than it needed to be.
+- A reproduced tool defect that will recur (after the triage in `nexus.report`).
 - Omit the section entirely when nothing came up. No placeholders.
 ```
 
@@ -136,7 +136,7 @@ Linking to a bare `reports/<file>.md` path in the code repo doesn't work — git
 
 ## The Infrastructure Issues feedback loop
 
-When the work hits something rough — a command that was hard to discover or had surprising behaviour, broken / flaky tooling, sandbox or Slurm surprises, a GitHub-interface rough edge, agent-to-agent communication friction — record it in a `## Infrastructure Issues` section with concrete reproduction detail.
+When the work hits something rough, the agent first triages it (`nexus.report`, "triage before you write one"): a skipped rule is fixed by behaviour, a missing or wrong sentence by an instruction change, a rare or complicated case by asking the orchestrator. Only a reproduced tool defect that will recur goes into a `## Infrastructure Issues` section, with concrete reproduction detail.
 
 These sections are the source material for the **periodic infrastructure meta-review**. The 2026-04-28 review triaged 173 reports — 93 of them carrying `## Infrastructure Issues` content — and clustered the cross-cutting themes into a ranked backlog of fixes. Themes that surfaced ≥ 6 times each got a PR:
 

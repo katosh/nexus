@@ -157,6 +157,11 @@
 #                      the message (your-org/nexus-code#1200). Only for a
 #                      caller that has looked and decided.
 #                      Skips confirmation — nothing was meant to submit.
+#   --force-raw        paste even when the target pane runs no agent (no
+#                      claude/codex process in its tree). Without it such a
+#                      paste is REFUSED before anything is stamped or sent,
+#                      rc 5 (your-org/nexus-code#2016). Same flag, same
+#                      meaning as `ng send --force-raw`, which passes it on.
 #   --help, -h         print this reference plus the derived synopsis.
 #                      Accepted as the FIRST argument too — it used to be
 #                      reachable only as `<window> --help`, because the
@@ -192,6 +197,13 @@
 #      submission record, so our text is plausibly QUEUED behind the
 #      running turn and will submit when it drains. Re-check; do not
 #      assume either way.
+#   5  REFUSED, nothing pasted, nothing stamped: the pane the paste
+#      would land in (the window's ACTIVE pane) runs no agent — a TUI,
+#      a shell, a tail (your-org/nexus-code#2016). A pane whose process
+#      tree could not be read is NOT this code: the check is then
+#      INDETERMINATE, a NOTE says so on stderr, and the paste proceeds to
+#      the #745 guard (which fails closed on a tmux that cannot answer).
+#      --force-raw skips the check.
 #   4  `pasted (NOT submitted)`
 #      Established negative: the Enter was retried once, the budget
 #      elapsed, and the session stayed completely inert. The text is
@@ -251,6 +263,7 @@ die() { printf '%s\n' "$*" | sed 's/^/paste-followup: /' >&2; exit 1; }
 # Exit codes for the confirmation verdicts (see header).
 readonly RC_UNCONFIRMED=3
 readonly RC_NOT_SUBMITTED=4
+readonly RC_NOT_AGENT=5
 
 # State dir resolution — same precedence as monitor/ng:
 # NEXUS_STATE_DIR override → NEXUS_ROOT → config nexus.root →
@@ -461,6 +474,7 @@ TRANSPORT=""
 SEND_ENTER=1
 ALLOW_BLOCKED=0
 ADMINISTRATIVE=0
+FORCE_RAW=0
 CONFIRM_TIMEOUT=""
 # ARG-LOOP-BEGIN — the single declaration of this script's flags. Every arm
 # is read by _usage_synopsis above; `#= <placeholder>` names the value.
@@ -480,6 +494,8 @@ _argloop_prev_1=-1; while (( $# > 0 )); do (( $# != _argloop_prev_1 )) || _arglo
         # your-org/nexus-code#1200. Deliberate override for a caller that has
         # looked at the overlay and decided; the receipt names it either way.
         --allow-blocked) ALLOW_BLOCKED=1; shift ;;
+        # your-org/nexus-code#2016. Deliberate paste into a non-agent pane.
+        --force-raw) FORCE_RAW=1; shift ;;
         --help|-h)  _print_help; exit 0 ;; #= none
         *) die "unknown option: $1"$'\n'"$(_usage_synopsis 2>&1)" ;;
     esac
@@ -586,6 +602,52 @@ if (( _wid_rc == 1 )); then
     die "tmux has no window named: $WINDOW${_PF_SESSION:+ in session $_PF_SESSION} — it closed between the check above and now (race with a close; spawn-worker.sh --resume to recreate)"
 elif (( _wid_rc != 0 )); then
     die "could NOT determine whether window '$WINDOW' exists (resolver rc $_wid_rc; see the diagnostic above) — refusing to paste. This is not 'the window is gone'; tmux itself would not answer."
+fi
+
+# THE AGENT GATE (your-org/nexus-code#2016), BEFORE the stamp and the paste.
+# A paste is typed into whatever program owns the pane. On 2026-11-11 this
+# script pasted a 772-char message into the `services` window, which runs the
+# svc.sh cockpit: it read the prose as single-key commands and opened log
+# splits across the operator's windows, and the only signal was rc 3
+# "unconfirmed", AFTER the bytes were out. A shell would have executed each
+# line. So the pane `paste-buffer -t "$WIN_ID"` will hit (the window's active
+# pane) must show a claude/codex process in its tree, by the same predicate
+# `ng send` uses (monitor/_agent-proc.sh). Three outcomes:
+#   not-agent  ESTABLISHED -> rc 5, nothing stamped, nothing pasted;
+#   unknown    tmux or /proc did not answer, or the helper is missing ->
+#              INDETERMINATE: a NOTE on stderr, then the paste proceeds to
+#              the #745 guard (rationale at the arm below);
+#   dead       falls through to the #745 dead-pane guard, which words it.
+if (( ! FORCE_RAW )); then
+    if [[ -r "$_script_dir/_agent-proc.sh" ]]; then
+        # shellcheck source=monitor/_agent-proc.sh
+        . "$_script_dir/_agent-proc.sh"
+    fi
+    if declare -F nexus_pane_agent_verdict >/dev/null 2>&1; then
+        _pf_agent=$(nexus_pane_agent_verdict "$WIN_ID"; printf '|%s' "$NEXUS_PANE_AGENT_WHY")
+    else
+        _pf_agent="unknown|$_script_dir/_agent-proc.sh could not be loaded (a partial tree)"
+    fi
+    _pf_agent_why="${_pf_agent#*|}"; _pf_agent="${_pf_agent%%|*}"
+    case "$_pf_agent" in
+        agent|dead) : ;;
+        not-agent)
+            printf 'paste-followup: REFUSED — window %s does not run an agent: %s.\n' "$WINDOW" "$_pf_agent_why" >&2
+            printf 'paste-followup: NOTHING WAS PASTED OR STAMPED. A paste into a non-agent pane (a TUI, a shell, a tail) is typed into that program as its own input (your-org/nexus-code#2016).\n' >&2
+            printf 'paste-followup: to reach an agent, check the window name (monitor/pane-state.sh %s); if the paste is deliberate, re-run with --force-raw.\n' "$WINDOW" >&2
+            exit "$RC_NOT_AGENT" ;;
+        *)
+            # INDETERMINATE PROCEEDS, LOUDLY. Deliberate, and the residue is
+            # named: refusing here would refuse every paste whose tmux cannot
+            # describe the pane, which in practice is the stub tmux of the
+            # hermetic paste suites and, in production, a tmux that is failing
+            # anyway — in which case the #745 guard below, which DOES fail
+            # closed on a tmux that will not list panes, refuses the paste.
+            # The gate exists to stop the ESTABLISHED case (a cockpit, a shell,
+            # a tail), and that one never reaches this arm.
+            printf 'paste-followup: NOTE — could NOT establish whether window %s runs an agent (%s); the agent check is INDETERMINATE, not passed. Proceeding (your-org/nexus-code#2016).\n' \
+                "$WINDOW" "${_pf_agent_why:-no reason given}" >&2 ;;
+    esac
 fi
 
 STATE_DIR="$(_resolve_state_dir)"
@@ -732,7 +794,15 @@ _cc_homes() {
 
 # Session-id of the agent living in `window`, from the heartbeat its own
 # hooks write. Falls back to the UserPromptSubmit stamp's session column.
+# The shared resolver in monitor/_submit_evidence.sh answers when it is loaded:
+# it is the one that also knows the COORDINATOR's session-id lives in its pin,
+# not in a heartbeat (your-org/nexus-code#1955 item 2). The copy below is the
+# fallback for a tree without that file, and keeps the old answer.
 _session_id_for_window() {
+    if declare -F se_session_id_for_window >/dev/null 2>&1; then
+        se_session_id_for_window "$1" "$STATE_DIR"
+        return
+    fi
     local window="$1" hb="$STATE_DIR/heartbeat/$1.json" sid=""
     if [[ -f "$hb" ]] && command -v jq >/dev/null 2>&1; then
         sid=$(jq -r '.session_id // empty' "$hb" 2>/dev/null) || sid=""
@@ -796,7 +866,7 @@ if (( SEND_ENTER )); then
     if ! command -v jq >/dev/null 2>&1; then
         VERIFY=0; UNVERIFIABLE_REASON="jq not on PATH — cannot read the session transcript"
     elif ! SESSION_ID=$(_session_id_for_window "$WINDOW"); then
-        VERIFY=0; UNVERIFIABLE_REASON="no session-id for window $WINDOW (no heartbeat at $STATE_DIR/heartbeat/$WINDOW.json — hooks not installed?)"
+        VERIFY=0; UNVERIFIABLE_REASON="no session-id for window $WINDOW (no session_id in $STATE_DIR/heartbeat/$WINDOW.json, no user-prompt stamp, and not the coordinator window with a valid orchestrator-session-id pin — hooks not installed?)"
     elif ! TRANSCRIPT=$(_transcript_for_session "$SESSION_ID"); then
         VERIFY=0; UNVERIFIABLE_REASON="no transcript for session $SESSION_ID under $(_cc_homes | tr '\n' ' ')"
     else
@@ -1007,8 +1077,14 @@ else
     _PF_LEDGER="$STATE_DIR/machine-input.tsv"   # ledger-resolver-absent: a fixture that copied this file without monitor/_ledger_path.sh, where no pointer can name its state dir (#1724)
 fi
 mkdir -p "${_PF_LEDGER%/*}" 2>/dev/null
-printf '%s\t%s\t%s\t%s\n' "$WINDOW" "$PASTE_EPOCH_KEY" "$SRC_TOKEN" "$_ADMIN_COL" \
-    >> "$_PF_LEDGER" \
+# A short read-only blip of the tree is waited out, bounded (#1905). A copy of
+# this file with no helper beside it writes once, exactly as before.
+[[ -r "$_script_dir/_ro_retry.sh" ]] && . "$_script_dir/_ro_retry.sh"
+declare -F nexus_ro_retry >/dev/null 2>&1 || nexus_ro_retry() {
+    [[ "${1:-}" == --label ]] && shift 2; shift; "$@"; }
+_pf_stamp_row() { printf '%s\t%s\t%s\t%s\n' "$@" >> "$_PF_LEDGER"; }
+nexus_ro_retry --label paste-followup-stamp "${_PF_LEDGER%/*}" \
+    _pf_stamp_row "$WINDOW" "$PASTE_EPOCH_KEY" "$SRC_TOKEN" "$_ADMIN_COL" \
     || die "cannot stamp $_PF_LEDGER — refusing to paste unstamped (the watcher would misattribute the input to the operator)"
 
 # 1b. The content marker, keyed by the SAME epoch as the stamp above and

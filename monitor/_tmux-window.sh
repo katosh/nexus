@@ -355,7 +355,36 @@ resolve_window_key() {
     # nothing else — a caller that re-resolves that name to an @id needs the
     # session too, or it looks in the wrong one (your-org/nexus-code#944).
     RESOLVED_WINDOW_SESSION="$session"
-    rows=$(_tmux_window_rows "#{window_index}${_TMUX_WINDOW_DELIM}#{window_name}" "$session") || return 3
+    # ONE tmux call for the scoped rows AND the cross-session sweep, when both
+    # will be asked (your-org/nexus-code#1953 item 2): each call is a full trip
+    # through two wrapper scripts, and in the watcher's per-window probe the
+    # `-a` sweep alone measured 1.3-2.3 s at load ~120. The two lists are split
+    # by a per-call nonce, printed once per window by a third `list-windows -a`
+    # that cannot fail where the second did not. The rows are byte-for-byte the
+    # separate calls' rows. ANY non-zero rc or a reply without the nonce is
+    # discarded and the separate calls run exactly as before, with their own
+    # messages and return codes: tmux stops a list at its first failure, so a
+    # combined rc cannot say which list failed. NEXUS_TMUX_COMBINED_LIST=0 forces
+    # the separate calls.
+    local _rk_done=0 _rk_all=""
+    if [[ "$bare" =~ ^[0-9]+$ && -z "$session" && "${NEXUS_TMUX_COMBINED_LIST:-1}" != 0 ]] \
+       && command -v tmux >/dev/null 2>&1; then
+        local _rk_nx="NXS${RANDOM}${RANDOM}x$$" _rk_out
+        if _rk_out=$(tmux list-windows -F "#{window_index}${_TMUX_WINDOW_DELIM}#{window_name}" \; \
+                list-windows -a -F "$_rk_nx" \; \
+                list-windows -a -F "#{session_name}${_TMUX_WINDOW_DELIM}#{window_index}${_TMUX_WINDOW_DELIM}#{window_name}" 2>/dev/null); then
+            _rk_out=$'\n'"$_rk_out"
+            case "$_rk_out" in
+                *$'\n'"$_rk_nx"$'\n'*)
+                    rows="${_rk_out%%$'\n'"$_rk_nx"*}"; rows="${rows#$'\n'}"
+                    _rk_all="${_rk_out##*"$_rk_nx"}"; _rk_all="${_rk_all#$'\n'}"
+                    _rk_done=1 ;;
+            esac
+        fi
+    fi
+    if (( ! _rk_done )); then
+        rows=$(_tmux_window_rows "#{window_index}${_TMUX_WINDOW_DELIM}#{window_name}" "$session") || return 3
+    fi
 
     local name_hit="" index_hit=""
     while IFS="$_TMUX_WINDOW_DELIM" read -r idx wn; do
@@ -440,9 +469,13 @@ resolve_window_key() {
             # relabelled: the one thing this must not do is spell a skipped
             # sweep as a passed one, and the diagnostic is what stops it.
             local _xs_swept=1
-            all_rows=$(_tmux_window_rows_all \
-                "#{session_name}${_TMUX_WINDOW_DELIM}#{window_index}${_TMUX_WINDOW_DELIM}#{window_name}") \
-                || _xs_swept=0
+            if (( _rk_done )); then
+                all_rows="$_rk_all"                 # from the one combined call above (#1953)
+            else
+                all_rows=$(_tmux_window_rows_all \
+                    "#{session_name}${_TMUX_WINDOW_DELIM}#{window_index}${_TMUX_WINDOW_DELIM}#{window_name}") \
+                    || _xs_swept=0
+            fi
             while (( _xs_swept == 1 )) && IFS="$_TMUX_WINDOW_DELIM" read -r all_sess all_idx all_wn; do
                 [[ -n "$all_sess$all_idx$all_wn" ]] || continue
                 if ! _tmux_window_check_row "$all_idx" "$all_wn" '[0-9]*'; then
